@@ -628,11 +628,13 @@ struct server_stats {
     // this doubles as a probe for whether the reactor is spinning on one FIN:
     // across a parked drain it should barely move.
     std::atomic<uint64_t> eof_reads{0};
-    // close_connection() sent, then refused by the queue. The request is not
-    // lost: close_wanted hands it to do_tick's sweep, which closes the
-    // connection within one tick. The counter remains because a refused
-    // hand-off is still a queue-pressure signal, and it is observable where a
-    // delayed close is not.
+    // close_connection() sent, then refused either by a full queue or by a
+    // reactor/server that has stopped accepting. A full queue is recoverable:
+    // close_wanted hands the request to do_tick's sweep, which closes the
+    // connection within one tick. A lifecycle refusal returns false and is
+    // closed by shutdown cleanup instead. The counter remains because a
+    // refused hand-off is still a queue-pressure signal, and it is observable
+    // where a delayed close is not.
     std::atomic<uint64_t> close_requests_dropped{0};
     // Read-side backpressure engaged: pending output crossed the high
     // watermark and EPOLLIN was dropped. Counts transitions, not bytes.
@@ -2441,12 +2443,16 @@ inline bool is_done(const conn_state& s) noexcept {
     const conn_phase p = s.phase();
     return p == conn_phase::fin_sent || p == conn_phase::closed;
 }
-// Whether read-side backpressure may act: not once a close is parked, and not
-// inside a serving round.
+// Whether read-side backpressure may act: only while the read side is still
+// active. A paused connection has nothing left to pause, and an eof connection
+// has no pause transition in the generated table -- pretending it does makes
+// pause_read() silently fail while the caller returns as if it succeeded.
+// Not once a close is parked either, and not inside a serving round.
 inline bool backpressure_applies(const conn_state& s) noexcept {
     const conn_phase p = s.phase();
-    const bool may_pause = p == conn_phase::open ||
-                           p == conn_phase::draining;
+    const bool may_pause = (p == conn_phase::open ||
+                            p == conn_phase::draining) &&
+                           s.read() == read_mode::active;
     return may_pause && !s.in_round();
 }
 // Whether a state carries the stamp payload.
@@ -2678,8 +2684,10 @@ class conn_machine {
     // a handler already running on the owner thread could otherwise pass the
     // fast-path check in that window and write ahead of a close that was
     // already queued (R9-4). The count is never given back: a request the
-    // queue refused is still honoured (see post_close_wanted), so the
-    // connection is closing from then on either way.
+    // queue refused is still honoured -- by post_close_wanted's tick sweep for
+    // a full queue, or by shutdown's cleanup when the reactor or server has
+    // stopped accepting -- so the connection is closing from then on either
+    // way.
     void note_close_request() noexcept {
         close_requests_.fetch_add(1, std::memory_order_release);
     }
@@ -3082,6 +3090,13 @@ class sub_reactor {
         noexcept;
     bool submit_send(uint64_t id, std::vector<uint8_t> frame) noexcept;
     bool submit_close(uint64_t id) noexcept;
+    // False once this reactor's loop has left or start() failed; submissions
+    // are refused from then on. close_connection() uses it to tell a full
+    // queue (recoverable by the tick sweep) from a reactor that will never run
+    // do_tick again.
+    bool accepting() const noexcept {
+        return running_.load(std::memory_order_acquire);
+    }
 
     // The reactor thread this call is running on, if any. send_to() uses it for
     // the owner-thread fast path; application and accept threads see null.
@@ -3736,11 +3751,12 @@ class multi_reactor_server {
     // True means the close has been accepted: either queued to the owning
     // reactor, or -- when that queue was at its cap -- recorded in close_wanted
     // for do_tick's sweep, which performs the same drain-then-close within one
-    // tick. False means there was nothing to close: no such connection, no
-    // owner to hand it to, or the server is not running. A refused queue
-    // hand-off still counts in close_requests_dropped even though it returns
-    // true, because that counter is what tells an operator the reactor queues
-    // are under pressure.
+    // tick. False means there was nothing this call could close: no such
+    // connection, no owner to hand it to, the server is not running, or the
+    // owning reactor has stopped accepting (shutdown cleanup owns the
+    // connection from then on). A queue-full hand-off counts in
+    // close_requests_dropped even though it returns true; a lifecycle refusal
+    // counts there too, because that counter reports pressure, not lost closes.
     bool       close_connection(uint64_t conn_id) noexcept;
 
     // Runs fn on a handler-pool worker; tasks submitted for one connection run
@@ -4209,10 +4225,15 @@ inline bool sub_reactor::start() noexcept {
 
     // Computed here rather than in the constructor: the reactor count and the
     // connection ceiling are both decisions the server makes later, and this is
-    // the first point at which both are final.
+    // the first point at which both are final. Use the count the server
+    // actually started (published in reactor_run_count_ before these threads
+    // exist), not a fresh resolution of the config: start() may have applied
+    // resolved_reactor_count_for_test_, and dividing by the un-overridden
+    // number would shrink every queue below its intended share.
+    const size_t run_reactors = std::max<size_t>(
+        1, server_->reactor_run_count_.load(std::memory_order_acquire));
     const size_t share =
-        static_cast<size_t>(server_->cfg_.max_connections) /
-        static_cast<size_t>(server_->cfg_.resolved_reactor_count());
+        static_cast<size_t>(server_->cfg_.max_connections) / run_reactors;
     pending_task_cap_ = std::max(k_min_pending_tasks, share * 4);
     data_task_cap_ = pending_task_cap_ - k_control_task_reserve;
     // Both batch vectors reserve the cap up front, so the swap in
@@ -4485,7 +4506,12 @@ inline void sub_reactor::handle_task(send_task& task) noexcept {
     std::vector<uint8_t>& f = task.frame;
     auto it = conns_.find(id);
     if (it == conns_.end()) return;
-    connection* c = it->second.get();
+    // Same hold as close_task: arm_write()/maybe_resume_read() can reach
+    // teardown_closed(), whose deferred-close insertion may fail and drop the
+    // last reference. Keep the connection alive while this frame still reads
+    // it -- including the state_guard's destructor in debug builds.
+    std::shared_ptr<connection> keep = it->second;
+    connection* c = keep.get();
     state_guard guard(c);
     // A parked close still accepts the reply queued before it: the close task
     // only marks the connection when it runs, and it runs after this one in the
@@ -6308,9 +6334,12 @@ inline void multi_reactor_server::warn_fd_ceiling() noexcept {
         // Descriptors the server needs besides one per connection: the accept
         // epoll + eventfd (2), one epoll + eventfd per reactor, and a small
         // margin. The old flat +64 under-counted from 32 reactors upwards.
+        // Use the count this run actually starts; ensure_reactor_slots()
+        // publishes it before this is called.
+        const size_t run_reactors = std::max<size_t>(
+            1, reactor_run_count_.load(std::memory_order_acquire));
         const uintmax_t overhead =
-            static_cast<uintmax_t>(
-                2 * (1 + cfg_.resolved_reactor_count())) + 16;
+            static_cast<uintmax_t>(2 * (1 + run_reactors)) + 16;
         const uintmax_t needed =
             static_cast<uintmax_t>(cfg_.max_connections) + overhead;
         // Compare in uintmax_t, never int: RLIM_INFINITY is "no limit", and
@@ -6556,9 +6585,12 @@ inline bool multi_reactor_server::stop_gracefully(int timeout_ms) noexcept {
     // for every still-open id on every 10 ms pass made a connection that was
     // slow to drain collect one close request per pass -- on a large server
     // enough of them to fill the reactor queues, where they competed with the
-    // drain/park continuations the close itself depends on. Ask once per id;
-    // only a request the queue actually refused is retried. The connection's
-    // own linger deadline bounds the rest.
+    // drain/park continuations the close itself depends on. Ask once per id
+    // after a request returns true; a queue-full hand-off is already covered by
+    // close_wanted, so it is not asked again. A false return (unknown id, or a
+    // reactor that has stopped accepting) is retried on the next pass until it
+    // disappears or the deadline expires. The connection's own linger deadline
+    // bounds the rest.
     std::unordered_set<uint64_t> requested;
     while (now_ms() < deadline) {
         std::vector<uint64_t> ids;
@@ -7226,12 +7258,15 @@ multi_reactor_server::accept_ready_connections() noexcept {
         if (accept_errno == EMFILE || accept_errno == ENFILE) {
             const accept_salvage action =
                 salvage_descriptor_exhaustion(accept_errno);
-            if (action != accept_salvage::stop) {
-                if (action == accept_salvage::backoff)
-                    std::this_thread::sleep_for(
-                        std::chrono::milliseconds(1));
-                continue;
+            // Back off on both non-progress outcomes. The listener can stay
+            // readable with no descriptor to accept into, so returning to
+            // epoll_wait without yielding would spin this thread at full CPU.
+            if (action == accept_salvage::backoff ||
+                action == accept_salvage::stop) {
+                std::this_thread::sleep_for(
+                    std::chrono::milliseconds(1));
             }
+            if (action != accept_salvage::stop) continue;
         }
         return accept_batch_outcome::round_stopped;
     }
@@ -7421,18 +7456,27 @@ inline bool multi_reactor_server::close_connection(uint64_t conn_id) noexcept {
     // being appended, and write ahead of it (R9-4).
     c->sm.note_close_request();
     if (!c->owner->submit_close(conn_id)) {
-        // The queue refused the task, but the request is still honoured:
-        // close_wanted gives it to do_tick's sweep, which performs the same
-        // drain-then-close the task would have. The count stays incremented so
-        // a send racing this path keeps taking the queued branch, and the
-        // refusal is still visible as close_requests_dropped.
+        // A refused queue hand-off has two causes, and the difference decides
+        // whether this call can promise a close.
         //
-        // Returns true, not false: the close is going to happen, and reporting
-        // failure here made callers retry a request that was already
-        // guaranteed -- stop_gracefully() did exactly that, bumping
-        // close_requests once per 10 ms pass for every connection whose task
-        // the queue had refused, and competing with the drain it was waiting
-        // for.
+        // A full queue is recoverable: close_wanted gives the request to
+        // do_tick's sweep, which performs the same drain-then-close the task
+        // would have. Return true -- reporting failure here made callers retry
+        // a request that was already guaranteed, bumping close_requests once
+        // per 10 ms pass and competing with the drain they were waiting for.
+        //
+        // A reactor that has stopped accepting, or a server that has entered
+        // stopping, will never run that sweep; shutdown's cleanup owns the
+        // connection from here. Report that as "nothing to close" rather than
+        // promising a close this call cannot arrange. The server check is the
+        // one that matters during a concurrent stop(): stop() sets life to
+        // stopping before it waits for the submission lock this call holds,
+        // so enqueue can refuse while is_running() was true a moment ago.
+        if (!is_running() || !c->owner->accepting()) {
+            stats_.close_requests_dropped.fetch_add(
+                1, std::memory_order_relaxed);
+            return false;
+        }
         c->sm.post_close_wanted();
         stats_.close_requests_dropped.fetch_add(1, std::memory_order_relaxed);
         return true;

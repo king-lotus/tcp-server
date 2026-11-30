@@ -323,10 +323,12 @@ FIN is awaited — all within the single `close_linger_ms` budget, counted from
 the moment the close is parked. Returns `true` when the close was accepted:
 queued to the owning reactor, or — when that queue was at its cap — recorded in
 `close_wanted` for the tick sweep, which performs the same drain-then-close
-within one tick. Returns `false` only when there is nothing to close: the
-server is not running, the connection is unknown, or it has no owner. A refused
-queue hand-off still increments `close_requests_dropped` even though it returns
-`true`, because that counter is the queue-pressure signal, not a lost close.
+within one tick. Returns `false` when there is nothing this call could close:
+the server is not running, the connection is unknown, it has no owner, or the
+owning reactor has stopped accepting (shutdown cleanup owns the connection from
+then on). A queue-full hand-off returns `true` but still increments
+`close_requests_dropped`; a lifecycle refusal returns `false` and increments it
+too, because that counter is the queue-pressure signal, not a lost-close count.
 
 A close answers what it promised and no more. What it serves is the input already
 in the read buffer when the request is dequeued — the `close_input_bytes` budget
@@ -461,7 +463,7 @@ after `stop()` when a stable snapshot matters.
 | `pending_tasks_total` / `pending_tasks_depth` | Tasks submitted through the cross-thread queue, and the current queue depth. The owner-thread fast path touches neither. |
 | `loop_lag_us` / `handler_duration_us` / `queue_wait_us` | Opt-in histograms (`config::latency_histograms`), in microseconds. `loop_lag_us` records each `epoll_wait` timeout, with 0 meaning the timer fired on time and larger values meaning it returned late; `handler_duration_us` records each message-handler call, including one that threw; `queue_wait_us` records the time from enqueue to dispatch for each cross-thread task. Each has `samples()`, `bucket(i)` (0-based; bucket 0 is 0 µs, buckets 1–10 cover powers of two up to 1024 µs, bucket 11 is ≥1024 µs) and `reset()`. All three stay empty when the flag is off. |
 | `eof_reads` | `recv` returned 0. A parked half-close makes this repeat under level-triggered epoll, so a fast-moving value means the reactor is spinning on one FIN. |
-| `close_requests_dropped` | The owning reactor refused the close hand-off. The close still happens — `do_tick` performs it — so this counter is a queue-pressure signal, not a lost close. |
+| `close_requests_dropped` | The owning reactor refused the close hand-off. A full queue is completed by `do_tick` within one tick; a refusal because the reactor or server has stopped accepting is completed by shutdown cleanup, and the call returned `false`. This counter is a queue-pressure signal, not a lost-close count. |
 | `epipe_writes` | `sendmsg` returned `EPIPE`. Expected to stay 0 — every path that could reach it is guarded first. |
 | `close_callbacks_dropped` | The close notification could not be allocated; the connection was torn down unannounced. |
 | `callback_exceptions` | A `conn_state_handler` or `close_handler` call threw. The exception is contained and the close proceeds. |

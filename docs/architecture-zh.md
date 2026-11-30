@@ -340,9 +340,11 @@ function-pointer table。发送仍分配 frame vector，owner 快路径两者都
 
 `close_connection()` 返回 `true` 表示关闭已被接受：请求已进入 reactor 队列，或
 队列已满时记录在 `close_wanted`，由 `do_tick()` 的扫描在一个 tick 内执行同样的
-“先排输入、再关闭”。返回 `false` 只表示没有可关闭的对象（服务器未运行、连接未知、
-没有 owner）。队列拒绝仍会计入 `close_requests_dropped`（队列压力信号），但请求
-不会丢。
+“先排输入、再关闭”。返回 `false` 表示这次调用无法安排关闭：没有可关闭的对象
+（服务器未运行、连接未知、没有 owner），或所属 reactor 已停止接受提交（此时由
+shutdown 的 cleanup 接管）。队列满与生命周期拒绝都会计入
+`close_requests_dropped`（队列压力信号），但前者仍由 `do_tick()` 完成，后者由
+cleanup 完成。
 
 ### 6.2 中止（内部路径）
 
@@ -481,7 +483,7 @@ function-pointer table。发送仍分配 frame vector，owner 快路径两者都
 | `pending_tasks_total` | 累计入队任务数 |
 | `pending_tasks_depth` | 当前队列深度（gauge） |
 | `eof_reads` | `recv` 返回 0 的次数（对端 FIN） |
-| `close_requests_dropped` | `close_connection` 的队列投递被拒（`do_tick` 仍会完成关闭，计数表示队列压力） |
+| `close_requests_dropped` | `close_connection` 的队列投递被拒；队列满时由 `do_tick` 完成，生命周期拒绝时由 shutdown cleanup 完成（计数表示队列压力） |
 | `read_pauses` | 读侧背压触发次数（`pending_bytes` 越过高位、取消 `EPOLLIN`） |
 | `epipe_writes` | `sendmsg` 返回 EPIPE（预期为 0，用于验证不可达路径） |
 | `close_callbacks_dropped` | 关闭回调因分配失败被丢弃（预期为 0） |

@@ -71,11 +71,12 @@ for line in open(sys.argv[1], encoding="utf-8"):
         continue
     kind = fields[0]
     kv = dict(f.split("=", 1) for f in fields[1:] if "=" in f)
+    key_names = ("connections", "reactors", "clients", "payload",
+                 "wbuf", "mode")
     key = (kind, tuple(sorted((k, v) for k, v in kv.items()
-                              if k in ("connections", "reactors", "clients", "payload",
-                                       "wbuf", "mode"))))
+                              if k in key_names)))
     for name, value in kv.items():
-        if name in ("connections", "reactors", "clients", "payload"):
+        if name in key_names:
             continue
         try:
             number = float(value)
