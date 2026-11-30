@@ -170,6 +170,11 @@ void check_payload_spans() {
     harness::expect(direct.n1 >= payload.size() &&
                         std::equal(payload.begin(), payload.end(), direct.p1),
                     "a contiguous payload is readable directly from the ring");
+    // Zero bytes means "do not touch the pointer": an empty vector's data()
+    // may be null, and memcpy(nullptr, ..., 0) is undefined even though it
+    // copies nothing. This is the case the ring/send path can hand it.
+    harness::expect(contiguous.peek_at(0, nullptr, 0) == 0,
+                    "a zero-length peek_at does not dereference the pointer");
 
     industrial::ring_buffer wrapped{16};
     const std::array<uint8_t, 4> prefix{{1, 2, 3, 4}};

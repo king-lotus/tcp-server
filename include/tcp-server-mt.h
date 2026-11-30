@@ -348,6 +348,10 @@ class ring_buffer {
     size_t peek_at(size_t skip, uint8_t* p, size_t n) const noexcept {
         if (skip >= size_) return 0;
         size_t r = std::min(n, size_ - skip);
+        // A zero-length request is not a request to touch p: callers may pass
+        // an empty vector's data(), which can be null, and memcpy(p, ..., 0)
+        // with a null pointer is undefined even though it copies nothing.
+        if (r == 0) return 0;
         size_t at = (head_ + skip) % cap_;
         size_t first = std::min(r, cap_ - at);
         std::memcpy(p, buf_.get() + at, first);
