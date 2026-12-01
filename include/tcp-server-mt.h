@@ -4330,13 +4330,23 @@ inline void sub_reactor::drain_wakeup() noexcept {
     (void)r;
 }
 
+// Runs the queued cross-thread tasks and delivers the close notifications they
+// produce. The per-task flush is what lets a callback's stop() take effect
+// before the rest of the batch, and keeps a close notification from waiting
+// behind unrelated tasks. The final flush is unconditional: a callback run by
+// the event-dispatch flush can synchronously tear down another connection
+// (send_to's fast path failing epoll_ctl), and that notification must not wait
+// for the next loop iteration. One batch is delivered per flush; a callback
+// that closes yet another connection defers that new notification to the next
+// pass, rather than looping inside this one.
 inline void sub_reactor::process_pending() noexcept {
     {
         std::lock_guard<std::mutex> lk(pending_mutex_);
-        if (pending_tasks_.empty()) return;
-        active_tasks_.swap(pending_tasks_);
-        server_->stats_ref().pending_tasks_depth.fetch_sub(
-            active_tasks_.size(), std::memory_order_relaxed);
+        if (!pending_tasks_.empty()) {
+            active_tasks_.swap(pending_tasks_);
+            server_->stats_ref().pending_tasks_depth.fetch_sub(
+                active_tasks_.size(), std::memory_order_relaxed);
+        }
     }
     for (auto& t : active_tasks_) {
         // The tasks left after a break are dropped with their send_task
@@ -4658,8 +4668,9 @@ inline void sub_reactor::handle_task(close_task& task) noexcept {
         // hands its own reference to the deferred-close entry, so if queueing
         // that entry throws, the entry's destructor would drop the last
         // reference -- while drain_input_then_close() is still reading the
-        // connection. Holding it here costs nothing: the callbacks only run in
-        // flush_close_callbacks() below, after this scope is gone.
+        // connection. Holding it here costs nothing: process_pending() flushes
+        // the deferred callbacks after this task returns, once this scope --
+        // and the shared_ptr above -- is gone.
         std::shared_ptr<connection> c = it->second;
         // Default (graceful): this is an application-level "we are done", so
         // the reply queued just before it must still reach the peer -- and so
@@ -4667,7 +4678,6 @@ inline void sub_reactor::handle_task(close_task& task) noexcept {
         // not read yet.
         drain_input_then_close(c.get());
     }
-    flush_close_callbacks();
 }
 
 inline void sub_reactor::handle_task(finish_peer_closed_task& task) noexcept {
@@ -6095,7 +6105,6 @@ inline void sub_reactor::loop() noexcept {
             // to join.
             flush_close_callbacks();
             process_pending();
-            flush_close_callbacks();
 
             auto now = std::chrono::steady_clock::now();
             if (now - last_tick >= std::chrono::milliseconds(tick_ms)) {
