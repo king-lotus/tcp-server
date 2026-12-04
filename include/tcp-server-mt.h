@@ -577,6 +577,15 @@ struct server_stats {
     // version was not, so the operator looks in a different place.
     std::atomic<uint64_t> unknown_frame_types{0};
     std::atomic<uint64_t> idle_timeouts{0};
+    // Deadline-sweep slices run, and the most connections any one slice
+    // visited. The second is a work-division figure, not a stall bound: with
+    // slicing active it sits at the per-slice cap however many connections
+    // there are, but a slice also performs the closes it selected, so a
+    // near-cap reading says nothing about how late a deadline fired. A value
+    // near the connection count means the tick had no slots to divide the
+    // cycle in (e.g. tick_ms=1), or the per-slice raise hit its cap.
+    std::atomic<uint64_t> sweep_slices{0};
+    std::atomic<uint64_t> sweep_slice_max{0};
     // A partial frame did not complete within frame_assembly_timeout_ms. Unlike
     // idle_timeouts, this fires while bytes are still arriving.
     std::atomic<uint64_t> frame_assembly_timeouts{0};
@@ -2904,6 +2913,12 @@ struct connection {
     std::atomic<size_t> pending_bytes{0};
     // Worker-owned continuation after a parsing budget.
     bool read_pending = false;
+    // The interest mask the kernel currently holds for this fd (EPOLLIN |
+    // EPOLLOUT subset), tracked so apply_interest() can skip an epoll_ctl(MOD)
+    // that would change nothing. Written only where this reactor calls
+    // epoll_ctl for the fd: the ADD at accept and apply_interest().
+    // Reactor-thread-only.
+    uint32_t registered_events = 0;
     connection* read_next = nullptr;
     connection* read_prev = nullptr;
     std::shared_ptr<admission_ticket> admission;
@@ -3006,11 +3021,11 @@ enum class sweep_action {
     stalled,    // bytes arriving, frame never completing -> forced
 };
 
-// One tick's worth of inputs, so the classifier never reads the clock or the
+// One slice's worth of inputs, so the classifier never reads the clock or the
 // live config: those are read once, at the top of do_tick, and shared by the
-// whole walk -- two connections cannot disagree about which tick it is.
+// whole slice -- two connections cannot disagree about which instant it is.
 struct sweep_ctx {
-    int64_t now           = 0;  // ms, one clock read per tick
+    int64_t now           = 0;  // ms, one clock read per slice
     int64_t cutoff        = 0;  // now - idle_timeout_ms
     int64_t linger        = 0;  // close_linger_ms
     int64_t frame_timeout = 0;  // resolved_frame_assembly_timeout_ms
@@ -3129,6 +3144,9 @@ class sub_reactor {
     // work at all, which drain_input_then_close() uses to tell "the peer asked
     // for nothing more" from "answers are queued behind us".
     int  handle_read(connection* c) noexcept;
+    // Serve a readable connection and put its replies on the wire before the
+    // reactor moves to the next one (see the definition).
+    void serve_readable(connection* c) noexcept;
     void handle_write(connection* c) noexcept;
     void parse_frames(connection* c, int& frames_left) noexcept;
     // graceful=true: whatever we still owe the peer is delivered before the
@@ -3169,6 +3187,7 @@ class sub_reactor {
     struct state_guard {
         explicit state_guard(connection* c) noexcept {
 #ifndef NDEBUG
+            assert(c != nullptr);
             c_ = c;
             check();
 #else
@@ -3183,9 +3202,7 @@ class sub_reactor {
         state_guard(const state_guard&) = delete;
         state_guard& operator=(const state_guard&) = delete;
 #ifndef NDEBUG
-        void check() const noexcept {
-            if (c_) c_->check_invariants();
-        }
+        void check() const noexcept { c_->check_invariants(); }
         connection* c_ = nullptr;
 #endif
     };
@@ -3262,6 +3279,48 @@ class sub_reactor {
     void schedule_read(connection* c) noexcept;
     void unschedule_read(connection* c) noexcept;
     connection* read_head_ = nullptr;
+    // The connection whose service window is open: arm_write/disarm_write only
+    // change the machine's write flag for it, and serve_readable() applies the
+    // interest once when the window closes. Null outside a window.
+    connection* defer_interest_ = nullptr;
+
+    // The deadline sweep, sliced. A cycle visits every connection once per
+    // tick_ms (see do_tick); these say where the cycle in progress is.
+    // sweep_buckets_ == 0 means none is in progress.
+    size_t  sweep_buckets_ = 0;       // bucket_count at cycle start
+    size_t  sweep_next_bucket_ = 0;   // first bucket the next slice visits
+    size_t  sweep_slices_ = 1;        // slices this cycle is divided into
+    size_t  sweep_slice_ = 0;         // slices already run
+    int64_t sweep_cycle_start_ms_ = 0;
+    int64_t next_slice_ms_ = 0;       // when the next slice is due
+    // A slice ends once it has visited this many connections (~0.3 us each of
+    // classification, so the walk itself is tens of microseconds) or scanned
+    // this many buckets (the empty ones are cheap but not free in a pre-sized
+    // table). The connection figure is a floor: do_tick() raises it when the
+    // tick has too few 1 ms slots to space that many slices, up to
+    // k_sweep_slice_max. The closes a slice then performs are additional: when
+    // many deadlines expire together a slice costs far more than its walk.
+    // Slices are cut by what they visit, not by a range of buckets: connection
+    // ids are sequential and std::hash<uint64_t> is the identity, so the
+    // connections of a pre-sized table all sit in its first few buckets.
+    static constexpr size_t k_sweep_slice = 128;
+    // The raise is capped so one do_tick() call cannot walk the whole table
+    // when the tick leaves no slots to space slices in (tick_ms=1). A cycle
+    // then spans several ticks instead: a bounded slice beats a full scan.
+    static constexpr size_t k_sweep_slice_max = 1024;
+    static constexpr size_t k_sweep_buckets = 16384;
+    // A long event batch can leave several slices due at once. Catch up within
+    // this budget rather than one slice per loop iteration, and cap it rather
+    // than draining the whole backlog: an unbounded catch-up would turn the
+    // lag into exactly the full-scan stall this design removes. The budget
+    // bounds the extra work per iteration, not deadline lateness. When a
+    // slice's close work exceeds it (many deadlines expiring together), or the
+    // event batch between slices is long, a cycle spans several iterations
+    // and a deadline can fire later than one tick. A quiet reactor never
+    // reaches the budget because its next slice is in the future.
+    static constexpr int64_t k_sweep_catchup_ms = 8;
+    // Connections one slice visits, fixed for the cycle.
+    size_t sweep_per_slice_ = 128;
     connection* read_tail_ = nullptr;
 
     // Per-reactor traffic counters, each on its own cache line and published by
@@ -4246,6 +4305,11 @@ inline bool sub_reactor::start() noexcept {
         pending_tasks_.reserve(pending_task_cap_);
         active_tasks_.reserve(pending_task_cap_);
         frame_scratch_.resize(MAX_FRAME_PAYLOAD);
+        // A rehash is an O(connections) pause on this thread, and a connect
+        // burst is exactly when one would land. Sized for half again this
+        // reactor's fair share, so a moderately uneven spread does not reach
+        // it.
+        conns_.reserve(std::max<size_t>(1024, share + share / 2));
     } catch (...) {
         ::close(wake_fd_); ::close(epoll_fd_);
         wake_fd_ = epoll_fd_ = -1; running_.store(false); return false;
@@ -4446,6 +4510,7 @@ inline void sub_reactor::handle_task(
             return;  // The task's fd_guard closes the descriptor.
         }
         c->fd = t.fd.release();
+        c->registered_events = EPOLLIN;   // what the ADD above registered
         if (server_->cfg_.socket_send_buffer_bytes > 0) {
             const size_t asked = server_->cfg_.socket_send_buffer_bytes;
             int sndbuf = asked > static_cast<size_t>(INT_MAX)
@@ -4723,17 +4788,26 @@ inline void sub_reactor::handle_task(park_close_task& task) noexcept {
 inline void sub_reactor::apply_interest(connection* c,
                                         const char* fail_reason) noexcept {
     if (c->fd < 0) return;
+    // The kernel already holds exactly this set: nothing to tell it. This is
+    // what makes arm-then-disarm inside one service window free, and what stops
+    // a resume or a redundant arm from costing a syscall.
+    const uint32_t want = c->sm.interest();
+    if (want == c->registered_events) return;
     struct epoll_event ev{};
     ev.data.u64 = c->id;
-    ev.events = c->sm.interest();
-    if (syscall_policy::epoll_ctl(epoll_fd_, EPOLL_CTL_MOD, c->fd, &ev) == 0)
+    ev.events = want;
+    if (syscall_policy::epoll_ctl(epoll_fd_, EPOLL_CTL_MOD, c->fd, &ev) == 0) {
+        c->registered_events = want;
         return;
+    }
     if (errno == ENOENT) {
         // Registered set out of sync (fd was re-added elsewhere): restore it
         // with ADD.
         if (syscall_policy::epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, c->fd, &ev) ==
-            0)
+            0) {
+            c->registered_events = want;
             return;
+        }
     }
     server_->stats_ref().epoll_ctl_errors.fetch_add(
         1, std::memory_order_relaxed);
@@ -4746,6 +4820,10 @@ inline void sub_reactor::arm_write(connection* c) noexcept {
     // each time bytes arrive would spin this reactor on level-triggered
     // EPOLLOUT for the rest of the connection's life.
     if (c->fd < 0 || !c->sm.on_set_write(true)) return;
+    // Inside this connection's service window the registration is settled once,
+    // at the end of it (serve_readable): the reply is usually on the wire by
+    // then and the write interest never needs to reach the kernel at all.
+    if (defer_interest_ == c) return;
     apply_interest(c, "epoll write registration failed");
 }
 
@@ -4766,6 +4844,7 @@ inline void sub_reactor::disarm_write(connection* c) noexcept {
     // already established there is nothing left to write. Leaving it to the
     // caller is what keeps this function a plain state transition.
     if (!c->sm.on_set_write(false)) return;
+    if (defer_interest_ == c) return;   // settled at the end of the window
     apply_interest(c, "epoll write registration failed");
 }
 
@@ -4908,6 +4987,12 @@ inline int sub_reactor::handle_read(connection* c) noexcept {
     // outside -- and only the second one has something to wait for.
     auto dispatched = [&frames_left] { return k_frame_budget - frames_left; };
 
+    // A recv() that returned less than it was offered found the socket's queue
+    // empty at that instant. Probing again would only learn EAGAIN, a syscall
+    // per request; level-triggered epoll reports anything that arrives after
+    // (including the peer's FIN, which is then observed once, as before), so
+    // nothing can be missed.
+    bool short_read = false;
     for (;;) {
         if (!server_->is_running()) return dispatched();
         // Parse whatever is already a complete frame
@@ -4953,11 +5038,13 @@ inline int sub_reactor::handle_read(connection* c) noexcept {
         // offers at least one byte. Near the end of the ring it offers only the
         // contiguous piece, down to one byte; the next recv() starts at the
         // wrapped tail. A read is never split across the wrap.
+        if (short_read) return dispatched();
         size_t want = std::min(c->rbuf.write_span(),
                                static_cast<size_t>(bytes_left));
         assert(want > 0);
         ssize_t n = syscall_policy::recv(c->fd, c->rbuf.write_ptr(), want, 0);
         if (n > 0) {
+            short_read = static_cast<size_t>(n) < want;
             c->rbuf.commit(static_cast<size_t>(n));
             bytes_left -= static_cast<int>(n);
             // Only ever read by drain_input_then_close(), which zeroes it
@@ -5010,6 +5097,44 @@ inline int sub_reactor::handle_read(connection* c) noexcept {
             close_conn(c, "recv error", false); return dispatched();
         }
     }
+}
+
+// A connection's service window: read what it sent, run its handlers, and put
+// the replies on the wire before the reactor looks at the next ready
+// connection.
+//
+// Without this the replies waited for EPOLLOUT: arm_write() cost an epoll_ctl,
+// the write happened one epoll_wait later -- after every other connection in
+// the batch had been read -- and disarm_write() cost another epoll_ctl. A
+// request's service time grew with the number of requests that arrived with it
+// (11 us at 8, 84 us at 64, 368 us at 256, for a few us of work each), and
+// every response paid three extra syscalls.
+//
+// Here the eager drain is handle_write() itself, run exactly when EPOLLOUT
+// would have fired for a write interest this window created: the same drain,
+// the same budget, the same FIN and peer-FIN handling. Whatever does not fit in
+// the socket buffer stays armed and EPOLLOUT resumes it as before. The window
+// defers the epoll registration (defer_interest_), and apply_interest() skips a
+// MOD that changes nothing, so a reply that left in one sendmsg costs no
+// epoll_ctl at all.
+inline void sub_reactor::serve_readable(connection* c) noexcept {
+    defer_interest_ = c;
+    handle_read(c);
+    // A peer FIN can have parked the close and deferred the
+    // finish_peer_closed round. Do not drain here: the event loop's EPOLLOUT
+    // (or the deferred task) must be the single post-drain call, or a second
+    // handle_write before process_pending sees wbuf empty while queued replies
+    // are still reserved (pending_bytes > 0), re-enters finish_peer_closed, and
+    // closes gracefully over them.
+    if (!c->sm.closed() && c->sm.write_armed() && !c->sm.peer_closed())
+        handle_write(c);
+    defer_interest_ = nullptr;
+    if (!c->sm.closed())
+        apply_interest(c, "epoll interest registration failed");
+    // The window is the only place a registration may lag the machine; nothing
+    // leaves it behind.
+    assert(c->sm.closed() || c->fd < 0 ||
+           c->registered_events == c->sm.interest());
 }
 
 inline void sub_reactor::handle_write(connection* c) noexcept {
@@ -5856,70 +5981,118 @@ inline void sub_reactor::unschedule_read(connection* c) noexcept {
     c->read_pending = false;
 }
 
+// One slice of the deadline sweep.
+//
+// The sweep used to visit every connection in one pass, on the reactor thread,
+// every tick_ms. It costs about 0.3 us per connection (each is its own heap
+// object, so it is cache-miss bound): 2.5 ms with 9,000 connections, measured.
+// Every request that arrived during it waited for it, which is what made the
+// p99 of a server with many idle connections ~30x worse than the same server
+// with none, while the median did not move.
+//
+// The rule is unchanged -- every connection is classified by classify_sweep
+// exactly as before -- only the work is divided: a cycle starts every tick_ms
+// and walks the hash buckets in slices of at least k_sweep_slice connections
+// (raised, up to k_sweep_slice_max, when the tick has too few 1 ms slots to
+// space that many slices), spaced across the period. When the reactor keeps
+// up with its event batches, every connection is visited once per tick_ms and
+// a deadline fires within one tick of its due time. When it does not -- a long
+// handler batch, or more simultaneous expiries than the catch-up budget can
+// absorb -- a cycle spans several ticks and deadlines can be correspondingly
+// late: the sweep bounds the work done per loop iteration, not the lateness.
+// The walk resumes by bucket index, so no iterator outlives a slice; the
+// connections that act are collected and acted on at the end of the slice, as
+// before, so nothing is erased under the walk. A server with few connections
+// has one slice per cycle: the old behavior exactly.
+//
+// A rehash would renumber the buckets under a cycle in progress; the map is
+// reserved at start so that does not happen in practice, and if it does the
+// cycle simply begins again.
 inline void sub_reactor::do_tick() noexcept {
+    const int64_t now = now_ms();
+    const int tick_ms = server_->tick_ms();
+    if (sweep_buckets_ == 0 || conns_.bucket_count() != sweep_buckets_) {
+        sweep_cycle_start_ms_ = now;
+        sweep_buckets_ = conns_.bucket_count();
+        sweep_next_bucket_ = 0;
+        sweep_slice_ = 0;
+        // Slices are spaced across the period and never closer than a
+        // millisecond (the clock's grain and the epoll_wait timeout's), so the
+        // tick offers tick_ms slots. Some go to scanning empty buckets; the
+        // rest bound how few connections a slice may visit. Smaller slices
+        // than that would not be spaced out but run back to back, which is
+        // a burst of non-blocking iterations and defeats the point. The raise
+        // is capped: tick_ms=1 has one slot, and without the cap the slice
+        // would become a full scan; the cycle then spans several ticks.
+        const size_t slots = static_cast<size_t>(std::max(tick_ms, 1));
+        const size_t for_buckets =
+            std::min(slots - 1, (sweep_buckets_ + k_sweep_buckets - 1) /
+                                    k_sweep_buckets);
+        const size_t for_conns = std::max<size_t>(1, slots - for_buckets);
+        sweep_per_slice_ = std::min<size_t>(
+            k_sweep_slice_max,
+            std::max<size_t>(k_sweep_slice,
+                             (conns_.size() + for_conns - 1) / for_conns));
+        sweep_slices_ = std::max<size_t>(
+            1, std::min<size_t>(
+                   (conns_.size() + sweep_per_slice_ - 1) / sweep_per_slice_ +
+                       for_buckets,
+                   slots));
+    }
+
     detail::sweep_ctx ctx{};
-    ctx.now           = now_ms();
+    ctx.now           = now;
     ctx.cutoff        = ctx.now - server_->idle_timeout_ms();
     ctx.linger        = server_->close_linger_ms();
     ctx.frame_timeout = server_->cfg_.resolved_frame_assembly_timeout_ms();
     ctx.low_watermark = server_->cfg_.resolved_read_low_watermark_bytes();
-    // Every due close is collected during the walk and performed after it,
-    // because close_conn is not always content to park the connection. Three
-    // ways in reach from a single call all erase from conns_ -- the map this
-    // range-for is holding an iterator into:
-    //   - a connection that has already sent its FIN goes straight to
-    //     teardown_closed (park_close returns early on fin_sent);
-    //   - park_close's own drain may fail (a peer that vanished and RST'd) and
-    //     takes the same teardown;
-    //   - arm_write/disarm_write abort the connection if epoll_ctl fails.
-    // none of them is reachable from the sweep today on purpose; all of them
-    // are reachable by accident. Moving the closes out of the loop makes the
-    // question moot instead of documented, which is stronger than the assert
-    // that would otherwise stand in for it -- an assert is compiled out under
-    // NDEBUG, leaving production with nothing.
-    //
-    // The connections are carried as shared_ptr: erase detaches them from
-    // conns_ between being chosen and being closed, and nothing else holds a
-    // reference across that gap.
     using connection_ptr = std::shared_ptr<connection>;
     std::vector<connection_ptr> wanted;    // queue refused; sweep owes a close
     std::vector<connection_ptr> resumable;  // paused, backlog below low
     std::vector<connection_ptr> idle;      // graceful: may still owe bytes
     std::vector<connection_ptr> expired;   // past its deadline: forced
     std::vector<connection_ptr> stalled;   // frame never completed
-    // The priority between the five buckets, and the condition behind each,
-    // live in detail::classify_sweep. What is left here is the one thing that
-    // function must not do -- mutating the close request it reports on -- and
-    // the counting, which belongs to the stats the sweep owns rather than to
-    // the state being classified.
-    for (auto& kv : conns_) {
-        connection* c = kv.second.get();
-        // Consume the flag here: claiming is a mutation the classifier must
-        // not perform, so it stays a pure function of the connection's state
-        // and can be used as a test oracle against this very walk.
-        const bool claimed = c->sm.take_close_wanted();
-        switch (detail::classify_sweep(*c, ctx, claimed)) {
-            case detail::sweep_action::wanted:
-                wanted.push_back(kv.second);
-                break;
-            case detail::sweep_action::expired:
-                expired.push_back(kv.second);
-                break;
-            case detail::sweep_action::resumable:
-                resumable.push_back(kv.second);
-                break;
-            case detail::sweep_action::idle:
-                server_->stats_ref().idle_timeouts.fetch_add(
-                    1, std::memory_order_relaxed);
-                idle.push_back(kv.second);
-                break;
-            case detail::sweep_action::stalled:
-                server_->stats_ref().frame_assembly_timeouts.fetch_add(
-                    1, std::memory_order_relaxed);
-                stalled.push_back(kv.second);
-                break;
-            case detail::sweep_action::none: break;
+    const size_t first = sweep_next_bucket_;
+    size_t bucket = first;
+    size_t visited = 0;
+    while (bucket < sweep_buckets_ && visited < sweep_per_slice_ &&
+           bucket - first < k_sweep_buckets) {
+        for (auto it = conns_.begin(bucket); it != conns_.end(bucket); ++it) {
+            ++visited;
+            connection* c = it->second.get();
+            const bool claimed = c->sm.take_close_wanted();
+            switch (detail::classify_sweep(*c, ctx, claimed)) {
+                case detail::sweep_action::wanted:
+                    wanted.push_back(it->second);
+                    break;
+                case detail::sweep_action::expired:
+                    expired.push_back(it->second);
+                    break;
+                case detail::sweep_action::resumable:
+                    resumable.push_back(it->second);
+                    break;
+                case detail::sweep_action::idle:
+                    server_->stats_ref().idle_timeouts.fetch_add(
+                        1, std::memory_order_relaxed);
+                    idle.push_back(it->second);
+                    break;
+                case detail::sweep_action::stalled:
+                    server_->stats_ref().frame_assembly_timeouts.fetch_add(
+                        1, std::memory_order_relaxed);
+                    stalled.push_back(it->second);
+                    break;
+                case detail::sweep_action::none: break;
+            }
         }
+        ++bucket;
+    }
+    {
+        server_stats& st = server_->stats_ref();
+        st.sweep_slices.fetch_add(1, std::memory_order_relaxed);
+        uint64_t seen = st.sweep_slice_max.load(std::memory_order_relaxed);
+        while (visited > seen &&
+               !st.sweep_slice_max.compare_exchange_weak(
+                   seen, visited, std::memory_order_relaxed)) {}
     }
     for (auto& c : wanted)    drain_input_then_close(c.get());
     for (auto& c : resumable) resume_read(c.get());
@@ -5927,6 +6100,23 @@ inline void sub_reactor::do_tick() noexcept {
     for (auto& c : expired) close_conn(c.get(), "close linger expired", false);
     for (auto& c : stalled)
         close_conn(c.get(), "frame assembly timeout", false);
+
+    sweep_next_bucket_ = bucket;
+    ++sweep_slice_;
+    if (bucket >= sweep_buckets_) {          // the cycle is complete
+        sweep_buckets_ = 0;
+        next_slice_ms_ = sweep_cycle_start_ms_ + tick_ms;
+    } else {
+        // Spaced across the period. A cycle that needs more slices than it
+        // planned (only when the per-slice cap binds) runs the rest back to
+        // back from the tick boundary; if that work does not fit, the cycle
+        // overruns into later loop iterations rather than stalling here.
+        next_slice_ms_ = std::min<int64_t>(
+            sweep_cycle_start_ms_ +
+                static_cast<int64_t>(sweep_slice_) * tick_ms /
+                    static_cast<int64_t>(sweep_slices_),
+            sweep_cycle_start_ms_ + tick_ms);
+    }
 }
 
 inline void sub_reactor::publish_stats() noexcept {
@@ -5972,8 +6162,8 @@ inline void sub_reactor::loop() noexcept {
     multi_reactor_server::callback_scope callbacks(server_);
     try {
         std::array<struct epoll_event, 1024> events{};
-        auto last_tick = std::chrono::steady_clock::now();
         const int tick_ms = server_->tick_ms();
+        next_slice_ms_ = now_ms() + tick_ms;
 
         while (running_.load(std::memory_order_acquire) &&
                server_->is_running()) {
@@ -6010,10 +6200,15 @@ inline void sub_reactor::loop() noexcept {
                     unschedule_read(read_head_); continue;
                 }
                 auto c = it->second;
-                handle_read(c.get());
+                serve_readable(c.get());
             }
             publish_stats();
-            const int wait_ms = read_head_ ? 0 : tick_ms;
+            // Sleep until the next sweep slice is due, at most tick_ms; with a
+            // slice overdue there is nothing to wait for.
+            const int64_t until_slice = next_slice_ms_ - now_ms();
+            const int wait_ms = read_head_ ? 0
+                : static_cast<int>(std::min<int64_t>(
+                      std::max<int64_t>(until_slice, 0), tick_ms));
             const bool measure_lag = server_->latency_histograms_enabled();
             std::chrono::steady_clock::time_point wait_start{};
             if (measure_lag) {
@@ -6086,7 +6281,7 @@ inline void sub_reactor::loop() noexcept {
                 // already sent was dropped (measured: clean client close after
                 // the server's FIN -> reason "hup/err", aborted=1).
                 if (ev & EPOLLIN) {
-                    handle_read(c);
+                    serve_readable(c);
                     if (c->sm.closed())
                         continue;
                 } else if (ev & EPOLLHUP) {
@@ -6106,10 +6301,13 @@ inline void sub_reactor::loop() noexcept {
             flush_close_callbacks();
             process_pending();
 
-            auto now = std::chrono::steady_clock::now();
-            if (now - last_tick >= std::chrono::milliseconds(tick_ms)) {
-                last_tick = now;
-                do_tick();
+            if (now_ms() >= next_slice_ms_) {
+                const int64_t sweep_until_ms =
+                    now_ms() + k_sweep_catchup_ms;
+                do {
+                    do_tick();
+                } while (now_ms() >= next_slice_ms_ &&
+                         now_ms() < sweep_until_ms);
             }
         }
         publish_stats();

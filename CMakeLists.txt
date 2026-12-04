@@ -45,7 +45,10 @@ if(TCP_BUILD_SUITES)
         watermark
         hardening
         frame_codec
-        latency_histograms)
+        latency_histograms
+        sweep_slices
+        write_through
+        review_stress)
 
     # The seam suite selects a policy type at compile time. It is a separate
     # target because that macro must not leak into the other suites: one
@@ -79,8 +82,12 @@ if(TCP_BUILD_SUITES)
     target_link_libraries(tcp_server_fsm_test PRIVATE tcp_server_mt)
     target_include_directories(tcp_server_fsm_test PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/verify/support")
+    # The escaped quotes are deliberate: CMake passes them through to the
+    # compiler, which needs a string literal for `#include NEWH`. The old
+    # single-quoted form was re-quoted by newer CMake versions and expanded to
+    # a value the preprocessor rejected.
     target_compile_definitions(tcp_server_fsm_test PRIVATE
-        NEWH='"tcp-server-mt.h"' OLDH='"tcp-server-mt.prev.h"')
+        NEWH=\"tcp-server-mt.h\" OLDH=\"tcp-server-mt.prev.h\")
 
     # TSan reserves a fixed shadow region and dies on kernels that hand out
     # high vm.mmap_rnd_bits. verify/run.sh wraps those runs in `setarch -R`,
@@ -93,7 +100,7 @@ if(TCP_BUILD_SUITES)
         endif()
     endif()
 
-    # The same seventeen runs run.sh performs: fifteen suites, plus the two
+    # The same twenty runs run.sh performs: eighteen suites, plus the two
     # that run a second time at a different reactor count.
     add_test(NAME close_semantics
              COMMAND ${TCP_TEST_PREFIX} $<TARGET_FILE:close_semantics>)
@@ -129,6 +136,12 @@ if(TCP_BUILD_SUITES)
              COMMAND ${TCP_TEST_PREFIX} $<TARGET_FILE:syscall_seam>)
     add_test(NAME latency_histograms
              COMMAND ${TCP_TEST_PREFIX} $<TARGET_FILE:latency_histograms>)
+    add_test(NAME sweep_slices
+             COMMAND ${TCP_TEST_PREFIX} $<TARGET_FILE:sweep_slices>)
+    add_test(NAME write_through
+             COMMAND ${TCP_TEST_PREFIX} $<TARGET_FILE:write_through>)
+    add_test(NAME review_stress
+             COMMAND ${TCP_TEST_PREFIX} $<TARGET_FILE:review_stress>)
     add_test(NAME frame_codec
              COMMAND ${TCP_TEST_PREFIX} $<TARGET_FILE:frame_codec>)
     add_test(NAME tcp_server_fsm_test
@@ -143,11 +156,12 @@ if(TCP_BUILD_SUITES)
                          reactor_spread_2_reactors config_budget
                          harness_selftest watermark hardening frame_codec
                          tcp_server_fsm_test syscall_seam latency_histograms
+                         sweep_slices write_through review_stress
                          PROPERTIES TIMEOUT 300)
 endif()
 
 if(TCP_BUILD_BENCH)
-    foreach(bench rss rx send floor)
+    foreach(bench rss rx send floor latency busy_sweep)
         add_executable(bench_${bench} verify/bench/${bench}.cpp)
         target_link_libraries(bench_${bench} PRIVATE tcp_server_mt)
         if(NOT MSVC)

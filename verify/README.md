@@ -14,6 +14,19 @@ bash verify/run.sh        # 默认配置；ENABLE_ASAN=1 / ENABLE_TSAN=1 追加�
 - 头文件被多个翻译单元包含时的 ODR/重复定义问题
 - syscall seam 的六条失败路径：用编译期 policy 一次性注入 `recv` / `sendmsg` / `shutdown` / `epoll_ctl` / `accept4` 的 errno，断言原有计数与 FIN/RST 行为，不再依赖 fork 或降 rlimit
 
+## 延迟与 sweep 套件
+
+- `sweep_slices.cpp`：T1 在 3000 / 600 条空闲连接上断言期限不早于超时、不晚于
+  一个 tick（sanitizer 下放宽），并检查单切片访问数不再接近全表；T2 在 10 ms
+  tick 下做连接 churn，断言无泄漏；T3 用 5500 条连接验证超出预分配表后仍被完整清扫。
+- `write_through.cpp`：FIN 紧跟请求、4 KiB 窗口下写不完的回复、分段到达的帧、
+  同时突发；断言每个请求都被回答、没有回复滞留。
+- `review_stress.cpp`：零拷贝 payload 跨 ring 回绕的逐字节校验；空闲 reactor 上
+  的 eventfd 合并唤醒不丢通知。
+
+1/8/16/32/64 ms 追赶预算的实测、16 ms 波动的原因和切片大小实验见
+[docs/deadline-sweep.md](../docs/deadline-sweep.md)。
+
 The FSM suite is the one that opens no sockets. It compiles
 the working-tree `conn_machine` and the checked-in `tcp-server-mt.prev.h`
 (the `close_fsm` at the branch point) into different namespaces, then checks

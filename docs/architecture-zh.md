@@ -99,17 +99,21 @@ industrial::multi_reactor_server server(cfg);
 while (running && server->is_running()) {
     处理本 reactor 的待读连接（最多 64 条，每条 handle_read 有预算）
     发布 frames_recv_local_ → stats.frames_recv
-    epoll_wait(..., read_head_ ? 0 : tick_ms)
+    epoll_wait(..., read_head_ ? 0 : min(到下一个切片的毫秒数, tick_ms))
     处理 EPOLLIN / EPOLLOUT / EPOLLERR   // HUP 与 IN 同到走读路径
     flush_close_callbacks()     // 延迟的关闭回调
     process_pending()          // 任务队列，整批事件处理完后统一跑
     flush_close_callbacks()
-    到 tick 点则 do_tick()     // 空闲与 linger 扫描
+    到切片点则 do_tick()，并在 8 ms 预算内追赶已到期的切片
 }
 ```
 
 `read_head_` 非空时 `epoll_wait` 超时为 0：本 reactor 还有欠读的连接，处理完再等。
-`do_tick()` 只在 `tick_ms` 到达时运行；空闲超时和关闭 linger 都按 tick 粒度检查。
+`do_tick()` 由 `next_slice_ms_` 驱动：每个 `tick_ms` 开始一轮 deadline sweep，一轮被
+切成多个切片，切片按计划分散在整个周期内。reactor 跟得上事件批次时，每条连接在
+每个 tick 内被访问一次，期限在一个 tick 内触发；handler 批次很长、或大量连接同时
+到期使单个切片超出追赶预算时，一轮扫描会跨多个 tick，期限可能晚于一个 tick。追赶
+预算限制的是每轮循环多做的工作量，不是期限延迟。
 
 ---
 
@@ -384,13 +388,15 @@ cleanup 完成。
 
 | 配置 | 默认 | 作用 |
 |---|---|---|
-| `tick_ms` | 500 | reactor 检查空闲/linger/帧装配期限的周期 |
+| `tick_ms` | 500 | deadline sweep 的周期：空闲/linger/帧装配期限由切片检查；也是 `epoll_wait` 的基准超时 |
 | `idle_timeout_ms` | 120000 | 超过这么久没收到任何字节，优雅关闭连接 |
 | `frame_assembly_timeout_ms` | `0`（= 5 × `idle_timeout_ms`） | 一个帧从第一个字节到装配完成的上限；超时中止连接 |
 | `close_linger_ms` | 5000 | 一次优雅关闭的总预算，从关闭被 park 起算：排空 wbuf、发 FIN、等对端 FIN；超时中止 |
 
-- 这些超时都只在 tick 边界检查，实际触发可能比配置值晚最多一个 `tick_ms`。
-  `start()` 在 `tick_ms` 大于任一超时时打印警告，但不会拒绝启动。
+- 这些超时由 deadline sweep 的切片检查，不是只在 tick 边界统一检查。reactor 跟得上
+  事件批次时，实际触发最多晚一个 `tick_ms`；handler 批次很长或大量连接同时到期时，
+  一轮扫描可能跨多个 tick，会晚得更多。`start()` 在 `tick_ms` 大于任一超时时打印
+  警告，但不会拒绝启动。
 - 空闲看的是 `last_recv_ms`（最后一次 `recv` 到字节的时间），不是最后一帧完成的
   时间。
 - 帧装配期限看的是 `frame_started_at_ms`（当前不完整帧的第一个字节），**不随后续
@@ -473,6 +479,8 @@ cleanup 完成。
 | `parse_errors` | magic 错或长度超限 |
 | `idle_timeouts` | 空闲超时触发 |
 | `frame_assembly_timeouts` | 不完整帧超过 `frame_assembly_timeout_ms`（字节仍在到达） |
+| `sweep_slices` | deadline sweep 已运行的切片数；连接少时每 tick 一片，连接多时把一轮扫描分摊到 tick 内。切片同时执行它选出的关闭动作，所以这是工作量计数，不是延迟保证 |
+| `sweep_slice_max` | 单个切片访问过的最大连接数；分片生效时稳定在每切片上限（通常 128，`tick_ms` 槽位不足时最高 1024），与连接总数无关。它是工作量分配指标，不是停顿/延迟上界；读到 1024 说明上限生效，而不是分片失效 |
 | `epoll_ctl_errors` | `epoll_ctl` 失败 |
 | `reactor_failures` | reactor 线程异常退出。该 reactor 被隔离：不再接新连接、其连接全部重置（关闭原因 `reactor failure`）；只要还有别的 reactor 存活，服务器继续服务 |
 | `accept_thread_failures` | accept 线程在运行时失败（`epoll_wait` 返回错误或 accept 循环抛异常）。启动时的描述符建立失败由 `start()` 报告，不计入此计数器。与 reactor 失败不同，它总是致命的：没有别的线程接受连接，服务器随即停止。与 `reactor_failures` 分开计数，便于和 `reactor_stats()` 对账 |

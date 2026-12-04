@@ -203,9 +203,34 @@ void case_shutdown_failure() {
 }
 
 void case_epoll_ctl_mod_failure() {
-    std::printf("E. epoll_ctl MOD failure during a park is counted and aborts\n");
+    std::printf("E. epoll_ctl MOD failure on a stalled write is counted "
+                "and aborts\n");
     seam_policy::reset();
-    harness::fixture f(base_config());
+
+    // Write-through drains a reply that fits in one sendmsg without ever
+    // arming EPOLLOUT, so the MOD this case needs only happens when the reply
+    // cannot leave: a 64 KiB reply against a 1 KiB socket send buffer leaves
+    // the write interest armed, and the service window's closing
+    // apply_interest() issues the MOD.
+    auto cfg = base_config();
+    cfg.socket_send_buffer_bytes = 1024;
+    cfg.wbuf_capacity = 2 << 20;
+    cfg.max_pending_bytes = 2 << 20;
+    std::atomic<industrial::multi_reactor_server*> running{nullptr};
+    harness::fixture f(cfg, [&](uint64_t id, const uint8_t*, size_t) {
+        static const std::vector<uint8_t> big(65536, 0x5a);
+        industrial::multi_reactor_server* s =
+            running.load(std::memory_order_acquire);
+        if (s != nullptr) {
+            // One frame fits the peer's receive buffer; the handler queues
+            // several so the write interest cannot be drained and the MOD is
+            // actually issued when the service window closes.
+            for (int i = 0; i < 8; ++i) {
+                (void)s->send_to(id, big.data(), big.size());
+            }
+        }
+    });
+    running.store(&f.server(), std::memory_order_release);
     harness::expect(f.started(), "server started");
     harness::peer p;
     harness::expect(!!p.connect(f.port()), "peer connected");
@@ -216,7 +241,7 @@ void case_epoll_ctl_mod_failure() {
     // otherwise the failure would be indistinguishable from a start() failure.
     seam_policy::epoll_ctl_op.store(EPOLL_CTL_MOD, std::memory_order_release);
     seam_policy::epoll_ctl_errno.store(EPERM, std::memory_order_release);
-    (void)p.send(frame_type::PING, nullptr, 0);
+    (void)p.send(frame_type::DATA, "x", 1);
 
     harness::expect(wait_for(2000, [&] {
         return counter(f.stats().epoll_ctl_errors) > before_errors;
