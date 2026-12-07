@@ -133,12 +133,39 @@ static void t3_burst_beyond_presize() {
     s.stop();
 }
 
+static void t4_presized_table_is_not_walked() {
+    std::puts("T4. a table pre-sized for max_connections is not scanned bucket by bucket");
+    srv::config c; c.bind_addr = "127.0.0.1"; c.num_reactors = 1; c.tick_ms = 1;
+    c.idle_timeout_ms = 60000; c.max_connections = 20000;
+    c.max_connections_per_ip = 0; c.backlog = 4096;
+    srv s(c); CHECK(s.start());
+    std::vector<int> fds;
+    for (int i = 0; i < 100; ++i) { int fd = dial(s.port()); if (fd >= 0) fds.push_back(fd); }
+    CHECK(wait_for([&] { return s.connection_count() == fds.size(); }, 5000));
+    const uint64_t before = s.stats().sweep_slices.load();
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    const uint64_t ran = s.stats().sweep_slices.load() - before;
+    std::printf("  100 live, max_connections=20000, tick=1 ms: %llu slices in 500 ms\n",
+                (unsigned long long)ran);
+    // One slice per tick is 500; the empty-bucket walk needs ~2 per tick
+    // (measured ~900). Sanitizer builds are slower and only need to stay
+    // bounded; the plain build pins the scheduling bound.
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+    CHECK(ran < 2000);
+#else
+    CHECK(ran < 700);
+#endif
+    for (int fd : fds) ::close(fd);
+    s.stop();
+}
+
 int main() {
     rlimit rl{}; getrlimit(RLIMIT_NOFILE, &rl); rl.rlim_cur = rl.rlim_max; setrlimit(RLIMIT_NOFILE, &rl);
     t1_deadlines_hold(1, 3000, 800, 100);
     t1_deadlines_hold(2, 600, 500, 50);       // few connections: one slice per cycle, the old behavior
     t2_churn();
     t3_burst_beyond_presize();
+    t4_presized_table_is_not_walked();
     std::printf("\n%s (%d failures)\n", fails ? "FAILED" : "ALL PASSED", fails);
     return fails != 0;
 }

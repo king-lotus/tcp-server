@@ -19,9 +19,14 @@ became roughly 30x worse than the same server with none.
 The sliced sweep keeps the rule — every connection is classified by
 `classify_sweep`, once per cycle — and divides the work:
 
-- a cycle walks the hash buckets from `sweep_next_bucket_`;
-- one slice visits at least `k_sweep_slice` (128) connections, or scans
-  `k_sweep_buckets` (16384) buckets, whichever comes first;
+- a cycle walks the populated hash buckets from `sweep_next_bucket_`. A
+  one-bit-per-bucket index is maintained on insert and erase and rebuilt when
+  the map's bucket count changes, so the walk jumps over empty regions: a cycle
+  costs O(live connections + bucket_count/64), not O(bucket_count), even when
+  `max_connections` pre-sizes the map far above the live count;
+- one slice visits at least `k_sweep_slice` (128) connections. If the bucket
+  index is unusable (its allocation failed), the walk falls back to scanning at
+  most `k_sweep_buckets` (16384) buckets;
 - slices are spaced across `tick_ms`, and `next_slice_ms_` also drives the
   `epoll_wait` timeout;
 - when a slice is due, `do_tick()` runs it, then the loop's catch-up repeats

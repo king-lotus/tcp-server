@@ -3215,6 +3215,16 @@ class sub_reactor {
     void apply_resume(connection* c, const read_resume& r) noexcept;
     void maybe_resume_read(connection* c) noexcept;
     void do_tick() noexcept;
+    // Bucket index for the deadline sweep. Marked on insert, cleared on erase
+    // and rebuilt when the map's bucket count changes; it lets a slice jump to
+    // the next populated bucket instead of touching a pre-sized empty table.
+    // All are noexcept: a failed rebuild leaves the index unusable and the
+    // walk falls back to scanning every bucket.
+    void sweep_index_rebuild() noexcept;
+    void sweep_index_mark(uint64_t id) noexcept;
+    void sweep_index_clear(size_t bucket) noexcept;
+    bool sweep_index_usable() const noexcept;
+    size_t sweep_next_occupied(size_t bucket) const noexcept;
     drain_outcome drain_wbuf_to_socket(connection* c) noexcept;
     // Typed queue tasks. Sends and closes are inline (no std::function
     // allocation); a new connection is rare enough to keep behind a unique_ptr,
@@ -3294,20 +3304,22 @@ class sub_reactor {
     int64_t sweep_cycle_start_ms_ = 0;
     int64_t next_slice_ms_ = 0;       // when the next slice is due
     // A slice ends once it has visited this many connections (~0.3 us each of
-    // classification, so the walk itself is tens of microseconds) or scanned
-    // this many buckets (the empty ones are cheap but not free in a pre-sized
-    // table). The connection figure is a floor: do_tick() raises it when the
-    // tick has too few 1 ms slots to space that many slices, up to
-    // k_sweep_slice_max. The closes a slice then performs are additional: when
-    // many deadlines expire together a slice costs far more than its walk.
-    // Slices are cut by what they visit, not by a range of buckets: connection
-    // ids are sequential and std::hash<uint64_t> is the identity, so the
-    // connections of a pre-sized table all sit in its first few buckets.
+    // classification, so the walk itself is tens of microseconds). The
+    // connection figure is a floor: do_tick() raises it when the tick has too
+    // few 1 ms slots to space that many slices, up to k_sweep_slice_max. The
+    // closes a slice then performs are additional: when many deadlines expire
+    // together a slice costs far more than its walk. Slices are cut by what
+    // they visit, not by a range of buckets: the bucket index jumps to the
+    // next populated bucket, so empty space in a pre-sized table does not
+    // multiply the slice count.
     static constexpr size_t k_sweep_slice = 128;
     // The raise is capped so one do_tick() call cannot walk the whole table
     // when the tick leaves no slots to space slices in (tick_ms=1). A cycle
     // then spans several ticks instead: a bounded slice beats a full scan.
     static constexpr size_t k_sweep_slice_max = 1024;
+    // Fallback bound only, used when the bucket index is unusable (its
+    // allocation failed or its bucket count no longer matches the map). With
+    // the index, a slice jumps to the next populated bucket instead.
     static constexpr size_t k_sweep_buckets = 16384;
     // A long event batch can leave several slices due at once. Catch up within
     // this budget rather than one slice per loop iteration, and cap it rather
@@ -3321,6 +3333,13 @@ class sub_reactor {
     static constexpr int64_t k_sweep_catchup_ms = 8;
     // Connections one slice visits, fixed for the cycle.
     size_t sweep_per_slice_ = 128;
+    // One bit per bucket of conns_, set when the bucket may hold a connection.
+    // Lets the sweep jump over the empty part of a table pre-sized for
+    // max_connections: a cycle costs O(live connections + bucket_count/64),
+    // not O(bucket_count). Empty (or a count that no longer matches the map)
+    // means the walk falls back to scanning every bucket. Reactor-thread-only.
+    std::vector<uint64_t> sweep_occupied_;
+    size_t sweep_occupied_buckets_ = 0;
     connection* read_tail_ = nullptr;
 
     // Per-reactor traffic counters, each on its own cache line and published by
@@ -4310,6 +4329,7 @@ inline bool sub_reactor::start() noexcept {
         // reactor's fair share, so a moderately uneven spread does not reach
         // it.
         conns_.reserve(std::max<size_t>(1024, share + share / 2));
+        sweep_index_rebuild();
     } catch (...) {
         ::close(wake_fd_); ::close(epoll_fd_);
         wake_fd_ = epoll_fd_ = -1; running_.store(false); return false;
@@ -4374,6 +4394,8 @@ inline void sub_reactor::cleanup(const char* reason) noexcept {
     flush_close_callbacks();
     active_tasks_.clear();
     conns_.clear();
+    sweep_occupied_.clear();
+    sweep_occupied_buckets_ = 0;
     // The slot is read by operators after a stop/quarantine; leaving the last
     // published count behind reports connections that no longer exist.
     if (slot_) slot_->connections.store(0, std::memory_order_relaxed);
@@ -4534,6 +4556,7 @@ inline void sub_reactor::handle_task(
                 1, std::memory_order_relaxed);
             return;
         }
+        sweep_index_mark(t.id);
         if (!server_->on_connection_opened(t.id, c)) {
             discard_rejected_conn(c.get());
             server_->stats_ref().rejected.fetch_add(
@@ -5584,7 +5607,9 @@ inline void sub_reactor::unregister_conn(connection* c,
 inline void sub_reactor::discard_rejected_conn(connection* c) noexcept {
     state_guard guard(c);
     unregister_conn(c);
+    const size_t bucket = conns_.bucket(c->id);
     conns_.erase(c->id);
+    sweep_index_clear(bucket);
     server_->on_connection_closed(c->id);
     c->sm.on_rejected();
     // The task holds the last reference and would release the ticket on return
@@ -5876,7 +5901,9 @@ inline void sub_reactor::teardown_closed(connection* c, const char* reason,
     {
         auto it = conns_.find(c->id);
         if (it != conns_.end()) {
+            const size_t bucket = conns_.bucket(c->id);
             keep_alive = it->second; conns_.erase(it);
+            sweep_index_clear(bucket);
         }
     }
     // EPOLL_CTL_DEL + close + fd = -1
@@ -5981,6 +6008,64 @@ inline void sub_reactor::unschedule_read(connection* c) noexcept {
     c->read_pending = false;
 }
 
+// The sweep's bucket index. One bit per bucket of conns_: set when a
+// connection is inserted, cleared when a bucket becomes empty. The map is
+// pre-sized for max_connections, and walking a table sized for 200k
+// connections to find 100 live ones made a cycle cost O(bucket_count); the
+// index makes it O(live + bucket_count/64). A rebuild is needed only when the
+// map's bucket count changes, which the reserve in start() makes rare.
+inline bool sub_reactor::sweep_index_usable() const noexcept {
+    return !sweep_occupied_.empty() &&
+           sweep_occupied_buckets_ == conns_.bucket_count();
+}
+
+inline void sub_reactor::sweep_index_rebuild() noexcept {
+    try {
+        const size_t buckets = conns_.bucket_count();
+        std::vector<uint64_t> fresh((buckets + 63) / 64, 0);
+        for (const auto& kv : conns_) {
+            const size_t b = conns_.bucket(kv.first);
+            if (b < buckets) fresh[b >> 6] |= uint64_t{1} << (b & 63);
+        }
+        sweep_occupied_.swap(fresh);
+        sweep_occupied_buckets_ = buckets;
+    } catch (...) {
+        // The sweep still works without it, one bucket at a time.
+        sweep_occupied_.clear();
+        sweep_occupied_buckets_ = 0;
+    }
+}
+
+inline void sub_reactor::sweep_index_mark(uint64_t id) noexcept {
+    if (!sweep_index_usable()) return;
+    const size_t b = conns_.bucket(id);
+    if (b < sweep_occupied_buckets_)
+        sweep_occupied_[b >> 6] |= uint64_t{1} << (b & 63);
+}
+
+inline void sub_reactor::sweep_index_clear(size_t bucket) noexcept {
+    if (!sweep_index_usable() || bucket >= sweep_occupied_buckets_) return;
+    if (conns_.begin(bucket) == conns_.end(bucket))
+        sweep_occupied_[bucket >> 6] &= ~(uint64_t{1} << (bucket & 63));
+}
+
+inline size_t sub_reactor::sweep_next_occupied(size_t bucket) const noexcept {
+    if (!sweep_index_usable() || sweep_occupied_buckets_ != sweep_buckets_ ||
+        bucket >= sweep_buckets_)
+        return bucket;
+    size_t wi = bucket >> 6;
+    uint64_t word = sweep_occupied_[wi] & (~uint64_t{0} << (bucket & 63));
+    for (;;) {
+        if (word != 0) {
+            const size_t found =
+                wi * 64 + static_cast<size_t>(__builtin_ctzll(word));
+            return found < sweep_buckets_ ? found : sweep_buckets_;
+        }
+        if (++wi >= sweep_occupied_.size()) return sweep_buckets_;
+        word = sweep_occupied_[wi];
+    }
+}
+
 // One slice of the deadline sweep.
 //
 // The sweep used to visit every connection in one pass, on the reactor thread,
@@ -5992,9 +6077,13 @@ inline void sub_reactor::unschedule_read(connection* c) noexcept {
 //
 // The rule is unchanged -- every connection is classified by classify_sweep
 // exactly as before -- only the work is divided: a cycle starts every tick_ms
-// and walks the hash buckets in slices of at least k_sweep_slice connections
-// (raised, up to k_sweep_slice_max, when the tick has too few 1 ms slots to
-// space that many slices), spaced across the period. When the reactor keeps
+// and walks the populated buckets in slices of at least k_sweep_slice
+// connections (raised, up to k_sweep_slice_max, when the tick has too few
+// 1 ms slots to space that many slices), spaced across the period. A bit per
+// bucket is maintained on insert and erase, so a table pre-sized for
+// max_connections far above the live count does not cost a cycle proportional
+// to its bucket array; without the index the walk falls back to scanning
+// k_sweep_buckets at a time. When the reactor keeps
 // up with its event batches, every connection is visited once per tick_ms and
 // a deadline fires within one tick of its due time. When it does not -- a long
 // handler batch, or more simultaneous expiries than the catch-up budget can
@@ -6012,31 +6101,29 @@ inline void sub_reactor::do_tick() noexcept {
     const int64_t now = now_ms();
     const int tick_ms = server_->tick_ms();
     if (sweep_buckets_ == 0 || conns_.bucket_count() != sweep_buckets_) {
+        const size_t buckets = conns_.bucket_count();
+        if (buckets != sweep_occupied_buckets_) sweep_index_rebuild();
+        sweep_buckets_ = buckets;
         sweep_cycle_start_ms_ = now;
-        sweep_buckets_ = conns_.bucket_count();
         sweep_next_bucket_ = 0;
         sweep_slice_ = 0;
         // Slices are spaced across the period and never closer than a
         // millisecond (the clock's grain and the epoll_wait timeout's), so the
-        // tick offers tick_ms slots. Some go to scanning empty buckets; the
-        // rest bound how few connections a slice may visit. Smaller slices
-        // than that would not be spaced out but run back to back, which is
-        // a burst of non-blocking iterations and defeats the point. The raise
-        // is capped: tick_ms=1 has one slot, and without the cap the slice
-        // would become a full scan; the cycle then spans several ticks.
+        // tick offers tick_ms slots. A slice visits at least k_sweep_slice
+        // connections, more when there are more connections than slots.
+        // Smaller slices than that would not be spaced out but run back to
+        // back, which is a burst of non-blocking iterations and defeats the
+        // point. The raise is capped: tick_ms=1 has one slot, and without the
+        // cap the slice would become a full scan; the cycle then spans several
+        // ticks.
         const size_t slots = static_cast<size_t>(std::max(tick_ms, 1));
-        const size_t for_buckets =
-            std::min(slots - 1, (sweep_buckets_ + k_sweep_buckets - 1) /
-                                    k_sweep_buckets);
-        const size_t for_conns = std::max<size_t>(1, slots - for_buckets);
         sweep_per_slice_ = std::min<size_t>(
             k_sweep_slice_max,
             std::max<size_t>(k_sweep_slice,
-                             (conns_.size() + for_conns - 1) / for_conns));
+                             (conns_.size() + slots - 1) / slots));
         sweep_slices_ = std::max<size_t>(
             1, std::min<size_t>(
-                   (conns_.size() + sweep_per_slice_ - 1) / sweep_per_slice_ +
-                       for_buckets,
+                   (conns_.size() + sweep_per_slice_ - 1) / sweep_per_slice_,
                    slots));
     }
 
@@ -6055,9 +6142,14 @@ inline void sub_reactor::do_tick() noexcept {
     const size_t first = sweep_next_bucket_;
     size_t bucket = first;
     size_t visited = 0;
+    const bool indexed = sweep_index_usable();
     while (bucket < sweep_buckets_ && visited < sweep_per_slice_ &&
-           bucket - first < k_sweep_buckets) {
+           (indexed || bucket - first < k_sweep_buckets)) {
+        if (indexed) bucket = sweep_next_occupied(bucket);
+        if (bucket >= sweep_buckets_) break;
+        bool any = false;
         for (auto it = conns_.begin(bucket); it != conns_.end(bucket); ++it) {
+            any = true;
             ++visited;
             connection* c = it->second.get();
             const bool claimed = c->sm.take_close_wanted();
@@ -6084,6 +6176,7 @@ inline void sub_reactor::do_tick() noexcept {
                 case detail::sweep_action::none: break;
             }
         }
+        if (!any) sweep_index_clear(bucket);
         ++bucket;
     }
     {
