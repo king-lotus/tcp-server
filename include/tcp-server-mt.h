@@ -3002,6 +3002,138 @@ struct closed_conn {
     std::string           reason;
 };
 
+// ==================== Connection table ====================
+// One reactor's live connections plus a one-bit-per-bucket index of where they
+// are. The map is pre-sized for max_connections, so a reactor configured for
+// far more connections than it holds must not walk every empty bucket: the
+// sweep asks for the next populated bucket instead. Keeping the index here, on
+// insert and erase, is the point -- the invariant lives in one class rather
+// than at every map call site. A rehash moves every bucket and invalidates the
+// index; the sweep's ensure() rebuilds it, and a failed rebuild leaves it
+// unusable so the sweep falls back to scanning bucket by bucket.
+class conn_table {
+ public:
+    using map_type = std::unordered_map<uint64_t, std::shared_ptr<connection>>;
+    using iterator = map_type::iterator;
+    using local_iterator = map_type::local_iterator;
+
+    void reserve(size_t n) {
+        map_.reserve(n);
+        ensure();
+    }
+
+    // Copies the shared_ptr, like the map assignment this replaces, and may
+    // throw on allocation; the accept path already owns the rollback.
+    void insert(uint64_t id, const std::shared_ptr<connection>& c) {
+        const size_t buckets = map_.bucket_count();
+        map_[id] = c;
+        if (map_.bucket_count() != buckets)
+            invalidate();  // a rehash moved every bucket
+        else
+            mark(id);
+    }
+
+    iterator find(uint64_t id) noexcept { return map_.find(id); }
+    iterator begin() noexcept { return map_.begin(); }
+    iterator end() noexcept { return map_.end(); }
+    size_t size() const noexcept { return map_.size(); }
+    bool empty() const noexcept { return map_.empty(); }
+    size_t bucket_count() const noexcept { return map_.bucket_count(); }
+
+    void clear() noexcept {
+        map_.clear();
+        invalidate();
+    }
+
+    void erase(uint64_t id) noexcept {
+        const iterator it = map_.find(id);
+        if (it == map_.end()) return;
+        const size_t b = map_.bucket(id);
+        map_.erase(it);
+        prune(b);
+    }
+
+    // Teardown keeps the value alive after the entry is gone: the close
+    // callback runs on a stack that no longer holds the map.
+    std::shared_ptr<connection> take(uint64_t id) noexcept {
+        const iterator it = map_.find(id);
+        if (it == map_.end()) return {};
+        const size_t b = map_.bucket(id);
+        std::shared_ptr<connection> keep = std::move(it->second);
+        map_.erase(it);
+        prune(b);
+        return keep;
+    }
+
+    // ---- sweep side ----
+    void ensure() noexcept {
+        if (covered_ != map_.bucket_count()) rebuild();
+    }
+    bool usable() const noexcept {
+        return !bits_.empty() && covered_ == map_.bucket_count();
+    }
+    // The first populated bucket at or after `bucket`, or bucket_count() when
+    // there is none. Stale bits found on the way are cleared. The caller checks
+    // usable() first; without it this returns `bucket` unchanged.
+    size_t next_used(size_t bucket) noexcept {
+        if (!usable() || bucket >= covered_) return bucket;
+        size_t wi = bucket >> 6;
+        uint64_t word = bits_[wi] & (~uint64_t{0} << (bucket & 63));
+        for (;;) {
+            while (word != 0) {
+                const size_t found =
+                    wi * 64 + static_cast<size_t>(__builtin_ctzll(word));
+                if (found >= covered_) return covered_;
+                if (map_.begin(found) != map_.end(found)) return found;
+                bits_[wi] &= ~(uint64_t{1} << (found & 63));
+                word &= word - 1;  // this bit was stale; keep scanning
+            }
+            if (++wi >= bits_.size()) return covered_;
+            word = bits_[wi];
+        }
+    }
+    local_iterator bucket_begin(size_t b) noexcept { return map_.begin(b); }
+    local_iterator bucket_end(size_t b) noexcept { return map_.end(b); }
+
+ private:
+    void invalidate() noexcept {
+        bits_.clear();
+        covered_ = 0;
+    }
+
+    void rebuild() noexcept {
+        try {
+            const size_t buckets = map_.bucket_count();
+            std::vector<uint64_t> fresh((buckets + 63) / 64, 0);
+            for (const auto& kv : map_) {
+                const size_t b = map_.bucket(kv.first);
+                if (b < buckets) fresh[b >> 6] |= uint64_t{1} << (b & 63);
+            }
+            bits_.swap(fresh);
+            covered_ = buckets;
+        } catch (...) {
+            invalidate();
+        }
+    }
+
+    void mark(uint64_t id) noexcept {
+        if (!usable()) return;
+        const size_t b = map_.bucket(id);
+        if (b < covered_)
+            bits_[b >> 6] |= uint64_t{1} << (b & 63);
+    }
+
+    void prune(size_t b) noexcept {
+        if (!usable() || b >= covered_) return;
+        if (map_.begin(b) == map_.end(b))
+            bits_[b >> 6] &= ~(uint64_t{1} << (b & 63));
+    }
+
+    map_type map_;
+    std::vector<uint64_t> bits_;  // one bit per bucket
+    size_t covered_ = 0;          // bucket_count bits_ was built for
+};
+
 // ==================== Tick sweep classification ====================
 // Which bucket of do_tick's walk a connection belongs in. The five buckets used
 // to exist only as five push_back + continue pairs inside the walk, which made
@@ -3215,16 +3347,6 @@ class sub_reactor {
     void apply_resume(connection* c, const read_resume& r) noexcept;
     void maybe_resume_read(connection* c) noexcept;
     void do_tick() noexcept;
-    // Bucket index for the deadline sweep. Marked on insert, cleared on erase
-    // and rebuilt when the map's bucket count changes; it lets a slice jump to
-    // the next populated bucket instead of touching a pre-sized empty table.
-    // All are noexcept: a failed rebuild leaves the index unusable and the
-    // walk falls back to scanning every bucket.
-    void sweep_index_rebuild() noexcept;
-    void sweep_index_mark(uint64_t id) noexcept;
-    void sweep_index_clear(size_t bucket) noexcept;
-    bool sweep_index_usable() const noexcept;
-    size_t sweep_next_occupied(size_t bucket) const noexcept;
     drain_outcome drain_wbuf_to_socket(connection* c) noexcept;
     // Typed queue tasks. Sends and closes are inline (no std::function
     // allocation); a new connection is rare enough to keep behind a unique_ptr,
@@ -3333,13 +3455,6 @@ class sub_reactor {
     static constexpr int64_t k_sweep_catchup_ms = 8;
     // Connections one slice visits, fixed for the cycle.
     size_t sweep_per_slice_ = 128;
-    // One bit per bucket of conns_, set when the bucket may hold a connection.
-    // Lets the sweep jump over the empty part of a table pre-sized for
-    // max_connections: a cycle costs O(live connections + bucket_count/64),
-    // not O(bucket_count). Empty (or a count that no longer matches the map)
-    // means the walk falls back to scanning every bucket. Reactor-thread-only.
-    std::vector<uint64_t> sweep_occupied_;
-    size_t sweep_occupied_buckets_ = 0;
     connection* read_tail_ = nullptr;
 
     // Per-reactor traffic counters, each on its own cache line and published by
@@ -3413,7 +3528,7 @@ class sub_reactor {
     // entry is now one object, so a partial notification is not representable.
     std::vector<closed_conn> pending_closes_;
 
-    std::unordered_map<uint64_t, std::shared_ptr<connection>> conns_;
+    conn_table conns_;
 
     std::vector<uint8_t> frame_scratch_;
 };
@@ -4329,7 +4444,6 @@ inline bool sub_reactor::start() noexcept {
         // reactor's fair share, so a moderately uneven spread does not reach
         // it.
         conns_.reserve(std::max<size_t>(1024, share + share / 2));
-        sweep_index_rebuild();
     } catch (...) {
         ::close(wake_fd_); ::close(epoll_fd_);
         wake_fd_ = epoll_fd_ = -1; running_.store(false); return false;
@@ -4394,8 +4508,6 @@ inline void sub_reactor::cleanup(const char* reason) noexcept {
     flush_close_callbacks();
     active_tasks_.clear();
     conns_.clear();
-    sweep_occupied_.clear();
-    sweep_occupied_buckets_ = 0;
     // The slot is read by operators after a stop/quarantine; leaving the last
     // published count behind reports connections that no longer exist.
     if (slot_) slot_->connections.store(0, std::memory_order_relaxed);
@@ -4544,7 +4656,7 @@ inline void sub_reactor::handle_task(
         }
 
         try {
-            conns_[t.id] = c;
+            conns_.insert(t.id, c);
         } catch (...) {
             // Roll back through the same path every other failure uses, so the
             // epoll registration does not outlive the map entry and the fd
@@ -4556,7 +4668,6 @@ inline void sub_reactor::handle_task(
                 1, std::memory_order_relaxed);
             return;
         }
-        sweep_index_mark(t.id);
         if (!server_->on_connection_opened(t.id, c)) {
             discard_rejected_conn(c.get());
             server_->stats_ref().rejected.fetch_add(
@@ -5607,9 +5718,7 @@ inline void sub_reactor::unregister_conn(connection* c,
 inline void sub_reactor::discard_rejected_conn(connection* c) noexcept {
     state_guard guard(c);
     unregister_conn(c);
-    const size_t bucket = conns_.bucket(c->id);
     conns_.erase(c->id);
-    sweep_index_clear(bucket);
     server_->on_connection_closed(c->id);
     c->sm.on_rejected();
     // The task holds the last reference and would release the ticket on return
@@ -5897,15 +6006,7 @@ inline void sub_reactor::teardown_closed(connection* c, const char* reason,
     // close so a close callback reading stats sees it.
     discard_pending_output(c);
 
-    std::shared_ptr<connection> keep_alive;
-    {
-        auto it = conns_.find(c->id);
-        if (it != conns_.end()) {
-            const size_t bucket = conns_.bucket(c->id);
-            keep_alive = it->second; conns_.erase(it);
-            sweep_index_clear(bucket);
-        }
-    }
+    std::shared_ptr<connection> keep_alive = conns_.take(c->id);
     // EPOLL_CTL_DEL + close + fd = -1
     unregister_conn(c, graceful);
 
@@ -6008,64 +6109,6 @@ inline void sub_reactor::unschedule_read(connection* c) noexcept {
     c->read_pending = false;
 }
 
-// The sweep's bucket index. One bit per bucket of conns_: set when a
-// connection is inserted, cleared when a bucket becomes empty. The map is
-// pre-sized for max_connections, and walking a table sized for 200k
-// connections to find 100 live ones made a cycle cost O(bucket_count); the
-// index makes it O(live + bucket_count/64). A rebuild is needed only when the
-// map's bucket count changes, which the reserve in start() makes rare.
-inline bool sub_reactor::sweep_index_usable() const noexcept {
-    return !sweep_occupied_.empty() &&
-           sweep_occupied_buckets_ == conns_.bucket_count();
-}
-
-inline void sub_reactor::sweep_index_rebuild() noexcept {
-    try {
-        const size_t buckets = conns_.bucket_count();
-        std::vector<uint64_t> fresh((buckets + 63) / 64, 0);
-        for (const auto& kv : conns_) {
-            const size_t b = conns_.bucket(kv.first);
-            if (b < buckets) fresh[b >> 6] |= uint64_t{1} << (b & 63);
-        }
-        sweep_occupied_.swap(fresh);
-        sweep_occupied_buckets_ = buckets;
-    } catch (...) {
-        // The sweep still works without it, one bucket at a time.
-        sweep_occupied_.clear();
-        sweep_occupied_buckets_ = 0;
-    }
-}
-
-inline void sub_reactor::sweep_index_mark(uint64_t id) noexcept {
-    if (!sweep_index_usable()) return;
-    const size_t b = conns_.bucket(id);
-    if (b < sweep_occupied_buckets_)
-        sweep_occupied_[b >> 6] |= uint64_t{1} << (b & 63);
-}
-
-inline void sub_reactor::sweep_index_clear(size_t bucket) noexcept {
-    if (!sweep_index_usable() || bucket >= sweep_occupied_buckets_) return;
-    if (conns_.begin(bucket) == conns_.end(bucket))
-        sweep_occupied_[bucket >> 6] &= ~(uint64_t{1} << (bucket & 63));
-}
-
-inline size_t sub_reactor::sweep_next_occupied(size_t bucket) const noexcept {
-    if (!sweep_index_usable() || sweep_occupied_buckets_ != sweep_buckets_ ||
-        bucket >= sweep_buckets_)
-        return bucket;
-    size_t wi = bucket >> 6;
-    uint64_t word = sweep_occupied_[wi] & (~uint64_t{0} << (bucket & 63));
-    for (;;) {
-        if (word != 0) {
-            const size_t found =
-                wi * 64 + static_cast<size_t>(__builtin_ctzll(word));
-            return found < sweep_buckets_ ? found : sweep_buckets_;
-        }
-        if (++wi >= sweep_occupied_.size()) return sweep_buckets_;
-        word = sweep_occupied_[wi];
-    }
-}
-
 // One slice of the deadline sweep.
 //
 // The sweep used to visit every connection in one pass, on the reactor thread,
@@ -6101,9 +6144,8 @@ inline void sub_reactor::do_tick() noexcept {
     const int64_t now = now_ms();
     const int tick_ms = server_->tick_ms();
     if (sweep_buckets_ == 0 || conns_.bucket_count() != sweep_buckets_) {
-        const size_t buckets = conns_.bucket_count();
-        if (buckets != sweep_occupied_buckets_) sweep_index_rebuild();
-        sweep_buckets_ = buckets;
+        conns_.ensure();
+        sweep_buckets_ = conns_.bucket_count();
         sweep_cycle_start_ms_ = now;
         sweep_next_bucket_ = 0;
         sweep_slice_ = 0;
@@ -6142,14 +6184,13 @@ inline void sub_reactor::do_tick() noexcept {
     const size_t first = sweep_next_bucket_;
     size_t bucket = first;
     size_t visited = 0;
-    const bool indexed = sweep_index_usable();
+    const bool indexed = conns_.usable();
     while (bucket < sweep_buckets_ && visited < sweep_per_slice_ &&
            (indexed || bucket - first < k_sweep_buckets)) {
-        if (indexed) bucket = sweep_next_occupied(bucket);
+        if (indexed) bucket = conns_.next_used(bucket);
         if (bucket >= sweep_buckets_) break;
-        bool any = false;
-        for (auto it = conns_.begin(bucket); it != conns_.end(bucket); ++it) {
-            any = true;
+        for (auto it = conns_.bucket_begin(bucket);
+             it != conns_.bucket_end(bucket); ++it) {
             ++visited;
             connection* c = it->second.get();
             const bool claimed = c->sm.take_close_wanted();
@@ -6176,7 +6217,6 @@ inline void sub_reactor::do_tick() noexcept {
                 case detail::sweep_action::none: break;
             }
         }
-        if (!any) sweep_index_clear(bucket);
         ++bucket;
     }
     {

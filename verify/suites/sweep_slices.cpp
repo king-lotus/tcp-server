@@ -133,7 +133,7 @@ static void t3_burst_beyond_presize() {
     s.stop();
 }
 
-static void t4_presized_table_is_not_walked() {
+static void t4_presized_table() {
     std::puts("T4. a table pre-sized for max_connections is not scanned bucket by bucket");
     srv::config c; c.bind_addr = "127.0.0.1"; c.num_reactors = 1; c.tick_ms = 1;
     c.idle_timeout_ms = 60000; c.max_connections = 20000;
@@ -165,7 +165,7 @@ int main() {
     t1_deadlines_hold(2, 600, 500, 50);       // few connections: one slice per cycle, the old behavior
     t2_churn();
     t3_burst_beyond_presize();
-    t4_presized_table_is_not_walked();
+    t4_presized_table();
     std::printf("\n%s (%d failures)\n", fails ? "FAILED" : "ALL PASSED", fails);
     return fails != 0;
 }
