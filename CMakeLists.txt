@@ -47,6 +47,7 @@ if(TCP_BUILD_SUITES)
         frame_codec
         latency_histograms
         sweep_slices
+        sweep_cursor
         write_through
         review_stress)
 
@@ -100,7 +101,7 @@ if(TCP_BUILD_SUITES)
         endif()
     endif()
 
-    # The same twenty runs run.sh performs: eighteen suites, plus the two
+    # The same twenty-one runs run.sh performs: nineteen suites, plus the two
     # that run a second time at a different reactor count.
     add_test(NAME close_semantics
              COMMAND ${TCP_TEST_PREFIX} $<TARGET_FILE:close_semantics>)
@@ -138,6 +139,8 @@ if(TCP_BUILD_SUITES)
              COMMAND ${TCP_TEST_PREFIX} $<TARGET_FILE:latency_histograms>)
     add_test(NAME sweep_slices
              COMMAND ${TCP_TEST_PREFIX} $<TARGET_FILE:sweep_slices>)
+    add_test(NAME sweep_cursor
+             COMMAND ${TCP_TEST_PREFIX} $<TARGET_FILE:sweep_cursor>)
     add_test(NAME write_through
              COMMAND ${TCP_TEST_PREFIX} $<TARGET_FILE:write_through>)
     add_test(NAME review_stress
@@ -156,12 +159,12 @@ if(TCP_BUILD_SUITES)
                          reactor_spread_2_reactors config_budget
                          harness_selftest watermark hardening frame_codec
                          tcp_server_fsm_test syscall_seam latency_histograms
-                         sweep_slices write_through review_stress
+                         sweep_slices sweep_cursor write_through review_stress
                          PROPERTIES TIMEOUT 300)
 endif()
 
 if(TCP_BUILD_BENCH)
-    foreach(bench rss rx send floor latency busy_sweep)
+    foreach(bench rss rx send floor latency busy_sweep cache_walk)
         add_executable(bench_${bench} verify/bench/${bench}.cpp)
         target_link_libraries(bench_${bench} PRIVATE tcp_server_mt)
         if(NOT MSVC)

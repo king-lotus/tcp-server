@@ -29,11 +29,11 @@ flowchart LR
         A["ASan + UBSan"]
         T["TSan under setarch -R"]
     end
-    P --> R["run.sh<br/>20 runs each"]
+    P --> R["run.sh<br/>21 runs each"]
     A --> R
     T --> R
     R --> H["harness.h<br/>peer-side client"]
-    H --> S["18 suites<br/>each with main"]
+    H --> S["19 suites<br/>each with main"]
     R --> L["cpplint<br/>control run, then header"]
 ```
 

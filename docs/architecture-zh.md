@@ -109,7 +109,7 @@ while (running && server->is_running()) {
 ```
 
 `read_head_` 非空时 `epoll_wait` 超时为 0：本 reactor 还有欠读的连接，处理完再等。
-`do_tick()` 由 `next_slice_ms_` 驱动：每个 `tick_ms` 开始一轮 deadline sweep，一轮被
+`do_tick()` 由 `sweep_cursor::next_due_ms()` 驱动：每个 `tick_ms` 开始一轮 deadline sweep，一轮被
 切成多个切片，切片按计划分散在整个周期内。reactor 跟得上事件批次时，每条连接在
 每个 tick 内被访问一次，期限在一个 tick 内触发；handler 批次很长、或大量连接同时
 到期使单个切片超出追赶预算时，一轮扫描会跨多个 tick，期限可能晚于一个 tick。追赶
@@ -472,8 +472,8 @@ cleanup 完成。
 | `frames_recv` | 解析出一个完整帧；每 reactor 本地累加，每轮发布，空闲精确、繁忙最多滞后一轮 |
 | `frames_sent` | 帧的最后一个字节到达内核（不是入队时）；同样本地累加、每轮发布 |
 | `bytes_recv` / `bytes_sent` | 实际 recv/send 到内核的字节数；同样本地累加、每轮发布 |
-| `queue_drops` | 提交被拒：整帧因 `max_pending_bytes` 到顶或 reactor 队列满被拒；控制类任务（新连接、close、续排）被同一队列拒绝也计入 |
-| `bytes_dropped` | 已接受但未发出的字节：整帧被丢弃（容量不足或连接已在关闭），或销毁时 wbuf 中仍未发出的部分 |
+| `queue_drops` | 整帧被拒或丢失：`max_pending_bytes` 到顶、reactor 队列满，或排队任务执行时连接已销毁；控制类任务（新连接、close、续排）被同一队列拒绝也计入 |
+| `bytes_dropped` | 已接受但未发出的字节：整帧被丢弃（容量不足、连接已在关闭，或排队任务执行时找不到连接），或销毁时 wbuf 中仍未发出的部分 |
 | `aborted` | 强制断开（RST），不是优雅关闭 |
 | `frames_dropped_on_close` | 关闭已开始后被丢弃的帧（如关闭过程中的 PONG）：对端收到的是有序 FIN，不是这些回复 |
 | `parse_errors` | magic 错或长度超限 |
@@ -498,7 +498,7 @@ cleanup 完成。
 | `callback_exceptions` | 关闭侧回调抛异常（已捕获并计数，进程继续运行） |
 
 `bytes_dropped` 中“销毁时仍未发出”的部分指 `discard_pending_output()` 释放的 wbuf；
-整帧被拒（容量不足、连接已在关闭）同样计入该计数器。
+整帧被拒（容量不足、连接已在关闭、排队任务执行时连接已销毁）同样计入该计数器。
 `cleanup()` 关停时队列里剩余的 `send_task` 不计入 `bytes_dropped` / `queue_drops`：
 它们预占的 `pending_bytes` 随连接一起销毁，不会泄漏；此刻已没有连接可供计数归属。
 

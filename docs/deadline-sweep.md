@@ -19,22 +19,25 @@ became roughly 30x worse than the same server with none.
 The sliced sweep keeps the rule — every connection is classified by
 `classify_sweep`, once per cycle — and divides the work:
 
-- a cycle walks the populated hash buckets from `sweep_next_bucket_`. A
-  one-bit-per-bucket index is maintained on insert and erase and rebuilt when
-  the map's bucket count changes, so the walk jumps over empty regions: a cycle
-  costs O(live connections + bucket_count/64), not O(bucket_count), even when
-  `max_connections` pre-sizes the map far above the live count;
-- one slice visits at least `k_sweep_slice` (128) connections. If the bucket
-  index is unusable (its allocation failed), the walk falls back to scanning at
-  most `k_sweep_buckets` (16384) buckets;
-- slices are spaced across `tick_ms`, and `next_slice_ms_` also drives the
-  `epoll_wait` timeout;
-- when a slice is due, `do_tick()` runs it, then the loop's catch-up repeats
-  while slices are still due and the catch-up budget has not been spent.
+- a cycle walks the populated hash buckets from the cursor's saved position
+  (`sweep_cursor`). A one-bit-per-bucket index is maintained on insert and
+  erase and rebuilt when the map's bucket count changes, so the walk jumps
+  over empty regions: a cycle costs O(live connections + bucket_count/64),
+  not O(bucket_count), even when `max_connections` pre-sizes the map far
+  above the live count;
+- one slice visits at least `sweep_cursor::k_slice` (128) connections. If the
+  bucket index is unusable (its allocation failed), the walk falls back to
+  scanning at most `sweep_cursor::k_scan_buckets` (16384) buckets;
+- slices are spaced across `tick_ms`, and `sweep_cursor::next_due_ms()` also
+  drives the `epoll_wait` timeout;
+- when a slice is due, `do_tick()` runs it through the cursor, then the loop's
+  catch-up repeats while slices are still due and the catch-up budget has not
+  been spent.
 
-`k_sweep_slice` is raised when the tick has too few 1 ms slots to space that
-many slices, and the raise is capped at `k_sweep_slice_max` (1024) so an
-extreme `tick_ms=1` cannot turn one `do_tick()` call into a full-table scan.
+`sweep_cursor::k_slice` is raised when the tick has too few 1 ms slots to
+space that many slices, and the raise is capped at `sweep_cursor::k_slice_max`
+(1024) so an extreme `tick_ms=1` cannot turn one `do_tick()` call into a
+full-table scan.
 
 ## What the catch-up budget bounds
 
@@ -112,7 +115,8 @@ up to 1.8 s at 100 us. That is the measured variance.
 
 ### Slice size does not fix it
 
-Changing `k_sweep_slice` at a fixed 16 ms budget (same workload, two runs):
+Changing `sweep_cursor::k_slice` at a fixed 16 ms budget (same workload, two
+runs):
 
 | connections/slice | spin=20 p50 | spin=20 p99.5 | spin=100 p50 | spin=100 p99.5 |
 |---|---|---|---|---|
@@ -123,12 +127,76 @@ Changing `k_sweep_slice` at a fixed 16 ms budget (same workload, two runs):
 Smaller slices add `do_tick()` overhead (about 94 slices per cycle instead of
 24) without changing `W/B`; larger slices make one slice's close work larger and
 make the boundary coarser. `128` is the middle. Making the budget exact would
-require checking it *inside* a slice, which needs a resumable bucket cursor;
-even then a 1 ms budget needs `W/B ≈ 33` iterations, so it stays slow by design.
+require checking it *inside* a slice, which needs resumption inside a bucket;
+even then a 1 ms budget needs `W/B ≈ 33` iterations, so it stays slow by
+design. The bucket-boundary checkpoint itself is recorded in
+[ADR 0001](adr/0001-sweep-resumes-at-bucket-boundaries.md).
+
+## Cache behaviour of the walk
+
+`verify/bench/cache_walk.cpp` drives the real `conn_table` and `sweep_cursor`
+over synthesized connections (272 bytes each) and can be run under Cachegrind
+with cache simulation on. The numbers below use the host's geometry — D1
+48 KB/12-way, LL = 20 MB L3/10-way, 64-byte lines — and subtract a build-only
+run, so the unit is misses per visited connection:
+
+| mode | connections | D1 misses | LLd misses | data refs |
+|---|---:|---:|---:|---:|
+| `walk` (cursor, id only) | 3,000 | 2.14 | 0.00 | 18.2 |
+| `classify` (+ `take_close_wanted`, `classify_sweep`) | 3,000 | 5.14 | 0.00 | 28.2 |
+| `direct` (`conn_table::begin()`/`end()`) | 3,000 | 2.00 | 0.00 | 3.0 |
+| `array` (contiguous baseline) | 3,000 | 1.00 | 0.00 | 1.0 |
+| `walk` | 30,000 | 2.13 | 0.00 | 18.0 |
+| `classify` | 30,000 | 5.13 | 0.00 | 28.0 |
+| `walk` | 100,000 | 2.13 | 1.57 | 18.0 |
+| `classify` | 100,000 | 5.13 | 5.04 | 28.0 |
+
+- The connection, not the bucket index, dominates: a bare walk costs about
+  two D1 misses (one map node, one connection); the classifier's fields add
+  about three. The cursor adds ~0.13 misses per connection over direct map
+  iteration despite ~15 more data references — the bitmap (~2.5 KB) stays in
+  L1, and the bucket array is read in ascending bucket order.
+- The index is not a cache cost. With 100 live connections in a table
+  pre-sized for 20,000 buckets, the walk makes 21.4 references per connection
+  but 0 D1 misses. One bit per bucket has the same footprint whatever word
+  type stores it, so the `uint64_t` choice is not a cache decision.
+- Above L3 is where it hurts: at 100,000 connections the objects and nodes no
+  longer fit in 20 MB, and `classify` goes from 0 to 5.0 LL misses per
+  connection (one per D1 miss). The 3,000-connection tail measurements are
+  well inside that.
+
+These are simulated counts, not PMU counters: Cachegrind models one data
+level and one last level (not the 1.25 MB L2 between them), and no prefetch
+or TLB. The L1 column tracks the PMU (see below); the LLC column is an upper
+bound, and sequential misses (`array`) are overstated. The effects phase (the
+close/resume vectors) is not in it; the benchmark isolates the walk.
+
+```
+g++ -std=c++17 -O2 -pthread -Iinclude verify/bench/cache_walk.cpp -o cache_walk
+valgrind --tool=cachegrind --cache-sim=yes --branch-sim=no \
+  --D1=49152,12,64 --LL=20971520,10,64 \
+  --cachegrind-out-file=/dev/null ./cache_walk walk 3000 50 20000
+```
+
+Run the same command with `cycles=0` and subtract: the difference is the
+walk's misses.
+
+On bare metal, with `kernel.perf_event_paranoid=2`:
+
+```
+bash verify/bench/cache_walk_perf.sh
+```
+
+runs the same matrix under `perf stat` (two event groups, so nothing
+multiplexes). On a Xeon Silver 4210R (32 KB/8-way L1d, 14 MB/11-way L3 per
+socket) the L1d column matched the simulation — 2.14, 5.15, 2.05, 1.00 misses
+per connection, 0 at 100 live — and at 100,000 connections the LLC load-miss
+counts were 0.12 for `walk` and 0.31 for `classify`. The model's LLC column is
+the pessimistic one.
 
 ## Decision
 
-- `k_sweep_slice = 128`, `k_sweep_slice_max = 1024`,
+- `sweep_cursor::k_slice = 128`, `sweep_cursor::k_slice_max = 1024`,
   `k_sweep_catchup_ms = 8`.
 - The default is request-latency-first. In normal operation no slice is
   overdue, so the catch-up never runs; when the reactor is saturated, the 8 ms

@@ -47,6 +47,9 @@ g++ "${flags[@]}" verify/bench/send.cpp -o "$out/bench_send"
 # are run manually (see docs/deadline-sweep.md).
 g++ "${flags[@]}" verify/bench/latency.cpp -o "$out/latency_bench"
 g++ "${flags[@]}" verify/bench/busy_sweep.cpp -o "$out/busy_sweep"
+# Built for the Cachegrind runs in docs/deadline-sweep.md; natively it only
+# gives a noisy ns/visit figure.
+g++ "${flags[@]}" verify/bench/cache_walk.cpp -o "$out/cache_walk"
 g++ --version | head -1
 echo "   cores: $(nproc)"
 

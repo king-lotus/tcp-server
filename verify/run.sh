@@ -84,6 +84,8 @@ build() {
         -o "$out/latency_histograms"
     g++ "${base_flags[@]}" "$@" verify/suites/sweep_slices.cpp \
         -o "$out/sweep_slices"
+    g++ "${base_flags[@]}" "$@" verify/suites/sweep_cursor.cpp \
+        -o "$out/sweep_cursor"
     g++ "${base_flags[@]}" "$@" verify/suites/write_through.cpp \
         -o "$out/write_through"
     g++ "${base_flags[@]}" "$@" verify/suites/review_stress.cpp \
@@ -133,6 +135,7 @@ run_all() {
                    "tcp_server_fsm_test:$out/tcp_server_fsm_test" \
                    "latency_histograms:$out/latency_histograms" \
                    "sweep_slices:$out/sweep_slices" \
+                   "sweep_cursor:$out/sweep_cursor" \
                    "write_through:$out/write_through" \
                    "review_stress:$out/review_stress" \
                    "syscall_seam:$out/syscall_seam"; do

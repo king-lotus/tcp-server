@@ -444,8 +444,8 @@ after `stop()` when a stable snapshot matters.
 | `frames_recv` | A frame was parsed and consumed. A frame rejected from its header (bad magic, over-length, unknown type) is counted in `parse_errors` or `unknown_frame_types` instead. |
 | `frames_sent` | A frame's last byte reaches the kernel — not when it is queued. |
 | `bytes_recv` / `bytes_sent` | Bytes read from / written to sockets. |
-| `queue_drops` | A whole frame is refused, either for exceeding `max_pending_bytes` or because a reactor queue is full. `send_task` submissions stop 64 slots short of the per-reactor cap, leaving that headroom for close/drain/park/new-connection tasks; frames refused there land here too. Control tasks refused at the full cap are counted here as well. |
-| `bytes_dropped` | Bytes accepted for a connection but never sent: a frame dropped whole (capacity reject, or arriving after the close began), or output still buffered when the connection was torn down. |
+| `queue_drops` | A whole frame is refused or lost: exceeding `max_pending_bytes`, a full reactor queue, or a queued send task that finds its connection already torn down. `send_task` submissions stop 64 slots short of the per-reactor cap, leaving that headroom for close/drain/park/new-connection tasks; frames refused there land here too. Control tasks refused at the full cap are counted here as well. |
+| `bytes_dropped` | Bytes accepted for a connection but never sent: a frame dropped whole (capacity reject, arriving after the close began, or a queued task that finds no connection), or output still buffered when the connection was torn down. |
 | `aborted` | A connection ended with a reset rather than a graceful close. |
 | `frames_dropped_on_close` | A frame arriving for a connection that is already closing, and therefore not answered. |
 | `parse_errors` | A frame failed validation: bad magic or over-length. |

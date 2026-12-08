@@ -1,6 +1,6 @@
 # Testing
 
-Eighteen suites, twenty runs, three configurations. `verify/run.sh` is the
+Nineteen suites, twenty-one runs, three configurations. `verify/run.sh` is the
 authority; `CMakeLists.txt` mirrors it for `ctest`. What follows is how a suite
 is written, and why the client half of every one of them now lives in a single
 file.
@@ -9,7 +9,7 @@ file.
 
 ```
 bash verify/run.sh                               # plain only
-ENABLE_ASAN=1 ENABLE_TSAN=1 bash verify/run.sh   # 60 configurations
+ENABLE_ASAN=1 ENABLE_TSAN=1 bash verify/run.sh   # 63 configurations
 ```
 
 Each run is a separate build: ASan and TSan cannot be linked into one binary, and
@@ -49,11 +49,15 @@ word list for running that same entry point under clang's libFuzzer.
 
 ### Latency and sweep suites
 
-Three suites cover the tail-latency changes directly. `sweep_slices.cpp`
+Four suites cover the tail-latency changes directly. `sweep_slices.cpp`
 asserts that 3000 idle connections (and a 600-connection two-reactor case) are
 closed no earlier than their timeout and no later than one tick plus slack,
 that one slice never visits the whole table, and that churn and a connect burst
-past the pre-sized map leave no unclosed connection. `write_through.cpp` covers
+past the pre-sized map leave no unclosed connection. `sweep_cursor.cpp` drives
+the cursor directly over a real `conn_table`: one cycle visits every connection
+exactly once in the planned slices, due times are spaced across the tick, a
+slice's overshoot is bounded by one bucket chain, and a rehash restarts the
+cycle without losing a connection. `write_through.cpp` covers
 a FIN behind a request, replies that cannot be written at once, frames split
 across segments, and simultaneous bursts. `review_stress.cpp` checks zero-copy
 payload integrity across the ring wrap and coalesced eventfd wakeups against an
@@ -209,7 +213,7 @@ after a reset has been reported once, `recv()` returns 0, which is
 indistinguishable from an orderly FIN, so a second `expect_close(fin)` relabelled a
 reset connection as a clean one. `peer` now remembers what it observed.
 
-running the full 60 configurations -- not only the suites that were touched --
+running the full 63 configurations -- not only the suites that were touched --
 caught the other: `port_is_listening` closed its probe descriptor twice when the
 connect succeeded, and the second close could land on a descriptor number the
 accept loop had just handed out. TSan reported it once, in a suite the change had

@@ -48,9 +48,9 @@ This project has no "just run it and see" position. Everything is settled by
 building and running it on Linux:
 
 ```bash
-# Eighteen suites, twenty runs per configuration -- two of them run twice, at
-# different reactor counts -- over {plain, asan+ubsan, tsan}: 60 configurations,
-# cpplint included.
+# Nineteen suites, twenty-one runs per configuration -- two of them run twice,
+# at different reactor counts -- over {plain, asan+ubsan, tsan}: 63
+# configurations, cpplint included.
 ENABLE_ASAN=1 ENABLE_TSAN=1 bash verify/run.sh
 ```
 
@@ -74,12 +74,12 @@ because the three configurations, cpplint and the ordering live there.
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
-ctest --test-dir build --output-on-failure     # the same twenty runs
+ctest --test-dir build --output-on-failure     # the same twenty-one runs
 ```
 
 `-DTCP_SANITIZE=address,undefined` (or `thread`) rebuilds the suites under one
 sanitizer set; the tsan configuration wraps every test in `setarch -R` for the
-same reason `run.sh` does. `-DTCP_BUILD_BENCH=ON` adds the six benchmarks.
+same reason `run.sh` does. `-DTCP_BUILD_BENCH=ON` adds the seven benchmarks.
 
 `verify/bench/run.sh` is the third kind of check, and it is deliberately not in CI:
 it measures resident memory per idle connection, ingest rate at one, two and
