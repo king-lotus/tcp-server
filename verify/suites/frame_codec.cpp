@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 
 #include "tcp-server-mt.h"
@@ -152,6 +153,62 @@ void check_table() {
     const decoded_header empty = decode_header(nullptr, 0, false);
     harness::expect(empty.status == header_status::need_more && empty.len == 0,
                     "a null pointer with zero bytes is safe");
+}
+
+// advance() replaces the old `% cap_` with one conditional subtraction. The
+// precondition is head_ < cap_ and n <= cap_, so every legal (head, n) pair
+// must land where modulo did. Walk the whole domain for a small ring: each
+// prefix length puts head_ at a different offset, then a full-capacity write
+// wraps and peek_at/consume must see it in the same order as before.
+void check_wrap_without_division() {
+    constexpr size_t cap = 16;
+    std::array<uint8_t, cap> src{};
+    for (size_t i = 0; i < cap; ++i)
+        src[i] = static_cast<uint8_t>(i + 1);
+
+    for (size_t prefix = 0; prefix < cap; ++prefix) {
+        industrial::ring_buffer r(cap);
+        r.write(src.data(), prefix);
+        r.consume(prefix);   // head_ == prefix, size_ == 0
+        harness::expect(r.empty(), "the wrapped ring starts empty");
+
+        r.write(src.data(), src.size());   // tail >= cap_, must subtract once
+        const auto s = r.spans();
+        harness::expect(s.count == (prefix == 0 ? 1 : 2) &&
+                            s.n1 + s.n2 == cap,
+                        "a full wrapped write exposes two spans");
+        std::array<uint8_t, cap> got{};
+        std::memcpy(got.data(), s.p1, s.n1);
+        if (s.n2) std::memcpy(got.data() + s.n1, s.p2, s.n2);
+        harness::expect(got == src, "spans reconstruct bytes after subtraction wrap");
+
+        for (size_t skip = 0; skip < cap; ++skip) {
+            std::array<uint8_t, cap> peek{};
+            const size_t n = cap - skip;
+            const size_t copied = r.peek_at(skip, peek.data(), n);
+            const bool same = copied == n &&
+                std::equal(src.begin() + static_cast<std::ptrdiff_t>(skip),
+                           src.end(), peek.begin());
+            if (!same) {
+                harness::expect(false, "peek_at wraps with subtraction like modulo");
+                break;
+            }
+        }
+
+        for (size_t step = 1; step <= cap; ++step) {
+            r.consume(1);
+            const uint8_t marker = static_cast<uint8_t>(0xA0 + step);
+            r.write(&marker, 1);   // lands at the tail advanced by consume
+            std::array<uint8_t, cap> seen{};
+            const auto v = r.spans();
+            std::memcpy(seen.data(), v.p1, v.n1);
+            if (v.n2) std::memcpy(seen.data() + v.n1, v.p2, v.n2);
+            if (v.n1 + v.n2 != cap || seen[cap - 1] != marker) {
+                harness::expect(false, "consume advances head by subtraction");
+                break;
+            }
+        }
+    }
 }
 
 void check_payload_spans() {
@@ -357,6 +414,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
 #ifndef TCP_FUZZING
 int main() {
     check_table();
+    check_wrap_without_division();
     check_payload_spans();
     check_random_inputs();
     return harness::finish();

@@ -301,10 +301,10 @@ class ring_buffer {
     // May throw bad_alloc; the caller chooses the policy (once per connection,
     // at setup).
     // A connection is default-constructed and initialised a few lines later,
-    // so for a short while cap_ really is 0. Every `+= N % cap_` below is UB
-    // for that value -- integer division by zero, which is a trap rather than
-    // a wrong answer -- so it is rejected here instead of being argued about
-    // per method.
+    // so for a short while cap_ really is 0. advance() below subtracts cap_
+    // from a sum that is already within [0, 2*cap_); a zero cap_ would make
+    // that sum meaningless, so init() rejects it and the few methods that can
+    // run before it either guard cap_ == 0 or return early on an empty ring.
     void init(size_t cap) {
         // resizing over live data would drop it silently
         assert(empty());
@@ -376,7 +376,7 @@ class ring_buffer {
         // an empty vector's data(), which can be null, and memcpy(p, ..., 0)
         // with a null pointer is undefined even though it copies nothing.
         if (r == 0) return 0;
-        size_t at = (head_ + skip) % cap_;
+        size_t at = advance(skip);
         size_t first = std::min(r, cap_ - at);
         std::memcpy(p, buf_.get() + at, first);
         if (r > first) std::memcpy(p + first, buf_.get(), r - first);
@@ -403,7 +403,7 @@ class ring_buffer {
     void consume(size_t n) noexcept {
         size_t r = std::min(n, size_);
         if (r == 0) return;    // also covers the uninitialised cap_ == 0 case
-        head_ = (head_ + r) % cap_;
+        head_ = advance(r);
         size_ -= r;
     }
 
@@ -428,10 +428,19 @@ class ring_buffer {
     void clear() noexcept { head_ = 0; size_ = 0; }
 
  private:
+    // Wrap head_ + n into [0, cap_) without a division. Precondition:
+    // head_ < cap_, n <= cap_, so the sum is below 2*cap_ and one conditional
+    // subtraction is enough. initialised ring only: callers with a possible
+    // cap_ == 0 check it before arriving here.
+    size_t advance(size_t n) const noexcept {
+        const size_t pos = head_ + n;
+        return pos >= cap_ ? pos - cap_ : pos;
+    }
+
     // Offset of the write end. Defined as 0 for the uninitialised ring; every
     // public method checks cap_ == 0 before it gets here.
     size_t write_tail() const noexcept {
-        return cap_ == 0 ? 0 : (head_ + size_) % cap_;
+        return cap_ == 0 ? 0 : advance(size_);
     }
 
     std::unique_ptr<uint8_t[]> buf_;
