@@ -97,7 +97,11 @@ using syscall_policy = default_syscall_policy;
 // ==================== Frame protocol ====================
 constexpr uint16_t FRAME_MAGIC       = 0xEB90;
 constexpr size_t   FRAME_HEADER_SIZE = 8;
+#ifdef TCP_SERVER_MAX_FRAME_PAYLOAD
+constexpr uint32_t MAX_FRAME_PAYLOAD = TCP_SERVER_MAX_FRAME_PAYLOAD;
+#else
 constexpr uint32_t MAX_FRAME_PAYLOAD = 64 * 1024;
+#endif
 // The largest frame that can appear on the wire: one header plus the maximum
 // payload. Buffers that must hold any legal frame are sized from this rather
 // than from a rounded number that happens to be close.
@@ -264,6 +268,10 @@ struct alignas(64) reactor_slot {
     std::atomic<uint64_t> bytes_recv{0};
     std::atomic<uint64_t> bytes_sent{0};
     std::atomic<size_t>   connections{0};
+    // Free blocks in this reactor's two buffer pools. Published once per loop
+    // iteration; bounded by the pool keep limit (256 per size).
+    std::atomic<size_t>   pool_free_rbuf{0};
+    std::atomic<size_t>   pool_free_wbuf{0};
     std::atomic<int64_t>  last_progress_ms{0};
     std::atomic<bool>     dead{false};
     // A reactor that is alive but has stopped completing loop iterations: the
@@ -312,6 +320,22 @@ class ring_buffer {
         cap_  = cap;
         head_ = 0;
         size_ = 0;
+    }
+
+    // Takes ownership of already-allocated storage from a buffer_pool. The
+    // caller guarantees p holds at least cap bytes and the ring is empty.
+    // detach() is the mirror: the pool takes the block back and this ring
+    // becomes uninitialised again.
+    void attach(uint8_t* p, size_t cap) noexcept {
+        buf_.reset(p);
+        cap_  = cap;
+        head_ = 0;
+        size_ = 0;
+    }
+    uint8_t* detach() noexcept {
+        uint8_t* p = buf_.release();
+        cap_ = head_ = size_ = 0;
+        return p;
     }
 
     size_t capacity()  const noexcept { return cap_; }
@@ -414,6 +438,72 @@ class ring_buffer {
     size_t cap_  = 0;
     size_t head_ = 0;
     size_t size_ = 0;
+};
+
+// ==================== Buffer pool ====================
+// One pool per reactor per buffer size. All connections on a reactor use the
+// same two capacities, so no size classes are needed. The free-list is
+// mutex-protected because the last shared_ptr to a connection can be released
+// on a caller thread, not only the owner reactor; the lock is taken only at
+// accept and teardown, never on the read/write path.
+class buffer_pool {
+ public:
+    buffer_pool() noexcept = default;
+    ~buffer_pool() { clear(); }
+    buffer_pool(const buffer_pool&) = delete;
+    buffer_pool& operator=(const buffer_pool&) = delete;
+
+    void init(size_t cap, size_t keep = 256) noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        cap_ = cap;
+        keep_ = keep;
+    }
+
+    uint8_t* acquire() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!free_.empty()) {
+                uint8_t* p = free_.back();
+                free_.pop_back();
+                free_count_.fetch_sub(1, std::memory_order_relaxed);
+                return p;
+            }
+        }
+        return new uint8_t[cap_];   // may throw; caller's try/catch handles it
+    }
+
+    void release(uint8_t* p) noexcept {
+        if (!p) return;
+        std::lock_guard<std::mutex> lk(mu_);
+        if (free_.size() < keep_) {
+            try {
+                free_.push_back(p);
+                free_count_.fetch_add(1, std::memory_order_relaxed);
+                return;
+            } catch (...) {
+                // Allocation failure here must not lose the block.
+            }
+        }
+        delete[] p;
+    }
+
+    void clear() noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (uint8_t* p : free_) delete[] p;
+        free_.clear();
+        free_count_.store(0, std::memory_order_relaxed);
+    }
+
+    size_t free_count() const noexcept {
+        return free_count_.load(std::memory_order_relaxed);
+    }
+
+ private:
+    std::mutex              mu_;
+    std::vector<uint8_t*>   free_;
+    std::atomic<size_t>     free_count_{0};
+    size_t                  cap_  = 0;
+    size_t                  keep_ = 256;
 };
 
 // ==================== Latency histograms (opt-in) ====================
@@ -2827,6 +2917,12 @@ class conn_machine {
 };
 
 // ==================== Connection ====================
+struct connection;
+
+namespace detail {
+void release_connection_buffers(connection* c) noexcept;
+}
+
 struct connection {
     uint64_t    id    = 0;
     int         fd    = -1;
@@ -2924,6 +3020,11 @@ struct connection {
     std::shared_ptr<admission_ticket> admission;
 
     ~connection() noexcept {
+        // Return pooled ring storage before the ring_buffer members run their
+        // own destructors. detach() leaves them empty, so nothing is freed
+        // twice. The pool accepts returns from any thread: the last shared_ptr
+        // can be dropped by a caller thread.
+        detail::release_connection_buffers(this);
         // Backstop: close at most once. The normal path already leaves fd at
         // -1.
         if (fd >= 0) {
@@ -3385,6 +3486,11 @@ class sub_reactor {
 
     int idx() const noexcept { return idx_; }
 
+    // Buffer-pool returns. Called from connection's destructor, possibly on
+    // a caller thread; buffer_pool takes its own lock.
+    void release_rbuf(uint8_t* p) noexcept { rbuf_pool_.release(p); }
+    void release_wbuf(uint8_t* p) noexcept { wbuf_pool_.release(p); }
+
  private:
     inline static thread_local sub_reactor* current_ = nullptr;
     void loop() noexcept;
@@ -3622,8 +3728,18 @@ class sub_reactor {
     conn_table conns_;
     sweep_cursor sweep_;
 
+    // Initialised in start() from the server config; fixed for the run.
+    buffer_pool rbuf_pool_;
+    buffer_pool wbuf_pool_;
+
     std::vector<uint8_t> frame_scratch_;
 };
+
+inline void detail::release_connection_buffers(connection* c) noexcept {
+    if (!c || !c->owner) return;
+    c->owner->release_rbuf(c->rbuf.detach());
+    c->owner->release_wbuf(c->wbuf.detach());
+}
 
 // Defined after the class: GCC will not instantiate a member-function template
 // from an in-class initializer. Inline so every translation unit that includes
@@ -4104,6 +4220,8 @@ class multi_reactor_server {
         uint64_t bytes_recv  = 0;
         uint64_t bytes_sent  = 0;
         size_t   connections = 0;
+        size_t   pool_free_rbuf = 0;
+        size_t   pool_free_wbuf = 0;
         int64_t  last_progress_ms = 0;
         bool     dead = false;
         // True while the watchdog considers this reactor stalled: no new
@@ -4525,6 +4643,9 @@ inline bool sub_reactor::start() noexcept {
         static_cast<size_t>(server_->cfg_.max_connections) / run_reactors;
     pending_task_cap_ = std::max(k_min_pending_tasks, share * 4);
     data_task_cap_ = pending_task_cap_ - k_control_task_reserve;
+    // Fixed for this run; all connections on this reactor share two sizes.
+    rbuf_pool_.init(server_->rbuf_capacity());
+    wbuf_pool_.init(server_->wbuf_capacity());
     // Both batch vectors reserve the cap up front, so the swap in
     // process_pending() never allocates.
     try {
@@ -4721,8 +4842,8 @@ inline void sub_reactor::handle_task(
         c->owner = this;
         c->admission = std::move(t.admission);
         c->last_recv_ms = now_ms();
-        c->rbuf.init(server_->rbuf_capacity());
-        c->wbuf.init(server_->wbuf_capacity());
+        c->rbuf.attach(rbuf_pool_.acquire(), server_->rbuf_capacity());
+        c->wbuf.attach(wbuf_pool_.acquire(), server_->wbuf_capacity());
         c->sm.attach(&c->wbuf, &c->rbuf, &c->pending_bytes);
 
         struct epoll_event ev{};
@@ -6338,8 +6459,13 @@ inline void sub_reactor::publish_stats() noexcept {
                 bytes_sent_local_, std::memory_order_relaxed);
         bytes_sent_local_ = 0;
     }
-    if (slot_) slot_->connections.store(
-        conns_.size(), std::memory_order_relaxed);
+    if (slot_) {
+        slot_->connections.store(conns_.size(), std::memory_order_relaxed);
+        slot_->pool_free_rbuf.store(
+            rbuf_pool_.free_count(), std::memory_order_relaxed);
+        slot_->pool_free_wbuf.store(
+            wbuf_pool_.free_count(), std::memory_order_relaxed);
+    }
 }
 
 inline void sub_reactor::loop() noexcept {
@@ -6850,6 +6976,8 @@ inline void multi_reactor_server::rollback_start() noexcept {
         for (size_t i = 0; i < exposed; ++i) {
             reactor_slot& s = reactor_slots_[i];
             s.connections.store(0, std::memory_order_relaxed);
+            s.pool_free_rbuf.store(0, std::memory_order_relaxed);
+            s.pool_free_wbuf.store(0, std::memory_order_relaxed);
             s.last_progress_ms.store(0, std::memory_order_relaxed);
             s.dead.store(false, std::memory_order_relaxed);
             s.stalled.store(false, std::memory_order_relaxed);
@@ -7283,6 +7411,8 @@ inline bool multi_reactor_server::ensure_reactor_slots(size_t n) noexcept {
     for (size_t i = 0; i < exposed; ++i) {
         reactor_slot& s = reactor_slots_[i];
         s.connections.store(0, std::memory_order_relaxed);
+        s.pool_free_rbuf.store(0, std::memory_order_relaxed);
+        s.pool_free_wbuf.store(0, std::memory_order_relaxed);
         s.last_progress_ms.store(0, std::memory_order_relaxed);
         s.dead.store(false, std::memory_order_relaxed);
         s.stalled.store(false, std::memory_order_relaxed);
@@ -7309,6 +7439,8 @@ multi_reactor_server::reactor_stats() const {
         v.bytes_recv = s.bytes_recv.load(std::memory_order_relaxed);
         v.bytes_sent = s.bytes_sent.load(std::memory_order_relaxed);
         v.connections = s.connections.load(std::memory_order_relaxed);
+        v.pool_free_rbuf = s.pool_free_rbuf.load(std::memory_order_relaxed);
+        v.pool_free_wbuf = s.pool_free_wbuf.load(std::memory_order_relaxed);
         v.last_progress_ms =
             s.last_progress_ms.load(std::memory_order_relaxed);
         v.dead = s.dead.load(std::memory_order_acquire);
