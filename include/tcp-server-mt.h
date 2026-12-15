@@ -3757,6 +3757,38 @@ inline constexpr sub_reactor::dispatch_table sub_reactor::k_task_dispatch = (
     sub_reactor::make_task_dispatch(std::make_index_sequence<
         std::variant_size_v<sub_reactor::queue_task>>{}));
 
+// Accepted sockets inherit these options from the listening socket on Linux.
+// Setting them once on the listener removes five setsockopts from the accept
+// hot path; POSIX leaves option inheritance implementation-defined, so
+// admit_accept() probes the first admitted socket and falls back to
+// per-connection calls when the socket did not inherit them.
+inline void apply_accept_socket_options(int fd) noexcept {
+    int one = 1;
+    int ka_idle = 30, ka_intvl = 10, ka_cnt = 3;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY,  &one, sizeof(one));
+    setsockopt(fd, SOL_SOCKET,  SO_KEEPALIVE, &one, sizeof(one));
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE,
+               &ka_idle, sizeof(ka_idle));
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL,
+               &ka_intvl, sizeof(ka_intvl));
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT,
+               &ka_cnt, sizeof(ka_cnt));
+}
+
+inline bool accept_socket_options_inherited(int fd) noexcept {
+    auto is = [fd](int level, int opt, int want) noexcept {
+        int value = 0;
+        socklen_t len = sizeof(value);
+        return ::getsockopt(fd, level, opt, &value, &len) == 0 &&
+               value == want;
+    };
+    return is(IPPROTO_TCP, TCP_NODELAY, 1) &&
+           is(SOL_SOCKET, SO_KEEPALIVE, 1) &&
+           is(IPPROTO_TCP, TCP_KEEPIDLE, 30) &&
+           is(IPPROTO_TCP, TCP_KEEPINTVL, 10) &&
+           is(IPPROTO_TCP, TCP_KEEPCNT, 3);
+}
+
 // Builds the connection's display name ("host:service") and the key the per-IP
 // cap uses. A dual-stack listener reports IPv4 peers as ::ffff:a.b.c.d, which
 // is stripped so spelling cannot bypass the cap. IPv6 is keyed by /64: the low
@@ -3774,10 +3806,21 @@ inline void peer_strings_from_sockaddr(const struct sockaddr_storage& ss,
     char hbuf[NI_MAXHOST], sbuf[NI_MAXSERV];
     *peer = "unknown";
     *ip_key = "unknown";
-    if (::getnameinfo(reinterpret_cast<const struct sockaddr*>(&ss), slen,
-                      hbuf, sizeof(hbuf), sbuf, sizeof(sbuf),
-                      NI_NUMERICHOST | NI_NUMERICSERV) != 0)
+    if (ss.ss_family == AF_INET &&
+        slen >= static_cast<socklen_t>(sizeof(struct sockaddr_in))) {
+        // The common case is a plain IPv4 peer; formatting it directly skips
+        // getnameinfo's generic NSS path. Other families keep getnameinfo so
+        // mapped IPv4, IPv6 scopes and /64 masking behave exactly as before.
+        const auto* sin = reinterpret_cast<const struct sockaddr_in*>(&ss);
+        if (!::inet_ntop(AF_INET, &sin->sin_addr, hbuf, sizeof(hbuf)))
+            return;
+        std::snprintf(sbuf, sizeof(sbuf), "%u",
+                      static_cast<unsigned>(ntohs(sin->sin_port)));
+    } else if (::getnameinfo(reinterpret_cast<const struct sockaddr*>(&ss),
+                             slen, hbuf, sizeof(hbuf), sbuf, sizeof(sbuf),
+                             NI_NUMERICHOST | NI_NUMERICSERV) != 0) {
         return;
+    }
     try {
         ip_key->assign(hbuf);
         static constexpr char k_mapped[] = "::ffff:";
@@ -4521,6 +4564,10 @@ class multi_reactor_server {
     // Rate limit for the out-of-descriptors warning: a storm would otherwise
     // print once per failed accept, which is hundreds of lines a second.
     int64_t last_fd_log_ms_ = 0;
+    // Whether accepted sockets carry the options set on the listener, probed
+    // once on the first admitted connection; accept-thread-only.
+    bool accept_options_probed_ = false;
+    bool accept_options_inherited_ = false;
     // Resolved from the bound socket, never from cfg_. The obvious alternative
     // -- writing it back into cfg_.port after bind() -- makes the next start()
     // after a stop() bind last run's throwaway number instead of asking for a
@@ -6684,6 +6731,7 @@ inline bool multi_reactor_server::init_listen_socket() noexcept {
             int zero = 0;
             setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof(zero));
         }
+        apply_accept_socket_options(fd);
         if (::bind(fd, p->ai_addr, p->ai_addrlen) < 0) {
             ::close(fd); continue;
         }
@@ -6691,6 +6739,8 @@ inline bool multi_reactor_server::init_listen_socket() noexcept {
             ::close(fd); continue;
         }
         listen_fd_ = fd;
+        accept_options_probed_ = false;
+        accept_options_inherited_ = false;
         // config::port == 0 asks the kernel to choose, and the number it chose
         // lives nowhere except on the socket. Without reading it back, a
         // default-config server starts, returns true, and is unreachable by any
@@ -7689,16 +7739,12 @@ inline void multi_reactor_server::admit_accept(
         return;   // cfd_guard closes it
     }
 
-    int one = 1;
-    setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY,  &one, sizeof(one));
-    setsockopt(cfd, SOL_SOCKET,  SO_KEEPALIVE, &one, sizeof(one));
-    int ka_idle = 30, ka_intvl = 10, ka_cnt = 3;
-    setsockopt(cfd, IPPROTO_TCP, TCP_KEEPIDLE,
-               &ka_idle, sizeof(ka_idle));
-    setsockopt(cfd, IPPROTO_TCP, TCP_KEEPINTVL,
-               &ka_intvl, sizeof(ka_intvl));
-    setsockopt(cfd, IPPROTO_TCP, TCP_KEEPCNT,
-               &ka_cnt, sizeof(ka_cnt));
+    if (!accept_options_probed_) {
+        accept_options_probed_ = true;
+        accept_options_inherited_ = accept_socket_options_inherited(cfd);
+    }
+    if (!accept_options_inherited_)
+        apply_accept_socket_options(cfd);
 
     try {
         std::string peer, ip_key;

@@ -11,6 +11,8 @@
 //      it again after the first is gone;
 //   E. SO_REUSEPORT is opt-in: a duplicate bind fails by default and succeeds
 //      only when the second server asks for it.
+//   G. the listener's socket options reach an accepted socket (inherited or
+//      applied by the fallback), and IPv4 peer strings keep the exact format.
 //
 // Linux only. Exit code 0 = all cases passed.
 #include <arpa/inet.h>
@@ -336,6 +338,56 @@ int main() {
                             "the handler installed after stop() is the one running");
         }
         server.stop();
+    }
+
+    // ---- G: listener options and the IPv4 peer-string fast path ------------
+    {
+        std::printf("G. listener options reach accepted sockets; IPv4 peer "
+                    "format\n");
+        const int l = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        int one = 1;
+        ::setsockopt(l, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        industrial::apply_accept_socket_options(l);
+        struct sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        ::bind(l, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr));
+        socklen_t addrlen = sizeof(addr);
+        ::getsockname(l, reinterpret_cast<struct sockaddr*>(&addr), &addrlen);
+        ::listen(l, 8);
+        const int c = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        ::connect(c, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr));
+        const int s = ::accept(l, nullptr, nullptr);
+        harness::expect(l >= 0 && c >= 0 && s >= 0,
+                        "socket-option probe setup succeeded");
+        if (s >= 0) {
+            const bool inherited = industrial::accept_socket_options_inherited(s);
+            if (!inherited) industrial::apply_accept_socket_options(s);
+            harness::expect(
+                industrial::accept_socket_options_inherited(s),
+                "accepted socket carries the listener options (inherited or "
+                "fallback)");
+
+            struct sockaddr_storage peer_addr{};
+            socklen_t peer_len = sizeof(peer_addr);
+            ::getpeername(s, reinterpret_cast<struct sockaddr*>(&peer_addr),
+                          &peer_len);
+            std::string peer, ip_key;
+            industrial::peer_strings_from_sockaddr(peer_addr, peer_len,
+                                                   &peer, &ip_key);
+            const auto* sin =
+                reinterpret_cast<const struct sockaddr_in*>(&peer_addr);
+            const std::string expected =
+                "127.0.0.1:" +
+                std::to_string(static_cast<unsigned>(ntohs(sin->sin_port)));
+            harness::expect(peer == expected && ip_key == "127.0.0.1",
+                            "IPv4 peer string and per-IP key match getnameinfo "
+                            "format",
+                            peer + " / " + ip_key);
+        }
+        if (s >= 0) ::close(s);
+        if (c >= 0) ::close(c);
+        if (l >= 0) ::close(l);
     }
 
     return harness::finish();

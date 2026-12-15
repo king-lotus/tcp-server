@@ -75,9 +75,12 @@ industrial::multi_reactor_server server(cfg);
 
 1. `epoll_wait` 监听 `listen_fd_` 和 `wake_fd_`。
 2. 每轮最多 `accept4` 64 个连接，避免新连接洪峰饿死其它 fd。
-3. 设置 `TCP_NODELAY`、`SO_KEEPALIVE`（`TCP_KEEPIDLE=30s`、
-   `TCP_KEEPINTVL=10s`、`TCP_KEEPCNT=3`）。
-4. 取对端地址字符串，分配递增的连接 id。
+3. 监听 socket 启动时设置 `TCP_NODELAY`、`SO_KEEPALIVE`（`TCP_KEEPIDLE=30s`、
+   `TCP_KEEPINTVL=10s`、`TCP_KEEPCNT=3`）。Linux 会把这些选项继承给 accepted
+   socket；首个准入连接用 `getsockopt` 探测一次，若该内核不继承则回退到逐连接
+   `setsockopt`（POSIX 不保证继承）。
+4. 取对端地址字符串（IPv4 用 `inet_ntop` 直接格式化；IPv4-mapped 与 IPv6
+   仍走 `getnameinfo`，以保留原有格式与 /64 掩码），分配递增的连接 id。
 5. 准入：`admission_ticket` 用 RAII 同时计入连接数与缓冲字节
    （`rbuf_capacity + wbuf_capacity`）。超过 `max_connections`、超过
    `max_total_buffer_bytes`，或同一数字 IP 已有 `max_connections_per_ip`
