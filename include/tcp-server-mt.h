@@ -3753,6 +3753,12 @@ class sub_reactor {
         uint64_t   id = 0;
         admission_ticket admission;
         std::chrono::steady_clock::time_point enqueued_at{};
+        // Clock reading taken when accept4() returned, not when the reactor
+        // got around to registering the connection. A batched accept round
+        // can hold an accepted socket for tens of milliseconds before its
+        // task is enqueued; starting the idle clock at registration would
+        // charge that handoff to the peer's deadline.
+        int64_t accepted_ms = 0;
 
         new_conn_task() noexcept = default;
         new_conn_task(new_conn_task&&) noexcept = default;
@@ -4697,6 +4703,7 @@ class multi_reactor_server {
         fd_guard fd;
         struct sockaddr_storage ss;
         socklen_t slen = 0;
+        int64_t   accepted_ms = 0;
     };
     bool prepare_accept(accept_pending& entry, sub_reactor*& target,
                         sub_reactor::new_conn_task& out) noexcept;
@@ -5148,7 +5155,11 @@ inline void sub_reactor::handle_task(new_conn_task& t) noexcept {
         c->peer = std::move(t.peer);
         c->owner = this;
         c->admission = std::move(t.admission);
-        c->last_recv_ms = now_ms();
+        // The idle deadline starts when the socket was accepted. Registration
+        // can be delayed by a batched accept round; measuring from here would
+        // add that delay to every idle timeout (observed: up to ~90 ms of
+        // extra lateness against a 100 ms tick).
+        c->last_recv_ms = t.accepted_ms;
         c->rbuf.attach(rbuf_pool_.acquire(), server_->rbuf_capacity());
         c->wbuf.attach(wbuf_pool_.acquire(), server_->wbuf_capacity());
         c->sm.attach(&c->wbuf, &c->rbuf, &c->pending_bytes);
@@ -8051,6 +8062,7 @@ inline bool multi_reactor_server::prepare_accept(
             out.admission = admission_ticket(
                 admitted_, stats_.buffer_bytes, per_conn_buffer_bytes_);
         }
+        out.accepted_ms = entry.accepted_ms;
         out.id = id;
         out.fd = std::move(fd);
         out.peer = std::move(peer);
@@ -8148,6 +8160,7 @@ multi_reactor_server::accept_ready_connections() noexcept {
             &slot.slen, SOCK_NONBLOCK | SOCK_CLOEXEC);
         if (cfd >= 0) {
             slot.fd = fd_guard(cfd);
+            slot.accepted_ms = now_ms();
             ++pending_count;
             continue;
         }
