@@ -7,6 +7,12 @@
 //   C3  inserting past the bucket count (a rehash) restarts the cycle instead
 //       of resuming in renumbered buckets, and loses no connection.
 //   C4  an empty table completes a cycle without visiting anything.
+//   C5  a cap-bound cycle (more connections than tick_ms * k_slice_max) plans
+//       its full slice count and spreads the slices across the tick instead of
+//       bunching the tail at the tick boundary.
+//   C6  tick_ms=1 has one slot: a cap-bound cycle still plans its actual
+//       slice count and leaves all slices due in that slot; the reactor's
+//       catch-up budget bounds each iteration.
 #include "tcp-server-mt.h"
 #include <algorithm>
 #include <cstdint>
@@ -152,10 +158,149 @@ static void c4_empty_table() {
     CHECK(cur.next_due_ms() == 200);
 }
 
+// 31250 connections, tick 8: ceil(size/slots) = 3907 > k_slice_max, so
+// per_slice = 1024 and the cycle needs ceil(31250/1024) = 31 slices, more
+// than the tick's 8 millisecond slots. The old plan clamped slices_ to 8 and
+// made slices 9..31 all due at the tick boundary.
+static void c5_cap_bound_spacing() {
+    std::puts("C5. a cap-bound cycle plans every slice across the tick");
+    conn_table t;
+    t.reserve(40000);
+    constexpr uint64_t n = 31250;
+    for (uint64_t id = 1; id <= n; ++id) t.insert(id, make_conn(id));
+    const size_t chain = max_chain(t);
+    constexpr int tick_ms = 8;
+    constexpr size_t per_slice = 1024;
+    constexpr size_t planned = (n + per_slice - 1) / per_slice;  // 31
+    CHECK(planned == 31);
+
+    sweep_cursor cur(t, tick_ms);
+    cur.begin(0);
+    const int64_t start = tick_ms;  // the first slice runs at the tick boundary
+    CHECK(cur.next_due_ms() == start);
+
+    std::unordered_set<uint64_t> seen;
+    std::vector<size_t> visits;
+    std::vector<int64_t> due_after;
+    int64_t now = start;
+    while (seen.size() < n) {
+        size_t got = 0;
+        cur.advance(now, [&](const std::shared_ptr<connection>& c) {
+            ++got;
+            CHECK(seen.insert(c->id).second);  // exactly once
+        });
+        visits.push_back(got);
+        const size_t k = visits.size();
+        const int64_t next = cur.next_due_ms();
+        due_after.push_back(next);
+        if (seen.size() < n) {
+            // Planned cadence, quantized to the clock's 1 ms grain: slice
+            // k+1 is due at start + floor(k * tick_ms / planned).
+            CHECK(k < planned);
+            CHECK(next == start + static_cast<int64_t>(k) * tick_ms /
+                                     static_cast<int64_t>(planned));
+        } else {
+            // The cycle ends on the tick boundary, so the next starts there.
+            CHECK(k == planned);
+            CHECK(next == start + tick_ms);
+        }
+        now = next;
+    }
+
+    CHECK(seen.size() == n);
+    CHECK(visits.size() == planned);
+    size_t total = 0;
+    for (size_t i = 0; i < visits.size(); ++i) {
+        total += visits[i];
+        CHECK(visits[i] <= per_slice - 1 + chain);
+        if (i + 1 < visits.size()) CHECK(visits[i] >= per_slice);
+    }
+    CHECK(total == n);
+
+    // Slice 1 starts at `start`; after slice k < planned the next due time is
+    // the start of slice k+1. Every millisecond of the tick gets slices, and
+    // none gets more than ceil(planned / tick_ms) = 4: the tail is spread
+    // across the tick instead of being dumped at the boundary.
+    std::vector<size_t> per_ms(static_cast<size_t>(tick_ms), 0);
+    ++per_ms[0];
+    for (size_t i = 0; i + 1 < planned; ++i) {
+        const int64_t offset = due_after[i] - start;
+        CHECK(offset >= 0 && offset < tick_ms);
+        if (offset >= 0 && offset < tick_ms)
+            ++per_ms[static_cast<size_t>(offset)];
+    }
+    const size_t max_per_ms = (planned + tick_ms - 1) / tick_ms;  // 4
+    for (size_t m = 0; m < per_ms.size(); ++m) {
+        CHECK(per_ms[m] > 0);
+        CHECK(per_ms[m] <= max_per_ms);
+    }
+    std::printf("  %zu slices, visits %zu..%zu, %zu..%zu per ms, total %zu\n",
+                visits.size(),
+                *std::min_element(visits.begin(), visits.end()),
+                *std::max_element(visits.begin(), visits.end()),
+                *std::min_element(per_ms.begin(), per_ms.end()),
+                *std::max_element(per_ms.begin(), per_ms.end()), total);
+}
+
+// tick_ms=1: 2500 connections need ceil(2500/1024) = 3 slices, but only one
+// millisecond slot exists. All three slices are due at cycle start; the cursor
+// completes on the next tick boundary. The reactor's catch-up budget is what
+// stops one event loop iteration from running an unbounded burst.
+static void c6_tick_one_cap_bound() {
+    std::puts("C6. tick_ms=1 cap-bound slices share the single slot");
+    conn_table t;
+    t.reserve(4000);
+    constexpr uint64_t n = 2500;
+    for (uint64_t id = 1; id <= n; ++id) t.insert(id, make_conn(id));
+    const size_t chain = max_chain(t);
+    constexpr int tick_ms = 1;
+    constexpr size_t per_slice = 1024;
+    constexpr size_t planned = (n + per_slice - 1) / per_slice;  // 3
+    CHECK(planned == 3);
+
+    sweep_cursor cur(t, tick_ms);
+    cur.begin(0);
+    const int64_t start = tick_ms;
+    CHECK(cur.next_due_ms() == start);
+
+    std::unordered_set<uint64_t> seen;
+    std::vector<size_t> visits;
+    int64_t now = start;
+    while (seen.size() < n) {
+        size_t got = 0;
+        cur.advance(now, [&](const std::shared_ptr<connection>& c) {
+            ++got;
+            CHECK(seen.insert(c->id).second);
+        });
+        visits.push_back(got);
+        if (seen.size() < n) {
+            CHECK(visits.size() < planned);
+            CHECK(cur.next_due_ms() == start);  // same single slot
+            now = cur.next_due_ms();
+        } else {
+            CHECK(visits.size() == planned);
+            CHECK(cur.next_due_ms() == start + tick_ms);
+        }
+    }
+
+    CHECK(visits.size() == planned);
+    size_t total = 0;
+    for (size_t i = 0; i < visits.size(); ++i) {
+        total += visits[i];
+        CHECK(visits[i] <= per_slice - 1 + chain);
+        if (i + 1 < visits.size()) CHECK(visits[i] >= per_slice);
+    }
+    CHECK(total == n);
+    std::printf("  %zu slices all due at start, total %zu, max chain %zu\n",
+                visits.size(), total, chain);
+}
+
 int main() {
     c1_c2_one_cycle_and_slice_cap();
     c3_rehash_restarts();
     c4_empty_table();
+    c5_cap_bound_spacing();
+    c6_tick_one_cap_bound();
     if (fails == 0)
         std::puts("sweep_cursor: ok");
     else

@@ -7,8 +7,8 @@
 // Each round connects <batch> clients, waits for the reactor registry, then
 // closes them with SO_LINGER 0 so the peer's TIME_WAIT does not cap the run.
 // The server-side RSTs are expected; what this checks is that pool_free_* stays
-// at the per-reactor keep limit (256 x reactors) and that RSS does not climb
-// round after round.
+// at or below the per-reactor keep limit (256 x reactors) and that RSS does not
+// climb round after round.
 
 #include <arpa/inet.h>
 #include <netinet/in.h>

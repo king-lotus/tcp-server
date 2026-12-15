@@ -32,12 +32,24 @@ The sliced sweep keeps the rule — every connection is classified by
   drives the `epoll_wait` timeout;
 - when a slice is due, `do_tick()` runs it through the cursor, then the loop's
   catch-up repeats while slices are still due and the catch-up budget has not
-  been spent.
+  been spent. A cap-bound cycle can have several slices due in the same
+  millisecond; the catch-up loop runs that millisecond's group together.
 
 `sweep_cursor::k_slice` is raised when the tick has too few 1 ms slots to
 space that many slices, and the raise is capped at `sweep_cursor::k_slice_max`
 (1024) so an extreme `tick_ms=1` cannot turn one `do_tick()` call into a
-full-table scan.
+full-table scan. A cycle's slice count is the actual need,
+`ceil(size / per_slice)`, not clamped to `tick_ms`. Due times are
+`cycle_start + slice * tick_ms / slices`, quantized to integer milliseconds:
+when the cap makes the slice count exceed `tick_ms`, the slices share the
+millisecond slots as a bounded group per millisecond spread across the tick.
+For example, 31,250 connections on one reactor with `tick_ms=8` need 31 slices
+of 1024 connections, 3-4 per millisecond; the last slice runs inside the tick
+and the cycle completes on the tick boundary (125 cycles/s). Clamping the
+slice count to the 8 slots instead made slices 9-31 all due at the tick
+boundary and run as one catch-up burst, stretching the cycle to ~12.4 ms
+(80.6 cycles/s measured). With `tick_ms=1` there is one slot, so the slices
+are due together and the catch-up budget bounds each event-loop iteration.
 
 ## What the catch-up budget bounds
 
@@ -45,7 +57,10 @@ full-table scan.
 iteration**. It does not bound deadline lateness.
 
 The budget is checked between whole slices, so one slice is always run even if
-it costs more than the budget. The gap between event-loop iterations is set by
+it costs more than the budget. A cap-bound cycle's slices due in the same
+millisecond run together, so one iteration drains that group if it fits in the
+budget and then waits for the next millisecond's group. The gap between
+event-loop iterations is set by
 the application's handler batches, not by the sweep. If the reactor spends
 100 ms in a handler batch, a slice due during that batch runs after it, and a
 cycle can span several such batches. In that regime the catch-up budget decides
@@ -135,7 +150,7 @@ design. The bucket-boundary checkpoint itself is recorded in
 ## Cache behaviour of the walk
 
 `verify/bench/cache_walk.cpp` drives the real `conn_table` and `sweep_cursor`
-over synthesized connections (272 bytes each) and can be run under Cachegrind
+over synthesized `connection` objects and can be run under Cachegrind
 with cache simulation on. The numbers below use the host's geometry — D1
 48 KB/12-way, LL = 20 MB L3/10-way, 64-byte lines — and subtract a build-only
 run, so the unit is misses per visited connection:
@@ -150,6 +165,10 @@ run, so the unit is misses per visited connection:
 | `classify` | 30,000 | 5.13 | 0.00 | 28.0 |
 | `walk` | 100,000 | 2.13 | 1.57 | 18.0 |
 | `classify` | 100,000 | 5.13 | 5.04 | 28.0 |
+
+The table was measured on the earlier 272-byte `connection` layout. The type
+is 336 bytes now because the admission ticket is stored inline, so these
+counts are historical and have not been re-measured.
 
 - The connection, not the bucket index, dominates: a bare walk costs about
   two D1 misses (one map node, one connection); the classifier's fields add
@@ -209,6 +228,10 @@ the pessimistic one.
 - `sweep_slice_max` is a work-division counter, not a latency bound. A slice
   also performs the closes it selected, so a value of 128 does not mean a
   128-connection stall.
+- A cap-bound cycle (more than `tick_ms * k_slice_max` connections on one
+  reactor) plans `ceil(size / k_slice_max)` slices and spreads them across the
+  tick's millisecond slots. The cap bounds work per slice, not the cycle's
+  slice count.
 
 ## Guarantees and non-guarantees
 
@@ -233,6 +256,8 @@ g++ -std=c++17 -O2 -pthread -Iinclude verify/bench/busy_sweep.cpp -o busy_sweep
 To test another constant, copy the header, change `k_sweep_catchup_ms` in the
 copy, and build against the copy (`-I<dir>`). `verify/suites/sweep_slices.cpp`
 is the fast pass/fail version of the same contract; it runs in the normal gate.
+`verify/suites/sweep_cursor.cpp` drives the cursor directly, including the
+cap-bound 31,250-connection / 8 ms plan, without sockets or wall-clock sleeps.
 
 Caveats: the workload is a worst case (every idle connection expires at once)
 and it is run on one machine. The p99.5 values are over 3000 samples (15 at the

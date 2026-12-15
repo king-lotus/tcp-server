@@ -21,7 +21,9 @@ bash verify/run.sh        # 默认配置；ENABLE_ASAN=1 / ENABLE_TSAN=1 追加�
   tick 下做连接 churn，断言无泄漏；T3 用 5500 条连接验证超出预分配表后仍被完整清扫。
 - `sweep_cursor.cpp`：直接驱动 `sweep_cursor`（真实 `conn_table`，不开 socket）：
   一个 cycle 每条连接恰好访问一次、切片数按计划、到期时间按周期分散；切片超调不
-  超过一条桶链；插入触发 rehash 后 cycle 重启且不丢连接；空表完成一个 cycle。
+  超过一条桶链；插入触发 rehash 后 cycle 重启且不丢连接；空表完成一个 cycle；
+  cap 受限（31250 条连接 / tick 8 ms）时规划全部 31 个切片并把它们分散到每个
+  毫秒槽，而不是堆在 tick 边界。
 - `write_through.cpp`：FIN 紧跟请求、4 KiB 窗口下写不完的回复、分段到达的帧、
   同时突发；断言每个请求都被回答、没有回复滞留。
 - `review_stress.cpp`：零拷贝 payload 跨 ring 回绕的逐字节校验；空闲 reactor 上

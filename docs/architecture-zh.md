@@ -51,7 +51,7 @@ industrial::multi_reactor_server server(cfg);
       ┌──────────────────────────────────────────────────┐
       │ accept 线程                                       │
       │ listen fd + epoll + eventfd                       │
-      │ accept4（每轮最多 64 个）→ 准入检查 → 轮转交棒      │
+      │ accept4（每轮最多 256 个）→ 准入检查 → 16 条分块交棒 │
       └──────────────────────────────────────────────────┘
 ```
 
@@ -74,25 +74,31 @@ industrial::multi_reactor_server server(cfg);
 ### 2.2 accept 线程
 
 1. `epoll_wait` 监听 `listen_fd_` 和 `wake_fd_`。
-2. 每轮最多 `accept4` 64 个连接，避免新连接洪峰饿死其它 fd。
+2. 每轮最多 `accept4` 256 个连接，先缓存再分发，避免新连接洪峰饿死其它 fd。
+   一整轮不少于 16 条时按 16 条一组交给轮转选中的 reactor（一次加锁、一次
+   `eventfd` 唤醒）；不足 16 条的回合仍逐条轮转，保持低负载下的 reactor 分散。
+   遇 EAGAIN/错误/EMFILE 先分发已接受的连接，再走原有的耗尽回收与退避。
 3. 监听 socket 启动时设置 `TCP_NODELAY`、`SO_KEEPALIVE`（`TCP_KEEPIDLE=30s`、
    `TCP_KEEPINTVL=10s`、`TCP_KEEPCNT=3`）。Linux 会把这些选项继承给 accepted
    socket；首个准入连接用 `getsockopt` 探测一次，若该内核不继承则回退到逐连接
    `setsockopt`（POSIX 不保证继承）。
 4. 取对端地址字符串（IPv4 用 `inet_ntop` 直接格式化；IPv4-mapped 与 IPv6
    仍走 `getnameinfo`，以保留原有格式与 /64 掩码），分配递增的连接 id。
-5. 准入：`admission_ticket` 用 RAII 同时计入连接数与缓冲字节
+   未配置每 IP 上限时不构造 IP key。
+5. 准入：`admission_ticket` 是 move-only 值对象，直接嵌在 `new_conn_task` 与
+   `connection` 里，不用每连接堆分配；它用 RAII 同时计入连接数与缓冲字节
    （`rbuf_capacity + wbuf_capacity`）。超过 `max_connections`、超过
    `max_total_buffer_bytes`，或同一数字 IP 已有 `max_connections_per_ip`
    条连接时，直接 `rejected++`（后两者另计
    `buffer_budget_rejections` / `ip_rejections`）并关闭新 fd。
-6. 轮转选 reactor，把 fd 所有权交给它；注册成功后才 `accepted++`，失败则
-   `rejected++`。
+6. 轮转选 reactor，把 fd 所有权交给它；同一分块共享一次入队与唤醒。注册成功后
+   才 `accepted++`，失败则 `rejected++`。
 
 `accepted` 统计的是“已经注册进 reactor 的连接”，不是“accept 返回的 fd”；
-准入计数与字节预占覆盖从 accept 到连接销毁的整个生命周期。缓冲本身用
-`new uint8_t[cap]` 惰性分配：页在真正写入前不落盘，但预占按完整容量记账，
-所以 `max_total_buffer_bytes` 仍是上限。
+准入计数与字节预占覆盖从 accept 到连接销毁的整个生命周期。缓冲由每 reactor
+的 `buffer_pool` 从约 1 MiB、64 字节对齐的 slab chunk 切槽复用：元数据放在
+槽位之外，槽位页在真正写入前不落盘，但预占按完整容量记账，所以
+`max_total_buffer_bytes` 仍是上限。
 
 ### 2.3 reactor 主循环
 
@@ -747,7 +753,7 @@ python3 -m cpplint include/tcp-server-mt.h
 | `backpressure` | 广播时的队列上限与 `queue_drops` |
 | `fault_injection` | reactor/accept 线程异常后的恢复（故障开关是私有成员，经 `industrial::test_access` 扳动） |
 | `reactor_spread` | 轮转分配确实把连接分到不同 reactor |
-| `config_budget` | 默认缓冲区预算、`ring_buffer` 就地写 API、新配置的校验 |
+| `config_budget` | 默认缓冲区预算、`buffer_pool` slab 槽位复用、`ring_buffer` 就地写 API、新配置的校验 |
 | `watermark` | 读侧背压：暂停/恢复、关闭覆盖暂停、帧装配超时豁免 |
 | `hardening` | id 不复用、回调异常隔离、字节预算、每 IP 上限、`SO_REUSEPORT` 开关 |
 | `harness_selftest` | 测试 harness 自身 |
@@ -758,11 +764,11 @@ python3 -m cpplint include/tcp-server-mt.h
 
 ## 12. 容量与性能（当前机器上的参考值）
 
-- 每连接按容量预占约 **129 KB**（`rbuf` 65544 + `wbuf` 65544）。缓冲改为
-  `new uint8_t[]` 惰性分配：页在真正读写前不落盘，200 条空闲连接实测约
-  **9 KB/连接**（此前 `vector::resize` 零填约 129 KB/连接）。默认
-  `max_connections = 10000` 的预占上限约 **1.3 GB**，可用
-  `max_total_buffer_bytes` 收紧。
+- 每连接按容量预占约 **129 KB**（`rbuf` 65544 + `wbuf` 65544）。缓冲按
+  reactor 从约 1 MiB、64 字节对齐的 slab chunk 中切出槽位复用，元数据不写入
+  槽位页；槽位页在真正读写前不落盘（此前每连接 `new uint8_t[]` 时 200 条空闲
+  连接实测约 **9 KB/连接**）。默认 `max_connections = 10000` 的预占上限约
+  **1.3 GB**，可用 `max_total_buffer_bytes` 收紧。
 - 最大帧 **64 KiB + 8 字节头**。
 - 在开发 VM 上，4 KB 批量 ingest 约 **2.8 GB/s**，占用 8 核中的约 0.83 核；
   这些数字依赖机器、内核和编译选项，不是承诺。

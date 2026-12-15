@@ -24,6 +24,7 @@
 #include <chrono>
 #include <cstdio>
 #include <functional>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -384,10 +385,50 @@ int main() {
                             "IPv4 peer string and per-IP key match getnameinfo "
                             "format",
                             peer + " / " + ip_key);
+            std::string peer_no_key;
+            industrial::peer_strings_from_sockaddr(peer_addr, peer_len,
+                                                   &peer_no_key, nullptr);
+            harness::expect(peer_no_key == expected,
+                            "omitting the per-IP key keeps the peer string "
+                            "format",
+                            peer_no_key);
         }
         if (s >= 0) ::close(s);
         if (c >= 0) ::close(c);
         if (l >= 0) ::close(l);
+    }
+
+    // ---- H: admission ticket move/release accounting -----------------------
+    {
+        std::printf("H. admission ticket moves and releases once\n");
+        std::atomic<size_t> count{0};
+        std::atomic<size_t> bytes{0};
+        std::shared_ptr<industrial::ip_admission> table =
+            std::make_shared<industrial::ip_admission>();
+        {
+            industrial::admission_ticket first(
+                count, bytes, 4096, table, "127.0.0.1");
+            harness::expect(first.acquire_ip(1), "the IP slot was acquired");
+            industrial::admission_ticket moved(std::move(first));
+            industrial::admission_ticket assigned;
+            assigned = std::move(moved);
+            industrial::admission_ticket rival(
+                count, bytes, 4096, table, "127.0.0.1");
+            harness::expect(!rival.acquire_ip(1),
+                            "the moved ticket still holds the IP slot");
+            harness::expect(count.load() == 2 && bytes.load() == 8192,
+                            "moving keeps one reservation per live ticket");
+        }
+        harness::expect(count.load() == 0 && bytes.load() == 0,
+                        "every reservation was released exactly once");
+        {
+            industrial::admission_ticket again(
+                count, bytes, 4096, table, "127.0.0.1");
+            harness::expect(again.acquire_ip(1),
+                            "moving the ticket did not leak the IP slot");
+        }
+        harness::expect(count.load() == 0 && bytes.load() == 0,
+                        "the reacquired reservation was also released");
     }
 
     return harness::finish();

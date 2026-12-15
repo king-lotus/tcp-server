@@ -1,7 +1,7 @@
 // verify/bench/cache_walk.cpp -- memory behaviour of the deadline-sweep walk.
 //
 // Drives the real conn_table and sweep_cursor over synthesized connections
-// (heap-allocated, 272 bytes each), so the walk can be measured without
+// (heap-allocated `connection` objects), so the walk can be measured without
 // sockets, threads, effects, or the clock. Modes:
 //
 //   walk      cursor only; reads each connection's id

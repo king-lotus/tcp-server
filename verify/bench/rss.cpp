@@ -2,9 +2,9 @@
 //
 // The question a server's config answers for you: "max_connections = 10000" is
 // a promise about descriptors, and this says what else it costs. Buffers are
-// sized when a connection is accepted, so the number is flat per connection and
-// independent of traffic -- which is exactly why it is worth measuring once and
-// then keeping true.
+// reserved from per-reactor slab chunks when a connection is accepted, but slot
+// pages are committed only when traffic writes them, so an idle run measures
+// connection metadata while a traffic-touched one shows the buffer pages.
 //
 //   bench_rss <connections>
 //
