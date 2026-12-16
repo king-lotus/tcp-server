@@ -183,6 +183,9 @@ void case_shutdown_failure() {
     harness::expect(f.started(), "server started");
     harness::peer p;
     harness::expect(!!p.connect(f.port()), "peer connected");
+    harness::expect(wait_for(2000, [&] {
+        return f.server().connection_count() >= 1;
+    }), "connection registered before stop");
 
     const uint64_t before_calls = counter(seam_policy::shutdown_calls);
     const uint64_t before_aborted = counter(f.stats().aborted);

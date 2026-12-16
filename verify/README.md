@@ -28,6 +28,10 @@ bash verify/run.sh        # 默认配置；ENABLE_ASAN=1 / ENABLE_TSAN=1 追加�
   同时突发；断言每个请求都被回答、没有回复滞留。
 - `review_stress.cpp`：零拷贝 payload 跨 ring 回绕的逐字节校验；空闲 reactor 上
   的 eventfd 合并唤醒不丢通知。
+- `io_backend.cpp`：直接验证默认 `epoll_io_backend` 的中性读写/挂断事件、tag 保留、
+  wake/drain 与 close 语义。
+- `io_backend_policy.cpp`：在包含头文件前定义 `TCP_SERVER_IO_BACKEND`，用 recording
+  backend 跑真实服务器，断言 open/add/mod/del/wait/wake/drain/close 都经过替换类型。
 
 1/8/16/32/64 ms 追赶预算的实测、16 ms 波动的原因和切片大小实验见
 [docs/deadline-sweep.md](../docs/deadline-sweep.md)。

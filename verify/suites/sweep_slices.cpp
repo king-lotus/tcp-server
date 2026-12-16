@@ -82,7 +82,7 @@ static void t1_deadlines_hold(int reactors, int N, int idle_ms, int tick_ms) {
     if (late.empty()) { s.stop(); return; }
     const double mn = late.front(), mx = late.back(), med = late[late.size() / 2];
     std::printf("  %zu/%zu closed; decision lateness past the timeout (server clock): min %.1f ms  median %.1f ms  max %.1f ms  (guarantee: within one tick = %d ms)\n", late.size(), fds.size(), mn, med, mx, tick_ms);
-    CHECK(mn > -15.0);                    // never early (the idle clock starts a few ms after accept)
+    CHECK(mn > -15.0);                    // never early (accept time has 1 ms clock grain)
     // One tick, plus slack for the slice's own work, the accept burst that sets
     // each idle clock, and scheduling on a shared core. Tight in a plain build;
     // under a sanitizer everything is several times slower -- the unsliced

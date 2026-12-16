@@ -522,6 +522,25 @@ verify runner compiles the injecting suite as its own target.
 `verify/suites/syscall_seam.cpp` uses it to make EPIPE, short writes, a failed
 `shutdown`, a failed `epoll_ctl(MOD)` and `accept4` EMFILE deterministic tests.
 
+## I/O backend seam
+
+Readiness polling and wakeups go through `industrial::io_backend`, a
+compile-time policy whose default is `epoll_io_backend`. Each reactor and the
+accept thread own one instance; the instance owns the poller and wake eventfd
+and exposes `open`, `close`, `add`, `mod`, `del`, `wait`, `wake` and
+`drain_wake`. Events use backend-neutral bits (`io_read`, `io_write`,
+`io_error`, `io_hangup`) and a 64-bit tag, so call sites never name
+`struct epoll_event` or `EPOLL*` constants.
+
+A binary may replace the backend before including the header by defining
+`TCP_SERVER_IO_BACKEND` to a complete type with the same methods; every
+translation unit in one binary must see the same backend, the same ODR rule as
+`TCP_SERVER_SYSCALL_POLICY`. The default backend still routes `epoll_ctl` and
+`wake_write` through `syscall_policy`, so the syscall seam and its failure
+injection remain effective underneath it. `verify/suites/io_backend.cpp` pins
+the default backend contract; `verify/suites/io_backend_policy.cpp` runs a
+server on a recording backend selected by the macro.
+
 ## What the library does not do
 
 - **No TLS and no authentication.** `bind_addr` defaults to every interface;

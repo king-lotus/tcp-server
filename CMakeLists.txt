@@ -49,7 +49,9 @@ if(TCP_BUILD_SUITES)
         sweep_slices
         sweep_cursor
         write_through
-        review_stress)
+        review_stress
+        io_backend
+        io_backend_policy)
 
     # The seam suite selects a policy type at compile time. It is a separate
     # target because that macro must not leak into the other suites: one
@@ -145,6 +147,10 @@ if(TCP_BUILD_SUITES)
              COMMAND ${TCP_TEST_PREFIX} $<TARGET_FILE:write_through>)
     add_test(NAME review_stress
              COMMAND ${TCP_TEST_PREFIX} $<TARGET_FILE:review_stress>)
+    add_test(NAME io_backend
+             COMMAND ${TCP_TEST_PREFIX} $<TARGET_FILE:io_backend>)
+    add_test(NAME io_backend_policy
+             COMMAND ${TCP_TEST_PREFIX} $<TARGET_FILE:io_backend_policy>)
     add_test(NAME frame_codec
              COMMAND ${TCP_TEST_PREFIX} $<TARGET_FILE:frame_codec>)
     add_test(NAME tcp_server_fsm_test
@@ -160,6 +166,7 @@ if(TCP_BUILD_SUITES)
                          harness_selftest watermark hardening frame_codec
                          tcp_server_fsm_test syscall_seam latency_histograms
                          sweep_slices sweep_cursor write_through review_stress
+                         io_backend io_backend_policy
                          PROPERTIES TIMEOUT 300)
 endif()
 
