@@ -11,7 +11,9 @@
 - 一个服务端库：接收 TCP 连接、按 8 字节帧头切分消息、把完整帧交给应用回调。
 - 一个头文件就是全部交付物：复制 `include/tcp-server-mt.h` 到你的工程即可，
   没有 `.cpp`、没有链接步骤。
-- 只支持 Linux。头文件里直接 `#error`，因为 `epoll` 和 `eventfd` 是硬依赖。
+- 只支持 Linux。头文件里直接 `#error`，默认 `epoll_io_backend` 依赖 `epoll` 和
+  `eventfd`；就绪与唤醒通过编译期 `io_backend` policy 封装，可在包含头文件前用
+  `TCP_SERVER_IO_BACKEND` 替换实现。
 - 不提供：TLS、客户端实现、重连、协议版本协商、跨平台抽象。
 
 ```cpp
@@ -73,7 +75,8 @@ industrial::multi_reactor_server server(cfg);
 
 ### 2.2 accept 线程
 
-1. `epoll_wait` 监听 `listen_fd_` 和 `wake_fd_`。
+1. `io_backend::wait` 监听监听 fd 和 backend 自带的 wake eventfd；事件只暴露
+   中性 `io_event{events, tag}`（accept 线程用 tag 区分 listener 与 wake）。
 2. 每轮最多 `accept4` 256 个连接，先缓存再分发，避免新连接洪峰饿死其它 fd。
    一整轮不少于 16 条时按 16 条一组交给轮转选中的 reactor（一次加锁、一次
    `eventfd` 唤醒）；不足 16 条的回合仍逐条轮转，保持低负载下的 reactor 分散。
@@ -108,8 +111,8 @@ industrial::multi_reactor_server server(cfg);
 while (running && server->is_running()) {
     处理本 reactor 的待读连接（最多 64 条，每条 handle_read 有预算）
     发布 frames_recv_local_ → stats.frames_recv
-    epoll_wait(..., read_head_ ? 0 : min(到下一个切片的毫秒数, tick_ms))
-    处理 EPOLLIN / EPOLLOUT / EPOLLERR   // HUP 与 IN 同到走读路径
+    io_backend::wait(..., read_head_ ? 0 : min(到下一个切片的毫秒数, tick_ms))
+    处理 io_read / io_write / io_error   // io_hangup 与 io_read 同到走读路径
     flush_close_callbacks()     // 延迟的关闭回调
     process_pending()          // 任务队列，整批事件处理完后统一跑
     flush_close_callbacks()

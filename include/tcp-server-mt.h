@@ -96,6 +96,154 @@ using syscall_policy = TCP_SERVER_SYSCALL_POLICY;
 using syscall_policy = default_syscall_policy;
 #endif
 
+// ==================== I/O backend ====================
+// Readiness polling and wakeups go through this compile-time policy instead of
+// epoll and eventfd directly. The default backend is a concrete, non-virtual
+// type: each loop owns one instance (poller fd plus wake eventfd) and calls
+// inline methods, so there is no dispatch cost and no shared state. A test or
+// another platform backend can replace the whole type before including this
+// header by defining TCP_SERVER_IO_BACKEND; every translation unit in one
+// binary must see the same backend, the same ODR rule as the syscall policy.
+//
+// Events carry backend-neutral readiness bits and a 64-bit tag. Reactor events
+// use the connection id as tag (0 is the wake tag); the accept loop uses
+// ACCEPT_LISTEN_TAG for the listener and the wake tag for its eventfd.
+enum io_ready : uint32_t {
+    io_read   = 1u << 0,
+    io_write  = 1u << 1,
+    io_error  = 1u << 2,
+    io_hangup = 1u << 3,
+};
+
+struct io_event {
+    uint32_t events = 0;
+    uint64_t tag    = 0;
+};
+
+class epoll_io_backend {
+ public:
+    static constexpr int k_max_events = 1024;
+    epoll_io_backend() noexcept = default;
+    ~epoll_io_backend() { close(); }
+    epoll_io_backend(const epoll_io_backend&) = delete;
+    epoll_io_backend& operator=(const epoll_io_backend&) = delete;
+
+    // Creates the epoll set and its wake eventfd, and registers the wake fd
+    // under wake_tag. On failure nothing stays open.
+    bool open(uint64_t wake_tag) noexcept {
+        close();
+        poll_fd_ = ::epoll_create1(EPOLL_CLOEXEC);
+        if (poll_fd_ < 0) return false;
+        wake_fd_ = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        if (wake_fd_ < 0) {
+            close();
+            return false;
+        }
+        if (add(wake_fd_, io_read, wake_tag) != 0) {
+            close();
+            return false;
+        }
+        return true;
+    }
+
+    void close() noexcept {
+        if (wake_fd_ >= 0) {
+            ::close(wake_fd_);
+            wake_fd_ = -1;
+        }
+        if (poll_fd_ >= 0) {
+            ::close(poll_fd_);
+            poll_fd_ = -1;
+        }
+    }
+
+    int add(int fd, uint32_t interest, uint64_t tag) noexcept {
+        if (poll_fd_ < 0) {
+            errno = EBADF;
+            return -1;
+        }
+        struct epoll_event ev{};
+        ev.events = to_epoll(interest);
+        ev.data.u64 = tag;
+        return syscall_policy::epoll_ctl(poll_fd_, EPOLL_CTL_ADD, fd, &ev);
+    }
+
+    int mod(int fd, uint32_t interest, uint64_t tag) noexcept {
+        if (poll_fd_ < 0) {
+            errno = EBADF;
+            return -1;
+        }
+        struct epoll_event ev{};
+        ev.events = to_epoll(interest);
+        ev.data.u64 = tag;
+        return syscall_policy::epoll_ctl(poll_fd_, EPOLL_CTL_MOD, fd, &ev);
+    }
+
+    int del(int fd) noexcept {
+        if (poll_fd_ < 0) {
+            errno = EBADF;
+            return -1;
+        }
+        return syscall_policy::epoll_ctl(poll_fd_, EPOLL_CTL_DEL, fd, nullptr);
+    }
+
+    int wait(io_event* events, int capacity, int timeout_ms) noexcept {
+        if (poll_fd_ < 0) {
+            errno = EBADF;
+            return -1;
+        }
+        const int cap = std::min(capacity, k_max_events);
+        const int n = ::epoll_wait(poll_fd_, raw_events_.data(), cap,
+                                   timeout_ms);
+        if (n <= 0) return n;
+        for (int i = 0; i < n; ++i) {
+            events[i].events = from_epoll(raw_events_[i].events);
+            events[i].tag = raw_events_[i].data.u64;
+        }
+        return n;
+    }
+
+    void wake() noexcept {
+        if (wake_fd_ < 0) return;
+        uint64_t v = 1;
+        ssize_t r = syscall_policy::wake_write(wake_fd_, &v);
+        (void)r;
+    }
+
+    void drain_wake() noexcept {
+        if (wake_fd_ < 0) return;
+        uint64_t v = 0;
+        ssize_t r = ::read(wake_fd_, &v, sizeof(v));
+        (void)r;
+    }
+
+ private:
+    static uint32_t to_epoll(uint32_t interest) noexcept {
+        uint32_t out = 0;
+        if (interest & io_read)  out |= EPOLLIN;
+        if (interest & io_write) out |= EPOLLOUT;
+        return out;
+    }
+    static uint32_t from_epoll(uint32_t events) noexcept {
+        uint32_t out = 0;
+        if (events & EPOLLIN)  out |= io_read;
+        if (events & EPOLLOUT) out |= io_write;
+        if (events & EPOLLERR) out |= io_error;
+        if (events & EPOLLHUP) out |= io_hangup;
+        return out;
+    }
+
+    int poll_fd_ = -1;
+    int wake_fd_ = -1;
+    std::array<struct epoll_event, k_max_events> raw_events_;
+};
+
+#ifdef TCP_SERVER_IO_BACKEND
+using io_backend = TCP_SERVER_IO_BACKEND;
+#else
+using io_backend = epoll_io_backend;
+#endif
+
 // ==================== Frame protocol ====================
 constexpr uint16_t FRAME_MAGIC       = 0xEB90;
 constexpr size_t   FRAME_HEADER_SIZE = 8;
@@ -109,11 +257,13 @@ constexpr uint32_t MAX_FRAME_PAYLOAD = 64 * 1024;
 // than from a rounded number that happens to be close.
 constexpr size_t   MAX_FRAME_SIZE = FRAME_HEADER_SIZE + MAX_FRAME_PAYLOAD;
 
-// epoll_event.data.u64 tag reserved for a reactor's wake eventfd. Connection
-// ids start at 1 (next_conn_id_), so 0 can never name a connection. Events
-// carry the id rather than the fd, which is what makes a stale event unable to
-// alias a connection that recycled the descriptor number.
+// Event tags. A reactor's wake eventfd uses REACTOR_WAKE_TAG; connection ids
+// start at 1 (next_conn_id_), so 0 can never name a connection. Events carry
+// the id rather than the fd, which is what makes a stale event unable to alias
+// a connection that recycled the descriptor number. The accept loop has its
+// own backend and uses ACCEPT_LISTEN_TAG for the listener.
 constexpr uint64_t REACTOR_WAKE_TAG = 0;
+constexpr uint64_t ACCEPT_LISTEN_TAG = 1;
 
 enum class frame_type : uint16_t {
     DATA = 0x0001,
@@ -2792,11 +2942,12 @@ inline bool on_set_write(conn_state& s, bool armed) noexcept {
     return s.id != before;
 }
 
-// The epoll interest set this state asks for. The only place it is derived.
+// The I/O readiness interest set this state asks for. The only place it is
+// derived.
 inline uint32_t interest(const conn_state& s) noexcept {
     uint32_t ev = 0;
-    if (s.read() == read_mode::active) ev |= EPOLLIN;
-    if (s.write_armed()) ev |= EPOLLOUT;
+    if (s.read() == read_mode::active) ev |= io_read;
+    if (s.write_armed()) ev |= io_write;
     return ev;
 }
 
@@ -3169,10 +3320,10 @@ struct connection {
     std::atomic<size_t> pending_bytes{0};
     // Worker-owned continuation after a parsing budget.
     bool read_pending = false;
-    // The interest mask the kernel currently holds for this fd (EPOLLIN |
-    // EPOLLOUT subset), tracked so apply_interest() can skip an epoll_ctl(MOD)
-    // that would change nothing. Written only where this reactor calls
-    // epoll_ctl for the fd: the ADD at accept and apply_interest().
+    // The readiness mask the backend currently holds for this fd (io_read |
+    // io_write subset), tracked so apply_interest() can skip a backend MOD that
+    // would change nothing. Written only where this reactor updates the
+    // backend for the fd: the ADD at accept and apply_interest().
     // Reactor-thread-only.
     uint32_t registered_events = 0;
     connection* read_next = nullptr;
@@ -3751,6 +3902,7 @@ class sub_reactor {
         fd_guard   fd;
         std::string peer;
         uint64_t   id = 0;
+        int64_t    accepted_at_ms = 0;
         admission_ticket admission;
         std::chrono::steady_clock::time_point enqueued_at{};
 
@@ -3850,8 +4002,7 @@ class sub_reactor {
     alignas(64) int      idx_;
     multi_reactor_server*  server_;
 
-    int               epoll_fd_ = -1;
-    int               wake_fd_  = -1;
+    io_backend        io_;
     // Worker-owned: false means this reactor accepts no more submissions.
     std::atomic<bool> running_{false};
     // Set once when this reactor's loop died (a throw, or epoll_wait failing).
@@ -4563,9 +4714,9 @@ class multi_reactor_server {
     // particular the one owning a connection, found through
     // reactor_stats()[i].connections.
     std::atomic<int> fail_worker_reactor_for_test_{-1};
-    // One-shot: the next accept setup's first epoll registration fails, after
-    // the spare descriptor has been opened. Used to prove a failed start
-    // releases the spare as well as the descriptors start() knows about.
+    // One-shot: the next accept setup's listener registration fails, after the
+    // spare descriptor has been opened. Used to prove a failed start releases
+    // the spare as well as the descriptors start() knows about.
     std::atomic<bool> fail_epoll_add_for_test_{false};
     // One-shot: the next handler-pool start refuses, after the listening
     // socket, the reactors and the accept thread exist. Used to prove the
@@ -4680,8 +4831,8 @@ class multi_reactor_server {
     enum class accept_wait_outcome { events, interrupted, fatal };
     enum class accept_batch_outcome { round_done, round_stopped };
     accept_wait_outcome wait_for_accept_events(
-        struct epoll_event* events, int capacity, int& n) noexcept;
-    bool        drain_accept_events(const struct epoll_event* events,
+        io_event* events, int capacity, int& n) noexcept;
+    bool        drain_accept_events(const io_event* events,
                                     int n) noexcept;
     accept_batch_outcome accept_ready_connections() noexcept;
     bool        open_accept_descriptors() noexcept;
@@ -4697,6 +4848,9 @@ class multi_reactor_server {
         fd_guard fd;
         struct sockaddr_storage ss;
         socklen_t slen = 0;
+        // Captured right after accept4, before the socket waits in the batch:
+        // the idle timeout must start at accept, not at reactor registration.
+        int64_t accepted_at_ms = 0;
     };
     bool prepare_accept(accept_pending& entry, sub_reactor*& target,
                         sub_reactor::new_conn_task& out) noexcept;
@@ -4743,8 +4897,7 @@ class multi_reactor_server {
     // it without synchronization.
     bool latency_histograms_ = false;
     int listen_fd_ = -1;
-    int epoll_fd_  = -1;
-    int wake_fd_   = -1;
+    io_backend accept_io_;
     // One descriptor held in reserve so that EMFILE can be answered instead of
     // waited out (see salvage_descriptor_exhaustion). Created by
     // open_accept_descriptors() under accept_fd_mutex_, accept-thread-owned
@@ -4859,23 +5012,8 @@ inline bool sub_reactor::start() noexcept {
         server_->published_slots_.load(std::memory_order_acquire);
     slot_ = slots ? &slots[idx_] : nullptr;
 
-    epoll_fd_ = ::epoll_create1(EPOLL_CLOEXEC);
-    if (epoll_fd_ < 0) {
+    if (!io_.open(REACTOR_WAKE_TAG)) {
         running_.store(false); return false;
-    }
-
-    wake_fd_ = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-    if (wake_fd_ < 0) {
-        ::close(epoll_fd_); epoll_fd_ = -1;
-        running_.store(false); return false;
-    }
-
-    struct epoll_event ev{};
-    ev.events = EPOLLIN; ev.data.u64 = REACTOR_WAKE_TAG;
-    if (syscall_policy::epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, wake_fd_, &ev) <
-        0) {
-        ::close(wake_fd_); ::close(epoll_fd_);
-        wake_fd_ = epoll_fd_ = -1; running_.store(false); return false;
     }
 
     // Computed here rather than in the constructor: the reactor count and the
@@ -4912,15 +5050,15 @@ inline bool sub_reactor::start() noexcept {
         // it.
         conns_.reserve(std::max<size_t>(1024, share + share / 2));
     } catch (...) {
-        ::close(wake_fd_); ::close(epoll_fd_);
-        wake_fd_ = epoll_fd_ = -1; running_.store(false); return false;
+        io_.close();
+        running_.store(false); return false;
     }
 
     try {
         thread_ = std::thread([this]() noexcept { loop(); });
     } catch (...) {
-        ::close(wake_fd_); ::close(epoll_fd_);
-        wake_fd_ = epoll_fd_ = -1; running_.store(false); return false;
+        io_.close();
+        running_.store(false); return false;
     }
     return true;
 }
@@ -4937,12 +5075,7 @@ inline void sub_reactor::stop() noexcept {
     if (thread_.joinable()) thread_.join();
     cleanup();
     std::lock_guard<std::mutex> lk(pending_mutex_);
-    if (wake_fd_  >= 0) {
-        ::close(wake_fd_);  wake_fd_  = -1;
-    }
-    if (epoll_fd_ >= 0) {
-        ::close(epoll_fd_); epoll_fd_ = -1;
-    }
+    io_.close();
 }
 
 inline void sub_reactor::cleanup(const char* reason) noexcept {
@@ -4985,18 +5118,11 @@ inline void sub_reactor::cleanup(const char* reason) noexcept {
 }
 
 inline void sub_reactor::wakeup() noexcept {
-    if (wake_fd_ < 0) return;
-    uint64_t v = 1;
-    ssize_t r = syscall_policy::wake_write(wake_fd_, &v);
-    (void)r;
+    io_.wake();
 }
 
-// eventfd clears its accumulated count in one read, so there is nothing to
-// loop over.
 inline void sub_reactor::drain_wakeup() noexcept {
-    uint64_t v = 0;
-    ssize_t r = ::read(wake_fd_, &v, sizeof(v));
-    (void)r;
+    io_.drain_wake();
 }
 
 // Runs the queued cross-thread tasks and delivers the close notifications they
@@ -5084,7 +5210,7 @@ inline bool sub_reactor::enqueue(queue_task task) noexcept {
         server_->stats_ref().pending_tasks_depth.fetch_add(
             1, std::memory_order_relaxed);
         // Serialize notification with stop's descriptor cleanup. No producer
-        // touches wake_fd_ after releasing this lock.
+        // touches the backend wake fd after releasing this lock.
         if (was_empty) wakeup();
     }
     return true;
@@ -5136,7 +5262,7 @@ inline size_t sub_reactor::submit_new_connections(
     server_->stats_ref().pending_tasks_depth.fetch_add(
         queued, std::memory_order_relaxed);
     // Serialize notification with stop's descriptor cleanup. No producer
-    // touches wake_fd_ after releasing this lock.
+    // touches the backend wake fd after releasing this lock.
     if (was_empty) wakeup();
     return queued;
 }
@@ -5148,15 +5274,15 @@ inline void sub_reactor::handle_task(new_conn_task& t) noexcept {
         c->peer = std::move(t.peer);
         c->owner = this;
         c->admission = std::move(t.admission);
-        c->last_recv_ms = now_ms();
+        // Idle time starts when accept4 returned, even if the handoff task
+        // waited behind a slow accept4 or a busy reactor queue.
+        c->last_recv_ms =
+            t.accepted_at_ms != 0 ? t.accepted_at_ms : now_ms();
         c->rbuf.attach(rbuf_pool_.acquire(), server_->rbuf_capacity());
         c->wbuf.attach(wbuf_pool_.acquire(), server_->wbuf_capacity());
         c->sm.attach(&c->wbuf, &c->rbuf, &c->pending_bytes);
 
-        struct epoll_event ev{};
-        ev.events = EPOLLIN; ev.data.u64 = t.id;
-        if (syscall_policy::epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, t.fd.fd,
-                                      &ev) < 0) {
+        if (io_.add(t.fd.fd, io_read, t.id) < 0) {
             server_->stats_ref().epoll_ctl_errors.fetch_add(
                 1, std::memory_order_relaxed);
             server_->stats_ref().rejected.fetch_add(
@@ -5164,7 +5290,7 @@ inline void sub_reactor::handle_task(new_conn_task& t) noexcept {
             return;  // The task's fd_guard closes the descriptor.
         }
         c->fd = t.fd.release();
-        c->registered_events = EPOLLIN;   // what the ADD above registered
+        c->registered_events = io_read;   // what the ADD above registered
         if (server_->cfg_.socket_send_buffer_bytes > 0) {
             const size_t asked = server_->cfg_.socket_send_buffer_bytes;
             int sndbuf = asked > static_cast<size_t>(INT_MAX)
@@ -5447,9 +5573,9 @@ inline void sub_reactor::handle_task(park_close_task& task) noexcept {
     park_close(keep.get(), "requested");
 }
 
-// The one place that turns the connection's interest state into an epoll
+// The one place that turns the connection's interest state into a backend
 // registration. Every writer goes through it, or a pause can be silently
-// undone: arm_write used to set EPOLLIN unconditionally, and resume_read on a
+// undone: arm_write used to set io_read unconditionally, and resume_read on a
 // peer-FIN'd parked socket would restore the busy-poll the park is there to
 // avoid. fail_reason names the caller for the epoll_ctl_errors close.
 inline void sub_reactor::apply_interest(connection* c,
@@ -5460,18 +5586,14 @@ inline void sub_reactor::apply_interest(connection* c,
     // a resume or a redundant arm from costing a syscall.
     const uint32_t want = c->sm.interest();
     if (want == c->registered_events) return;
-    struct epoll_event ev{};
-    ev.data.u64 = c->id;
-    ev.events = want;
-    if (syscall_policy::epoll_ctl(epoll_fd_, EPOLL_CTL_MOD, c->fd, &ev) == 0) {
+    if (io_.mod(c->fd, want, c->id) == 0) {
         c->registered_events = want;
         return;
     }
     if (errno == ENOENT) {
         // Registered set out of sync (fd was re-added elsewhere): restore it
         // with ADD.
-        if (syscall_policy::epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, c->fd, &ev) ==
-            0) {
+        if (io_.add(c->fd, want, c->id) == 0) {
             c->registered_events = want;
             return;
         }
@@ -6229,7 +6351,7 @@ inline void sub_reactor::unregister_conn(connection* c,
         lg.l_linger = 0;
         setsockopt(c->fd, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg));
     }
-    syscall_policy::epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, c->fd, nullptr);
+    io_.del(c->fd);
     ::close(c->fd);
     c->fd = -1;
 }
@@ -6781,7 +6903,7 @@ inline void sub_reactor::loop() noexcept {
     current_ = this;
     multi_reactor_server::callback_scope callbacks(server_);
     try {
-        std::array<struct epoll_event, 1024> events{};
+        std::array<io_event, 1024> events{};
         const int tick_ms = server_->tick_ms();
         sweep_.begin(now_ms());
 
@@ -6840,8 +6962,8 @@ inline void sub_reactor::loop() noexcept {
                 detail::latency_sample lag(
                     measure_lag ? &server_->stats_ref().loop_lag_us : nullptr,
                     wait_start, static_cast<uint64_t>(wait_ms) * 1000);
-                n = ::epoll_wait(epoll_fd_, events.data(),
-                                 static_cast<int>(events.size()), wait_ms);
+                n = io_.wait(events.data(),
+                             static_cast<int>(events.size()), wait_ms);
                 // Capture errno before leaving the block. The sample is
                 // dismissed on an error, so its destructor does not read the
                 // clock today, but the EINTR test should not depend on that.
@@ -6863,7 +6985,7 @@ inline void sub_reactor::loop() noexcept {
                 // batch, and a stale event would then act on the new
                 // connection; an id is never reused, so a retired one simply
                 // fails the lookup below.
-                const uint64_t tag = events[i].data.u64;
+                const uint64_t tag = events[i].tag;
                 uint32_t ev = events[i].events;
 
                 // Only drain the wake count here. Queue work still runs once
@@ -6886,7 +7008,7 @@ inline void sub_reactor::loop() noexcept {
                 // reset, typically); draining into it cannot work. Abort so the
                 // peer is not left waiting on a stream that will never
                 // complete.
-                if (ev & EPOLLERR) {
+                if (ev & io_error) {
                     close_conn(c, "hup/err", false); continue;
                 }
                 // EPOLLHUP is not an error by itself. Linux raises it once both
@@ -6900,16 +7022,16 @@ inline void sub_reactor::loop() noexcept {
                 // the close reason read "hup/err", and any input the peer had
                 // already sent was dropped (measured: clean client close after
                 // the server's FIN -> reason "hup/err", aborted=1).
-                if (ev & EPOLLIN) {
+                if (ev & io_read) {
                     serve_readable(c);
                     if (c->sm.closed())
                         continue;
-                } else if (ev & EPOLLHUP) {
+                } else if (ev & io_hangup) {
                     // Nothing readable is left: both directions are shut and
                     // the read path has no EOF to report. End it.
                     close_conn(c, "hup/err", false); continue;
                 }
-                if (ev & EPOLLOUT) {
+                if (ev & io_write) {
                     handle_write(c);
                 }
             }
@@ -7476,11 +7598,7 @@ inline void multi_reactor_server::wake_accept_loop() noexcept {
     // under accept_fd_mutex_, so a stop racing with accept-loop teardown can
     // never write into a recycled fd number.
     std::lock_guard<std::mutex> descriptors(accept_fd_mutex_);
-    if (wake_fd_ >= 0) {
-        uint64_t v = 1;
-        ssize_t r = ::write(wake_fd_, &v, sizeof(v));
-        (void)r;
-    }
+    accept_io_.wake();
 }
 
 inline bool multi_reactor_server::start_handler_pool() noexcept {
@@ -7863,27 +7981,16 @@ inline bool multi_reactor_server::open_accept_descriptors() noexcept {
     } catch (...) {
         return false;
     }
-    epoll_fd_ = ::epoll_create1(EPOLL_CLOEXEC);
-    if (epoll_fd_ < 0) return false;
-    wake_fd_ = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-    if (wake_fd_ < 0) return false;
+    if (!accept_io_.open(REACTOR_WAKE_TAG)) return false;
     // Held back for EMFILE. Failure is not fatal: without it the accept loop
     // degrades to the old sleep-and-retry, which is worse but not wrong, and
     // salvage_descriptor_exhaustion checks for the -1.
     spare_fd_ = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
-    struct epoll_event ev{};
-    ev.events = EPOLLIN;
-    ev.data.fd = listen_fd_;
     if (fail_epoll_add_for_test_.load(std::memory_order_relaxed)) {
         fail_epoll_add_for_test_.store(false, std::memory_order_relaxed);
         return false;
     }
-    if (syscall_policy::epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, listen_fd_, &ev) !=
-        0)
-        return false;
-    ev.data.fd = wake_fd_;
-    return syscall_policy::epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, wake_fd_, &ev) ==
-           0;
+    return accept_io_.add(listen_fd_, io_read, ACCEPT_LISTEN_TAG) == 0;
 }
 
 inline void multi_reactor_server::close_accept_descriptors() noexcept {
@@ -7893,12 +8000,7 @@ inline void multi_reactor_server::close_accept_descriptors() noexcept {
     if (spare_fd_ >= 0) {
         ::close(spare_fd_); spare_fd_ = -1;
     }
-    if (wake_fd_ >= 0) {
-        ::close(wake_fd_); wake_fd_ = -1;
-    }
-    if (epoll_fd_ >= 0) {
-        ::close(epoll_fd_); epoll_fd_ = -1;
-    }
+    accept_io_.close();
     close_listen_socket();
 }
 
@@ -8052,6 +8154,7 @@ inline bool multi_reactor_server::prepare_accept(
                 admitted_, stats_.buffer_bytes, per_conn_buffer_bytes_);
         }
         out.id = id;
+        out.accepted_at_ms = entry.accepted_at_ms;
         out.fd = std::move(fd);
         out.peer = std::move(peer);
         return true;
@@ -8099,8 +8202,8 @@ inline void multi_reactor_server::flush_accept_batch(
 
 inline multi_reactor_server::accept_wait_outcome
 multi_reactor_server::wait_for_accept_events(
-        struct epoll_event* events, int capacity, int& n) noexcept {
-    n = ::epoll_wait(epoll_fd_, events, capacity, accept_wait_ms());
+        io_event* events, int capacity, int& n) noexcept {
+    n = accept_io_.wait(events, capacity, accept_wait_ms());
     if (n >= 0) return accept_wait_outcome::events;
     if (errno == EINTR) {
         // A signal must not skip the only watchdog sample. Without this, a
@@ -8113,14 +8216,12 @@ multi_reactor_server::wait_for_accept_events(
 }
 
 inline bool multi_reactor_server::drain_accept_events(
-        const struct epoll_event* events, int n) noexcept {
+        const io_event* events, int n) noexcept {
     bool listen_ready = false;
     for (int i = 0; i < n; ++i) {
-        const int fd = events[i].data.fd;
-        if (fd == wake_fd_) {
-            uint64_t v = 0;
-            ssize_t r = ::read(wake_fd_, &v, sizeof(v)); (void)r;
-        } else if (fd == listen_fd_) {
+        if (events[i].tag == REACTOR_WAKE_TAG) {
+            accept_io_.drain_wake();
+        } else if (events[i].tag == ACCEPT_LISTEN_TAG) {
             listen_ready = true;
         }
     }
@@ -8148,6 +8249,7 @@ multi_reactor_server::accept_ready_connections() noexcept {
             &slot.slen, SOCK_NONBLOCK | SOCK_CLOEXEC);
         if (cfd >= 0) {
             slot.fd = fd_guard(cfd);
+            slot.accepted_at_ms = now_ms();
             ++pending_count;
             continue;
         }
@@ -8199,7 +8301,7 @@ inline void multi_reactor_server::accept_loop(
         fail(); return;
     }
 
-    std::array<struct epoll_event, 64> events{};
+    std::array<io_event, 64> events{};
     while (accepting_.load(std::memory_order_acquire) && is_running()) {
         // Reap before parking in epoll_wait. A failed reactor wakes this thread
         // through wake_accept_loop(), so at most one iteration passes between

@@ -116,6 +116,19 @@ CMake compile this suite as its own target for that reason. Each case asserts
 both that its policy knob was consumed and that the observable result changed,
 so the suite tests the injection path rather than the loopback socket.
 
+### The I/O backend seam
+
+Readiness and wakeups go through `io_backend`, selected at compile time before
+the header is included. The default `epoll_io_backend` forwards `epoll_ctl` and
+the wake write through `syscall_policy`, while `epoll_create1`, `eventfd`,
+`epoll_wait` and the wake read stay inside the backend. `io_event` carries
+backend-neutral `io_read` / `io_write` / `io_error` / `io_hangup` bits and a
+64-bit tag. `verify/suites/io_backend.cpp` tests the default backend directly
+(neutral read/write flags, hangup, tag preservation, wake and close);
+`verify/suites/io_backend_policy.cpp` defines `TCP_SERVER_IO_BACKEND` before the
+header and runs a server on a recording backend, asserting that every open,
+registration, wait, wake, removal and close passed through the replacement.
+
 ### Latency histograms
 
 `config::latency_histograms` is opt-in: three histograms — `loop_lag_us`,
