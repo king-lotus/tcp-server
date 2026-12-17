@@ -926,8 +926,8 @@ struct server_stats {
     std::atomic<uint64_t> bytes_dropped{0};
     // forced disconnects (RST), not a graceful close
     std::atomic<uint64_t> aborted{0};
-    // frames dropped because a close was already in progress: the peer gets the
-    // orderly FIN, not an answer to these.
+    // PING frames dropped because a close was already in progress: the peer
+    // gets the orderly FIN, not a PONG.
     std::atomic<uint64_t> frames_dropped_on_close{0};
     // The stream could not be framed: a bad magic or an over-length frame. The
     // remedy is the same for both, which is why they share a counter -- look at
@@ -3097,13 +3097,14 @@ class conn_machine {
     // instead of overtaking it. Counted before the queue attempt, not after it:
     // a handler already running on the owner thread could otherwise pass the
     // fast-path check in that window and write ahead of a close that was
-    // already queued (R9-4). The count is never given back: a request the
-    // queue refused is still honoured -- by post_close_wanted's tick sweep for
-    // a full queue, or by shutdown's cleanup when the reactor or server has
-    // stopped accepting -- so the connection is closing from then on either
-    // way.
-    void note_close_request() noexcept {
-        close_requests_.fetch_add(1, std::memory_order_release);
+    // already queued (R9-4). Returns true only for the first request: repeated
+    // close_connection() must not queue a second close_task. The count is never
+    // given back: a request the queue refused is still honoured -- by
+    // post_close_wanted's tick sweep for a full queue, or by shutdown's cleanup
+    // when the reactor or server has stopped accepting -- so the connection is
+    // closing from then on either way.
+    bool note_close_request() noexcept {
+        return close_requests_.fetch_add(1, std::memory_order_release) == 0;
     }
     bool close_request_pending() const noexcept {
         return close_requests_.load(std::memory_order_acquire) != 0;
@@ -4389,7 +4390,9 @@ class multi_reactor_server {
         // still be admitted just below it.
         size_t resolved_read_high_watermark_bytes() const noexcept {
             if (read_high_watermark_bytes > 0) return read_high_watermark_bytes;
-            const size_t maxp = max_pending_bytes;
+            // start() clamps max_pending_bytes to wbuf_capacity; resolve
+            // against the same effective ceiling callers will actually get.
+            const size_t maxp = std::min(max_pending_bytes, wbuf_capacity);
             size_t high = maxp - maxp / 4;
             if (high == 0) high = maxp;
             return high;
@@ -5530,6 +5533,9 @@ inline void sub_reactor::handle_task(close_task& task) noexcept {
         // the deferred callbacks after this task returns, once this scope --
         // and the shared_ptr above -- is gone.
         std::shared_ptr<connection> c = it->second;
+        // A close already parked or completed owns the drain/FIN sequence;
+        // another close_task must not restart it or send FIN early.
+        if (c->sm.closing() || c->sm.closed()) return;
         // Default (graceful): this is an application-level "we are done", so
         // the reply queued just before it must still reach the peer -- and so
         // must answers to requests the peer already sent but this reactor has
@@ -6276,13 +6282,10 @@ inline void sub_reactor::parse_frames(connection* c,
                     // until this handler returns (see teardown_closed).
                     payload = s.p1;
                 } else {
-                    // Unreachable, and kept: the alternative is an
-                    // out-of-bounds read. "It cannot happen" is a claim
-                    // about today's invariants, not about the next edit.
-                    // frame_scratch_ is resized to MAX_FRAME_PAYLOAD in
-                    // start(), which fails if that allocation fails, and len
-                    // was clamped above. It reads like a defence that fires.
-                    // It does not.
+                    // The frame wraps the ring buffer's end and spans two
+                    // segments; copy it into scratch so the handler receives
+                    // one contiguous payload. frame_scratch_ is resized to
+                    // MAX_FRAME_PAYLOAD in start().
                     if (len > frame_scratch_.size()) {
                         close_conn(c, "scratch too small", false); return;
                     }
@@ -7050,6 +7053,10 @@ inline void sub_reactor::loop() noexcept {
                     do_tick();
                 } while (now_ms() >= sweep_.next_due_ms() &&
                          now_ms() < sweep_until_ms);
+                // Sweep-initiated teardowns defer their callbacks and buffer
+                // release to pending_closes_; flush before parking in wait so
+                // an idle tick does not hold them until the next event.
+                flush_close_callbacks();
             }
         }
         publish_stats();
@@ -8460,8 +8467,10 @@ inline bool multi_reactor_server::close_connection(uint64_t conn_id) noexcept {
     // fall back to the queued path from the moment the close starts being
     // queued, not from the moment the caller returns: otherwise a handler
     // already in flight can pass the fast-path check while the close task is
-    // being appended, and write ahead of it (R9-4).
-    c->sm.note_close_request();
+    // being appended, and write ahead of it (R9-4). Only the first request
+    // enqueues a close_task; a repeated close is already closing and returns
+    // true without letting a second task overtake queued replies.
+    if (!c->sm.note_close_request()) return true;
     if (!c->owner->submit_close(conn_id)) {
         // A refused queue hand-off has two causes, and the difference decides
         // whether this call can promise a close.

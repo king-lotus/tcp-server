@@ -93,6 +93,23 @@ int main() {
     harness::expect(low > 0 && low < high && high <= cfg.max_pending_bytes,
                     "derived read watermarks are ordered and bounded", detail);
 
+    // start() clamps max_pending_bytes to wbuf_capacity; the helper must
+    // resolve against that same effective ceiling, not the raw field.
+    {
+        multi_reactor_server::config clamped = cfg;
+        clamped.wbuf_capacity = 4096;
+        clamped.max_pending_bytes = 262144;
+        const size_t clamped_high =
+            clamped.resolved_read_high_watermark_bytes();
+        std::snprintf(detail, sizeof detail,
+                      "high=%zu wbuf_capacity=%zu max_pending_bytes=%zu",
+                      clamped_high, clamped.wbuf_capacity,
+                      clamped.max_pending_bytes);
+        harness::expect(clamped_high <= clamped.wbuf_capacity,
+                        "derived watermark uses clamped max_pending_bytes",
+                        detail);
+    }
+
     // The default budget is the bill max_connections already implies; the
     // per-IP cap and SO_REUSEPORT are opt-in.
     const size_t per_conn = cfg.per_connection_buffer_bytes();

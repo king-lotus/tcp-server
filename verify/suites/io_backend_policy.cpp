@@ -174,10 +174,18 @@ void recording_io_backend::drain_wake() noexcept {
 
 int main() {
     std::puts("io_backend policy replacement");
+    std::atomic<multi_reactor_server*> running{nullptr};
     multi_reactor_server::config cfg;
     cfg.port = 0;
     cfg.num_reactors = 1;
-    harness::fixture f(cfg);
+    // A tiny socket send buffer forces a large echo to park with write
+    // interest armed, so interest changes go through mod().
+    cfg.socket_send_buffer_bytes = 1024;
+    harness::fixture f(cfg, [&](uint64_t id, const uint8_t* p, size_t n) {
+        multi_reactor_server* s = running.load(std::memory_order_acquire);
+        if (s != nullptr) (void)s->send_to(id, p, n);
+    });
+    running.store(&f.server(), std::memory_order_release);
     harness::expect(f.started(), "server starts with the recording backend");
     if (!f.started()) return harness::finish();
 
@@ -187,6 +195,13 @@ int main() {
     harness::frame out;
     harness::expect(!!p.expect_frame(&out), "PONG received");
     harness::expect(out.type == frame_type::PONG, "PONG type");
+    std::vector<uint8_t> big(32 * 1024, 0xAB);
+    harness::expect(!!p.send(frame_type::DATA, big.data(), big.size()),
+                    "large DATA sent");
+    harness::frame echo;
+    harness::expect(!!p.expect_frame(&echo), "large echo received");
+    harness::expect(echo.type == frame_type::DATA && echo.payload == big,
+                    "large echo payload intact");
     p.close();
     for (int i = 0; i < 400 && f.server().connection_count() != 0; ++i)
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -196,8 +211,10 @@ int main() {
     harness::expect(B::opens.load() >= 2, "accept and reactor each opened a backend");
     harness::expect(B::closes.load() >= 2, "both backends closed");
     harness::expect(B::adds.load() >= 3, "wake, listener and connection were added");
+    harness::expect(B::mods.load() > 0, "interest changes went through the backend");
     harness::expect(B::waits.load() > 0, "both loops waited through the backend");
     harness::expect(B::wakes.load() > 0, "wakeups went through the backend");
+    harness::expect(B::drains.load() > 0, "wake drains went through the backend");
     harness::expect(B::dels.load() >= 1, "connection removal went through the backend");
     return harness::finish();
 }

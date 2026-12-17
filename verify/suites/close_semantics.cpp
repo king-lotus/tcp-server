@@ -566,6 +566,55 @@ int main() {
         }
     }
 
+    // ---- A4: repeated close_connection keeps a queued reply ---------------
+    {
+        std::printf("A4. repeated close_connection keeps a queued reply\n");
+        auto repeat_cfg = harness::quiet_config(1);
+        repeat_cfg.close_linger_ms = 500;
+        harness::fixture repeated(repeat_cfg);
+        if (!repeated.started()) {
+            expect(false, "repeated-close server started");
+        } else {
+            harness::peer peer;
+            expect(static_cast<bool>(peer.connect(repeated.port())),
+                   "client connected");
+            expect(wait_for(2000, [&] {
+                       return repeated.server().connection_count() == 1;
+                   }), "connection registered before close");
+            const auto ids = repeated.server().connection_ids();
+            const uint64_t id = ids.empty() ? 0 : ids[0];
+            const std::string payload = "ANSWER-REPEAT";
+            expect(ids.size() == 1, "exactly one connection id");
+            expect(repeated.server().close_connection(id),
+                   "first close accepted");
+            expect(repeated.server().close_connection(id),
+                   "second close is accepted idempotently");
+            expect(repeated.server().send_to(id, payload.data(),
+                                             payload.size()) ==
+                       send_result::ok,
+                   "reply after close request was queued");
+            harness::close_kind end = harness::close_kind::any;
+            std::vector<uint8_t> got;
+            const harness::status read_st =
+                peer.read_to_end(&got, &end, 2000);
+            peer.close();
+            expect(static_cast<bool>(read_st) && end == harness::close_kind::fin,
+                   "peer got FIN, not RST");
+            expect(got.size() ==
+                       industrial::FRAME_HEADER_SIZE + payload.size(),
+                   "peer got exactly one framed reply");
+            if (got.size() >= industrial::FRAME_HEADER_SIZE) {
+                expect(std::memcmp(got.data() +
+                                       industrial::FRAME_HEADER_SIZE,
+                                   payload.data(), payload.size()) == 0,
+                       "reply payload intact");
+            }
+            expect(wait_for(2000, [&] {
+                       return repeated.server().connection_count() == 0;
+                   }), "connection torn down after repeated close");
+        }
+    }
+
     // ---- A3: a wrapped payload goes through parse_frames -------------------
     {
         std::printf("A3. wrapped payload reaches the handler intact\n");
@@ -718,8 +767,10 @@ int main() {
         // Shrink the peer's receive buffer so the answer cannot drain into it
         // while the client sleeps: the server must park with bytes in wbuf,
         // which is exactly the state this case is about. (The kernel doubles
-        // whatever is asked for here.)
-        int rcvbuf = 16384;
+        // whatever is asked for here.) 64KB still leaves several megabytes of
+        // the 8MB reply in wbuf, without 16KB's 200ms window-update trickle
+        // making the drain take ~50s.
+        int rcvbuf = 65536;
         setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
 
         reply_queued.store(false);

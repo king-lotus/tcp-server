@@ -27,8 +27,10 @@ Compile with `-I<repo>/include`.
   straight into the write buffer; from anywhere else it is queued to the owner
   with a wakeup.
 - **`start`, `stop`, `stop_gracefully` and `wait` belong to one controlling
-  thread**, and that thread must not be a server callback. Callbacks run on
-  threads the server owns; a callback cannot join them.
+  thread.** `start`, `wait` and destroying the server cannot be called from a
+  server callback: callbacks run on threads the server owns and cannot join
+  them. Calling `stop()` or `stop_gracefully()` from a callback only requests
+  shutdown and returns; the controlling thread still has to call `stop()`.
 - **The library installs no signal handler.** Shutdown is started by the
   application: its `SIGINT`/`SIGTERM` handling has to hand off to the control
   thread (a flag or a self-pipe), which then calls `stop_gracefully()` or
@@ -277,11 +279,10 @@ exchange. A `true` result therefore means "nothing is left open", not "nothing
 was reset"; `stats().aborted` is the counter that separates the two.
 
 **`request_stop()`** asks a running server to shut down: it steps the lifecycle
-state down and wakes the accept thread, without joining anything. It is the only
-lifecycle call that is safe from a callback, where `stop()` would otherwise
-deadlock on the thread running it. Reactors are not woken here, so one may take
-up to `tick_ms` to notice; the controlling thread still has to call `stop()`,
-which wakes and joins them.
+state down and wakes the accept thread, without joining anything. It is safe
+from a callback, as is `stop()` (which there only requests shutdown). Reactors
+are not woken here, so one may take up to `tick_ms` to notice; the controlling
+thread still has to call `stop()`, which wakes and joins them.
 
 **`wait()`** blocks while the server is running, polling every 200 ms. It
 returns once the server has stopped — including when the accept thread failed,
@@ -328,9 +329,11 @@ but a saturated reactor can take longer (the sweep cycle can span several
 ticks). Returns `false` when there is nothing this call could close:
 the server is not running, the connection is unknown, it has no owner, or the
 owning reactor has stopped accepting (shutdown cleanup owns the connection from
-then on). A queue-full hand-off returns `true` but still increments
-`close_requests_dropped`; a lifecycle refusal returns `false` and increments it
-too, because that counter is the queue-pressure signal, not a lost-close count.
+then on). Repeated calls while a close is already requested are idempotent:
+they return `true` and do not enqueue another close task. A queue-full
+hand-off returns `true` but still increments `close_requests_dropped`; a
+lifecycle refusal returns `false` and increments it too, because that counter
+is the queue-pressure signal, not a lost-close count.
 
 A close answers what it promised and no more. What it serves is the input already
 in the read buffer when the request is dequeued — the `close_input_bytes` budget
@@ -437,7 +440,7 @@ after `stop()` when a stable snapshot matters.
 | Field | Counted when |
 |---|---|
 | `accepted` | A reactor takes ownership of an accepted connection. |
-| `rejected` | A socket is turned away before a reactor owns it: the admission ceiling was reached, the byte budget or the per-IP cap refused it, registration failed (`epoll_ctl`, a map insert, a declining `conn_state_handler`, an allocation failure), or every reactor was quarantined so none could take it. Not a capacity gauge on its own — pair it with `buffer_budget_rejections`, `ip_rejections`, `epoll_ctl_errors` and `accept_errors`. |
+| `rejected` | A socket is turned away before a reactor owns it: the admission ceiling was reached, the byte budget or the per-IP cap refused it, registration failed (`epoll_ctl`, a map insert, an allocation failure), or every reactor was quarantined so none could take it. Not a capacity gauge on its own — pair it with `buffer_budget_rejections`, `ip_rejections`, `epoll_ctl_errors` and `accept_errors`. |
 | `buffer_budget_rejections` | A connection was refused because `max_total_buffer_bytes` had no room for its buffers. |
 | `ip_rejections` | A connection was refused because its peer address already holds `max_connections_per_ip` connections. |
 | `closed` | A connection is fully torn down, whatever the reason. |
@@ -447,7 +450,7 @@ after `stop()` when a stable snapshot matters.
 | `queue_drops` | A whole frame is refused or lost: exceeding `max_pending_bytes`, a full reactor queue, or a queued send task that finds its connection already torn down. `send_task` submissions stop 64 slots short of the per-reactor cap, leaving that headroom for close/drain/park/new-connection tasks; frames refused there land here too. Control tasks refused at the full cap are counted here as well. |
 | `bytes_dropped` | Bytes accepted for a connection but never sent: a frame dropped whole (capacity reject, arriving after the close began, or a queued task that finds no connection), or output still buffered when the connection was torn down. |
 | `aborted` | A connection ended with a reset rather than a graceful close. |
-| `frames_dropped_on_close` | A frame arriving for a connection that is already closing, and therefore not answered. |
+| `frames_dropped_on_close` | A PING frame arriving for a connection that is already closing, and therefore not answered. |
 | `parse_errors` | A frame failed validation: bad magic or over-length. |
 | `unknown_frame_types` | A header with a valid magic declared a type outside `1`/`2`/`3` while `allow_unknown_frame_types` was false, and the connection was closed from that header, before the declared payload arrived. Kept apart from `parse_errors` because the stream itself was intact. |
 | `idle_timeouts` | No activity within `idle_timeout_ms`, where activity is bytes received or bytes drained to the peer. |

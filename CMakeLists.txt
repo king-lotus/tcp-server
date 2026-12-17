@@ -27,6 +27,11 @@ if(TCP_SANITIZE)
     # ASan and TSan cannot share a binary, which is why the shell runner builds
     # one configuration at a time and so does this option.
     add_compile_options(-g -fsanitize=${TCP_SANITIZE} -fno-omit-frame-pointer)
+    if(NOT MSVC AND TCP_SANITIZE MATCHES "address|undefined")
+        # Keep the CMake configuration equivalent to verify/run.sh: UBSan's
+        # vptr check false-positives on make_shared's in-place control blocks.
+        add_compile_options(-fno-sanitize=vptr)
+    endif()
     add_link_options(-fsanitize=${TCP_SANITIZE})
 endif()
 
