@@ -14,12 +14,15 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <thread>
@@ -31,6 +34,38 @@ using industrial::frame_type;
 using industrial::multi_reactor_server;
 
 namespace {
+
+// One byte over a pipe, retrying EINTR. Returns false on EOF or error, so a
+// parent that died before sending start does not leave the child blocked.
+bool write_byte(int fd, char value) noexcept {
+    for (;;) {
+        const ssize_t n = ::write(fd, &value, 1);
+        if (n == 1) return true;
+        if (n < 0 && errno == EINTR) continue;
+        return false;
+    }
+}
+
+// Wait up to timeout_ms for one byte. A timeout or EOF returns false so the
+// child cannot outlive a parent that died before sending stop.
+bool wait_for_byte(int fd, int timeout_ms) noexcept {
+    for (;;) {
+        struct pollfd p{};
+        p.fd = fd;
+        p.events = POLLIN;
+        const int ready = ::poll(&p, 1, timeout_ms);
+        if (ready == 0) return false;
+        if (ready < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        char value = 0;
+        const ssize_t n = ::read(fd, &value, 1);
+        if (n == 1) return true;
+        if (n < 0 && errno == EINTR) continue;
+        return false;
+    }
+}
 
 int connect_to(uint16_t port) {
     const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
@@ -49,6 +84,9 @@ int connect_to(uint16_t port) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    // Pipe writes to a dead child and the final send() on a reset socket must
+    // return an error, not terminate the benchmark with SIGPIPE.
+    std::signal(SIGPIPE, SIG_IGN);
     const int reactors = argc > 1 ? std::atoi(argv[1]) : 1;
     const int threads  = argc > 2 ? std::atoi(argv[2]) : 1;
     const int seconds  = argc > 3 ? std::atoi(argv[3]) : 3;
@@ -106,33 +144,60 @@ int main(int argc, char** argv) {
     std::atomic<long long> sent{0};
 
     int start_pipe[2] = {-1, -1};
+    int stop_pipe[2]  = {-1, -1};
     pid_t child = -1;
     if (want_fork && ::pipe(start_pipe) == 0) {
-        child = ::fork();
-        if (child == 0) {
-            ::close(start_pipe[1]);
-            char go_byte = 0;
-            const ssize_t got = ::read(start_pipe[0], &go_byte, 1);
-            ::close(start_pipe[0]);
-            if (got != 1) ::_exit(1);
-            std::vector<std::thread> cs;
-            for (int t = 0; t < threads; ++t) {
-                cs.emplace_back([&] {
-                    const int fd = connect_to(port);
-                    if (fd < 0) return;
-                    const auto deadline = std::chrono::steady_clock::now() +
-                                          std::chrono::seconds(seconds);
-                    while (std::chrono::steady_clock::now() < deadline) {
-                        const ssize_t k = ::send(fd, batch.data(), batch.size(), MSG_NOSIGNAL);
-                        if (k <= 0) break;
-                    }
-                    ::close(fd);
-                });
+        if (::pipe(stop_pipe) == 0) {
+            child = ::fork();
+            if (child == 0) {
+                // Child: connect before waiting for start, so the parent's
+                // connection_count() wait is answered before the window opens.
+                // The parent owns the clock; this process has no timer of its
+                // own and stops only when the parent says so.
+                ::close(start_pipe[1]);
+                ::close(stop_pipe[1]);
+                std::atomic<bool> child_go{false};
+                std::atomic<bool> child_stop{false};
+                std::vector<std::thread> cs;
+                for (int t = 0; t < threads; ++t) {
+                    cs.emplace_back([&] {
+                        const int fd = connect_to(port);
+                        if (fd < 0) return;
+                        while (!child_go.load(std::memory_order_acquire) &&
+                               !child_stop.load(std::memory_order_acquire)) {}
+                        while (!child_stop.load(std::memory_order_acquire)) {
+                            const ssize_t k = ::send(
+                                fd, batch.data(), batch.size(),
+                                MSG_NOSIGNAL);
+                            if (k <= 0) break;
+                        }
+                        ::close(fd);
+                    });
+                }
+                if (!wait_for_byte(start_pipe[0], 60000)) {
+                    child_stop.store(true, std::memory_order_release);
+                    for (auto& c : cs) c.join();
+                    ::_exit(1);
+                }
+                child_go.store(true, std::memory_order_release);
+                // A timeout is not an error here: it means the parent died
+                // before the boundary, and the child must still stop.
+                (void)wait_for_byte(stop_pipe[0], (seconds + 60) * 1000);
+                child_stop.store(true, std::memory_order_release);
+                for (auto& c : cs) c.join();
+                ::_exit(0);
             }
-            for (auto& c : cs) c.join();
-            ::_exit(0);
+            if (child < 0) {
+                ::close(start_pipe[0]); ::close(start_pipe[1]);
+                ::close(stop_pipe[0]);  ::close(stop_pipe[1]);
+            }
+        } else {
+            ::close(start_pipe[0]); ::close(start_pipe[1]);
         }
+    }
+    if (child > 0) {
         ::close(start_pipe[0]);
+        ::close(stop_pipe[0]);
     }
     const bool forked = child > 0;
 
@@ -160,25 +225,36 @@ int main(int argc, char** argv) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
 
-    const uint64_t before = server.stats().bytes_recv.load();
+    const uint64_t before = server.stats().bytes_recv.load(
+        std::memory_order_relaxed);
     if (forked) {
-        const char go_byte = 1;
-        const ssize_t wrote = ::write(start_pipe[1], &go_byte, 1);
-        (void)wrote;   // the child times out on its own if this never lands
+        // The parent starts and stops the child; the child has no timer of its
+        // own, so command latency and scheduling cannot move the boundary
+        // differently from the same-process case.
+        (void)write_byte(start_pipe[1], 1);
         ::close(start_pipe[1]);
         std::this_thread::sleep_for(std::chrono::seconds(seconds));
+        (void)write_byte(stop_pipe[1], 1);
+        ::close(stop_pipe[1]);
         int status = 0;
-        ::waitpid(child, &status, 0);
+        while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {}
     } else {
         go.store(true);
         std::this_thread::sleep_for(std::chrono::seconds(seconds));
         stop.store(true);
         for (auto& c : clients) c.join();
     }
+    // The clients stop at the window boundary. This drain lets the reactors
+    // read what the clients had already put into the kernel inside the window;
+    // stop() then joins each reactor, and a reactor's loop exit publishes its
+    // final batched counters. Reading `after` only after that join is what
+    // makes it a complete snapshot rather than a value that may lag one loop
+    // iteration. The numerator therefore covers the window's offered load,
+    // including bytes still in the kernel at the cutoff.
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
-    const uint64_t after = server.stats().bytes_recv.load();
-
     server.stop();
+    const uint64_t after = server.stats().bytes_recv.load(
+        std::memory_order_relaxed);
 
     const double mbps = static_cast<double>(after - before) / (1024.0 * 1024.0) /
                         static_cast<double>(seconds);

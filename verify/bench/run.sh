@@ -42,6 +42,14 @@ echo "== building =="
 g++ "${flags[@]}" verify/bench/rss.cpp  -o "$out/bench_rss"
 g++ "${flags[@]}" verify/bench/rx.cpp   -o "$out/bench_rx"
 g++ "${flags[@]}" verify/bench/send.cpp -o "$out/bench_send"
+# Instruments, not part of the measured loop below. latency_bench check is a
+# cheap syscall-budget smoke test; the single/batch/tick modes and busy_sweep
+# are run manually (see docs/deadline-sweep.md).
+g++ "${flags[@]}" verify/bench/latency.cpp -o "$out/latency_bench"
+g++ "${flags[@]}" verify/bench/busy_sweep.cpp -o "$out/busy_sweep"
+# Built for the Cachegrind runs in docs/deadline-sweep.md; natively it only
+# gives a noisy ns/visit figure.
+g++ "${flags[@]}" verify/bench/cache_walk.cpp -o "$out/cache_walk"
 g++ --version | head -1
 echo "   cores: $(nproc)"
 
@@ -50,6 +58,7 @@ echo "== running (${REPS} reps per measurement, ${SECS}s per ingest) =="
 "$out/bench_rss"  1000 >/dev/null
 "$out/bench_rx"   1 1 1 >/dev/null
 "$out/bench_send" 200 56 >/dev/null
+"$out/latency_bench" check >/dev/null
 
 for _ in $(seq "$REPS"); do
     "$out/bench_rss" 1000 >>"$raw"
@@ -71,11 +80,12 @@ for line in open(sys.argv[1], encoding="utf-8"):
         continue
     kind = fields[0]
     kv = dict(f.split("=", 1) for f in fields[1:] if "=" in f)
+    key_names = ("connections", "reactors", "clients", "payload",
+                 "wbuf", "mode")
     key = (kind, tuple(sorted((k, v) for k, v in kv.items()
-                              if k in ("connections", "reactors", "clients", "payload",
-                                       "wbuf", "mode"))))
+                              if k in key_names)))
     for name, value in kv.items():
-        if name in ("connections", "reactors", "clients", "payload"):
+        if name in key_names:
             continue
         try:
             number = float(value)

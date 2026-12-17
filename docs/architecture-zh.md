@@ -11,7 +11,9 @@
 - 一个服务端库：接收 TCP 连接、按 8 字节帧头切分消息、把完整帧交给应用回调。
 - 一个头文件就是全部交付物：复制 `include/tcp-server-mt.h` 到你的工程即可，
   没有 `.cpp`、没有链接步骤。
-- 只支持 Linux。头文件里直接 `#error`，因为 `epoll` 和 `eventfd` 是硬依赖。
+- 只支持 Linux。头文件里直接 `#error`，默认 `epoll_io_backend` 依赖 `epoll` 和
+  `eventfd`；就绪与唤醒通过编译期 `io_backend` policy 封装，可在包含头文件前用
+  `TCP_SERVER_IO_BACKEND` 替换实现。
 - 不提供：TLS、客户端实现、重连、协议版本协商、跨平台抽象。
 
 ```cpp
@@ -51,7 +53,7 @@ industrial::multi_reactor_server server(cfg);
       ┌──────────────────────────────────────────────────┐
       │ accept 线程                                       │
       │ listen fd + epoll + eventfd                       │
-      │ accept4（每轮最多 64 个）→ 准入检查 → 轮转交棒      │
+      │ accept4（每轮最多 256 个）→ 准入检查 → 16 条分块交棒 │
       └──────────────────────────────────────────────────┘
 ```
 
@@ -73,23 +75,33 @@ industrial::multi_reactor_server server(cfg);
 
 ### 2.2 accept 线程
 
-1. `epoll_wait` 监听 `listen_fd_` 和 `wake_fd_`。
-2. 每轮最多 `accept4` 64 个连接，避免新连接洪峰饿死其它 fd。
-3. 设置 `TCP_NODELAY`、`SO_KEEPALIVE`（`TCP_KEEPIDLE=30s`、
-   `TCP_KEEPINTVL=10s`、`TCP_KEEPCNT=3`）。
-4. 取对端地址字符串，分配递增的连接 id。
-5. 准入：`admission_ticket` 用 RAII 同时计入连接数与缓冲字节
+1. `io_backend::wait` 监听监听 fd 和 backend 自带的 wake eventfd；事件只暴露
+   中性 `io_event{events, tag}`（accept 线程用 tag 区分 listener 与 wake）。
+2. 每轮最多 `accept4` 256 个连接，先缓存再分发，避免新连接洪峰饿死其它 fd。
+   一整轮不少于 16 条时按 16 条一组交给轮转选中的 reactor（一次加锁、一次
+   `eventfd` 唤醒）；不足 16 条的回合仍逐条轮转，保持低负载下的 reactor 分散。
+   遇 EAGAIN/错误/EMFILE 先分发已接受的连接，再走原有的耗尽回收与退避。
+3. 监听 socket 启动时设置 `TCP_NODELAY`、`SO_KEEPALIVE`（`TCP_KEEPIDLE=30s`、
+   `TCP_KEEPINTVL=10s`、`TCP_KEEPCNT=3`）。Linux 会把这些选项继承给 accepted
+   socket；首个准入连接用 `getsockopt` 探测一次，若该内核不继承则回退到逐连接
+   `setsockopt`（POSIX 不保证继承）。
+4. 取对端地址字符串（IPv4 用 `inet_ntop` 直接格式化；IPv4-mapped 与 IPv6
+   仍走 `getnameinfo`，以保留原有格式与 /64 掩码），分配递增的连接 id。
+   未配置每 IP 上限时不构造 IP key。
+5. 准入：`admission_ticket` 是 move-only 值对象，直接嵌在 `new_conn_task` 与
+   `connection` 里，不用每连接堆分配；它用 RAII 同时计入连接数与缓冲字节
    （`rbuf_capacity + wbuf_capacity`）。超过 `max_connections`、超过
    `max_total_buffer_bytes`，或同一数字 IP 已有 `max_connections_per_ip`
    条连接时，直接 `rejected++`（后两者另计
    `buffer_budget_rejections` / `ip_rejections`）并关闭新 fd。
-6. 轮转选 reactor，把 fd 所有权交给它；注册成功后才 `accepted++`，失败则
-   `rejected++`。
+6. 轮转选 reactor，把 fd 所有权交给它；同一分块共享一次入队与唤醒。注册成功后
+   才 `accepted++`，失败则 `rejected++`。
 
 `accepted` 统计的是“已经注册进 reactor 的连接”，不是“accept 返回的 fd”；
-准入计数与字节预占覆盖从 accept 到连接销毁的整个生命周期。缓冲本身用
-`new uint8_t[cap]` 惰性分配：页在真正写入前不落盘，但预占按完整容量记账，
-所以 `max_total_buffer_bytes` 仍是上限。
+准入计数与字节预占覆盖从 accept 到连接销毁的整个生命周期。缓冲由每 reactor
+的 `buffer_pool` 从约 1 MiB、64 字节对齐的 slab chunk 切槽复用：元数据放在
+槽位之外，槽位页在真正写入前不落盘，但预占按完整容量记账，所以
+`max_total_buffer_bytes` 仍是上限。
 
 ### 2.3 reactor 主循环
 
@@ -99,17 +111,21 @@ industrial::multi_reactor_server server(cfg);
 while (running && server->is_running()) {
     处理本 reactor 的待读连接（最多 64 条，每条 handle_read 有预算）
     发布 frames_recv_local_ → stats.frames_recv
-    epoll_wait(..., read_head_ ? 0 : tick_ms)
-    处理 EPOLLIN / EPOLLOUT / EPOLLERR   // HUP 与 IN 同到走读路径
+    io_backend::wait(..., read_head_ ? 0 : min(到下一个切片的毫秒数, tick_ms))
+    处理 io_read / io_write / io_error   // io_hangup 与 io_read 同到走读路径
     flush_close_callbacks()     // 延迟的关闭回调
     process_pending()          // 任务队列，整批事件处理完后统一跑
     flush_close_callbacks()
-    到 tick 点则 do_tick()     // 空闲与 linger 扫描
+    到切片点则 do_tick()，并在 8 ms 预算内追赶已到期的切片
 }
 ```
 
 `read_head_` 非空时 `epoll_wait` 超时为 0：本 reactor 还有欠读的连接，处理完再等。
-`do_tick()` 只在 `tick_ms` 到达时运行；空闲超时和关闭 linger 都按 tick 粒度检查。
+`do_tick()` 由 `sweep_cursor::next_due_ms()` 驱动：每个 `tick_ms` 开始一轮 deadline sweep，一轮被
+切成多个切片，切片按计划分散在整个周期内。reactor 跟得上事件批次时，每条连接在
+每个 tick 内被访问一次，期限在一个 tick 内触发；handler 批次很长、或大量连接同时
+到期使单个切片超出追赶预算时，一轮扫描会跨多个 tick，期限可能晚于一个 tick。追赶
+预算限制的是每轮循环多做的工作量，不是期限延迟。
 
 ---
 
@@ -134,15 +150,16 @@ while (running && server->is_running()) {
 |---|---|
 | `PING` | 自动回一个 8 字节 `PONG`（无载荷），不经过应用回调 |
 | `PONG` | 直接消费，忽略 |
-| `DATA` 及其它非 PING/PONG 类型 | 把载荷交给 `message_handler(id, payload, len)` |
+| `DATA` | 把载荷交给 `message_handler(id, payload, len)` |
+| 未知类型 | 默认关闭连接并计入 `unknown_frame_types`；`allow_unknown_frame_types=true` 时作为 DATA 交给回调 |
 | magic 错 | `parse_errors++`，中止连接（RST） |
 | `length > MAX_FRAME_PAYLOAD` | `parse_errors++`，中止连接（RST） |
 | 帧不完整 | 留在 `rbuf`，等下一次 `recv` |
 | `rbuf` 满且帧仍不完整 | 中止连接（原因 `rbuf full with incomplete frame`） |
 
-注意：`message_handler` 只收到载荷，**收不到 type**。非 PING/PONG 的未定义类型
-也会被当作 DATA 交给回调；如果应用需要区分消息类型，应把类型编码进载荷，或修改
-实现。`PING` 的回 `PONG` 也受 `max_pending_bytes` 约束：预占失败时先暂停读
+注意：`message_handler` 只收到载荷，**收不到 type**。默认未定义类型会被拒绝；
+如果应用需要自定义 opcode，应显式打开 `allow_unknown_frame_types` 并把类型编码进
+载荷。`PING` 的回 `PONG` 也受 `max_pending_bytes` 约束：预占失败时先暂停读
 （见 6.4 的读侧背压），把同一帧留给恢复后重试，而不是直接中止连接。
 
 ---
@@ -340,9 +357,11 @@ function-pointer table。发送仍分配 frame vector，owner 快路径两者都
 
 `close_connection()` 返回 `true` 表示关闭已被接受：请求已进入 reactor 队列，或
 队列已满时记录在 `close_wanted`，由 `do_tick()` 的扫描在一个 tick 内执行同样的
-“先排输入、再关闭”。返回 `false` 只表示没有可关闭的对象（服务器未运行、连接未知、
-没有 owner）。队列拒绝仍会计入 `close_requests_dropped`（队列压力信号），但请求
-不会丢。
+“先排输入、再关闭”。返回 `false` 表示这次调用无法安排关闭：没有可关闭的对象
+（服务器未运行、连接未知、没有 owner），或所属 reactor 已停止接受提交（此时由
+shutdown 的 cleanup 接管）。队列满与生命周期拒绝都会计入
+`close_requests_dropped`（队列压力信号），但前者仍由 `do_tick()` 完成，后者由
+cleanup 完成。
 
 ### 6.2 中止（内部路径）
 
@@ -382,15 +401,17 @@ function-pointer table。发送仍分配 frame vector，owner 快路径两者都
 
 | 配置 | 默认 | 作用 |
 |---|---|---|
-| `tick_ms` | 500 | reactor 检查空闲/linger/帧装配期限的周期 |
+| `tick_ms` | 500 | deadline sweep 的周期：空闲/linger/帧装配期限由切片检查；也是 `epoll_wait` 的基准超时 |
 | `idle_timeout_ms` | 120000 | 超过这么久没收到任何字节，优雅关闭连接 |
 | `frame_assembly_timeout_ms` | `0`（= 5 × `idle_timeout_ms`） | 一个帧从第一个字节到装配完成的上限；超时中止连接 |
 | `close_linger_ms` | 5000 | 一次优雅关闭的总预算，从关闭被 park 起算：排空 wbuf、发 FIN、等对端 FIN；超时中止 |
 
-- 这些超时都只在 tick 边界检查，实际触发可能比配置值晚最多一个 `tick_ms`。
-  `start()` 在 `tick_ms` 大于任一超时时打印警告，但不会拒绝启动。
-- 空闲看的是 `last_recv_ms`（最后一次 `recv` 到字节的时间），不是最后一帧完成的
-  时间。
+- 这些超时由 deadline sweep 的切片检查，不是只在 tick 边界统一检查。reactor 跟得上
+  事件批次时，实际触发最多晚一个 `tick_ms`；handler 批次很长或大量连接同时到期时，
+  一轮扫描可能跨多个 tick，会晚得更多。`start()` 在 `tick_ms` 大于任一超时时打印
+  警告，但不会拒绝启动。
+- 空闲看的是 `max(last_recv_ms, last_drain_progress_ms)`：最后一次收到字节或成功
+  向 socket 排空数据的时间，不是最后一帧完成的时间。
 - 帧装配期限看的是 `frame_started_at_ms`（当前不完整帧的第一个字节），**不随后续
   字节刷新**。这是它和 `idle_timeout_ms` 的分工：空闲管“对端是否还在发”，装配期限
   管“帧是否在前进”。
@@ -464,13 +485,15 @@ function-pointer table。发送仍分配 frame vector，owner 快路径两者都
 | `frames_recv` | 解析出一个完整帧；每 reactor 本地累加，每轮发布，空闲精确、繁忙最多滞后一轮 |
 | `frames_sent` | 帧的最后一个字节到达内核（不是入队时）；同样本地累加、每轮发布 |
 | `bytes_recv` / `bytes_sent` | 实际 recv/send 到内核的字节数；同样本地累加、每轮发布 |
-| `queue_drops` | 提交被拒：整帧因 `max_pending_bytes` 到顶或 reactor 队列满被拒；控制类任务（新连接、close、续排）被同一队列拒绝也计入 |
-| `bytes_dropped` | 已接受但未发出的字节：整帧被丢弃（容量不足或连接已在关闭），或销毁时 wbuf 中仍未发出的部分 |
+| `queue_drops` | 整帧被拒或丢失：`max_pending_bytes` 到顶、reactor 队列满，或排队任务执行时连接已销毁；控制类任务（新连接、close、续排）被同一队列拒绝也计入 |
+| `bytes_dropped` | 已接受但未发出的字节：整帧被丢弃（容量不足、连接已在关闭，或排队任务执行时找不到连接），或销毁时 wbuf 中仍未发出的部分 |
 | `aborted` | 强制断开（RST），不是优雅关闭 |
-| `frames_dropped_on_close` | 关闭已开始后被丢弃的帧（如关闭过程中的 PONG）：对端收到的是有序 FIN，不是这些回复 |
+| `frames_dropped_on_close` | 关闭已开始后被丢弃的 PING：对端收到的是有序 FIN，不是这些 PONG |
 | `parse_errors` | magic 错或长度超限 |
 | `idle_timeouts` | 空闲超时触发 |
 | `frame_assembly_timeouts` | 不完整帧超过 `frame_assembly_timeout_ms`（字节仍在到达） |
+| `sweep_slices` | deadline sweep 已运行的切片数；连接少时每 tick 一片，连接多时把一轮扫描分摊到 tick 内。切片同时执行它选出的关闭动作，所以这是工作量计数，不是延迟保证 |
+| `sweep_slice_max` | 单个切片访问过的最大连接数；分片生效时稳定在每切片上限（通常 128，`tick_ms` 槽位不足时最高 1024），与连接总数无关。它是工作量分配指标，不是停顿/延迟上界；读到 1024 说明上限生效，而不是分片失效 |
 | `epoll_ctl_errors` | `epoll_ctl` 失败 |
 | `reactor_failures` | reactor 线程异常退出。该 reactor 被隔离：不再接新连接、其连接全部重置（关闭原因 `reactor failure`）；只要还有别的 reactor 存活，服务器继续服务 |
 | `accept_thread_failures` | accept 线程在运行时失败（`epoll_wait` 返回错误或 accept 循环抛异常）。启动时的描述符建立失败由 `start()` 报告，不计入此计数器。与 reactor 失败不同，它总是致命的：没有别的线程接受连接，服务器随即停止。与 `reactor_failures` 分开计数，便于和 `reactor_stats()` 对账 |
@@ -481,14 +504,14 @@ function-pointer table。发送仍分配 frame vector，owner 快路径两者都
 | `pending_tasks_total` | 累计入队任务数 |
 | `pending_tasks_depth` | 当前队列深度（gauge） |
 | `eof_reads` | `recv` 返回 0 的次数（对端 FIN） |
-| `close_requests_dropped` | `close_connection` 的队列投递被拒（`do_tick` 仍会完成关闭，计数表示队列压力） |
+| `close_requests_dropped` | `close_connection` 的队列投递被拒；队列满时由 `do_tick` 完成，生命周期拒绝时由 shutdown cleanup 完成（计数表示队列压力） |
 | `read_pauses` | 读侧背压触发次数（`pending_bytes` 越过高位、取消 `EPOLLIN`） |
 | `epipe_writes` | `sendmsg` 返回 EPIPE（预期为 0，用于验证不可达路径） |
 | `close_callbacks_dropped` | 关闭回调因分配失败被丢弃（预期为 0） |
 | `callback_exceptions` | 关闭侧回调抛异常（已捕获并计数，进程继续运行） |
 
 `bytes_dropped` 中“销毁时仍未发出”的部分指 `discard_pending_output()` 释放的 wbuf；
-整帧被拒（容量不足、连接已在关闭）同样计入该计数器。
+整帧被拒（容量不足、连接已在关闭、排队任务执行时连接已销毁）同样计入该计数器。
 `cleanup()` 关停时队列里剩余的 `send_task` 不计入 `bytes_dropped` / `queue_drops`：
 它们预占的 `pending_bytes` 随连接一起销毁，不会泄漏；此刻已没有连接可供计数归属。
 
@@ -588,10 +611,9 @@ int main() {
 - **在 `start()` 之前安装**，运行期间不要替换（没有同步保护）。
 - 回调在多个 reactor 线程上并发执行，必须自己保证线程安全。
 - **不要抛异常**。message handler 与 conn-state handler 的 open 转换抛出的异常会被
-  捕获并丢弃（R8-2 / R9-2）：帧已经消费、连接仍然健康，没有可回滚的状态，也没有合适
-  的计数器。关闭侧回调（conn-state `false` 与 `close_handler`）运行在 `noexcept` 路径
-  上，抛出会直接 `std::terminate`。两条路径都不会到达 reactor 顶层，因此都不计入
-  `reactor_failures`。
+  捕获并丢弃（R8-2 / R9-2）。关闭侧回调（conn-state `false` 与 `close_handler`）抛出
+  的异常同样逐个捕获并计入 `callback_exceptions`，不会终止进程，另一回调仍会执行。
+  这些路径都不计入 `reactor_failures`。
 - **不要让回调阻塞**。回调在 owner reactor 线程上同步执行；一次慢调用（数据库、
   磁盘、锁、同步 RPC）会拖住该 reactor 上的所有连接，表现为其它连接的 PONG/应答
   延迟、空闲超时和尾延迟上升。需要阻塞工作时，用 `offload()`（需
@@ -697,11 +719,11 @@ bool recv_frame(int fd, industrial::frame_type* type,
 
 ```bash
 bash verify/run.sh                               # plain 配置
-ENABLE_ASAN=1 ENABLE_TSAN=1 bash verify/run.sh   # 51 个配置全跑
+ENABLE_ASAN=1 ENABLE_TSAN=1 bash verify/run.sh   # 69 次运行全跑
 ```
 
-十五个套件、每个配置 17 次运行（`close_semantics` 和 `reactor_spread` 各多跑一次
-不同 reactor 数），三种配置 `{plain, asan+ubsan, tsan}`，共 51 次。plain 每次运行由
+21 个套件二进制、每个配置 23 次运行（`close_semantics` 和 `reactor_spread` 各多跑一次
+不同 reactor 数），三种配置 `{plain, asan+ubsan, tsan}`，共 69 次。plain 每次运行由
 `timeout 180` 兜底，sanitizer 配置为 300 秒；非零退出即失败。
 
 ### 11.2 CMake
@@ -709,11 +731,11 @@ ENABLE_ASAN=1 ENABLE_TSAN=1 bash verify/run.sh   # 51 个配置全跑
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
-ctest --test-dir build --output-on-failure       # 17 个测试
+ctest --test-dir build --output-on-failure       # 23 个测试
 ```
 
 `-DTCP_SANITIZE=address,undefined` 或 `-DTCP_SANITIZE=thread` 切换 sanitizer；
-`-DTCP_BUILD_BENCH=ON` 打开四个 benchmark。
+`-DTCP_BUILD_BENCH=ON` 打开七个 benchmark。
 
 ### 11.3 cpplint
 
@@ -734,7 +756,7 @@ python3 -m cpplint include/tcp-server-mt.h
 | `backpressure` | 广播时的队列上限与 `queue_drops` |
 | `fault_injection` | reactor/accept 线程异常后的恢复（故障开关是私有成员，经 `industrial::test_access` 扳动） |
 | `reactor_spread` | 轮转分配确实把连接分到不同 reactor |
-| `config_budget` | 默认缓冲区预算、`ring_buffer` 就地写 API、新配置的校验 |
+| `config_budget` | 默认缓冲区预算、`buffer_pool` slab 槽位复用、`ring_buffer` 就地写 API、新配置的校验 |
 | `watermark` | 读侧背压：暂停/恢复、关闭覆盖暂停、帧装配超时豁免 |
 | `hardening` | id 不复用、回调异常隔离、字节预算、每 IP 上限、`SO_REUSEPORT` 开关 |
 | `harness_selftest` | 测试 harness 自身 |
@@ -745,11 +767,11 @@ python3 -m cpplint include/tcp-server-mt.h
 
 ## 12. 容量与性能（当前机器上的参考值）
 
-- 每连接按容量预占约 **129 KB**（`rbuf` 65544 + `wbuf` 65544）。缓冲改为
-  `new uint8_t[]` 惰性分配：页在真正读写前不落盘，200 条空闲连接实测约
-  **9 KB/连接**（此前 `vector::resize` 零填约 129 KB/连接）。默认
-  `max_connections = 10000` 的预占上限约 **1.3 GB**，可用
-  `max_total_buffer_bytes` 收紧。
+- 每连接按容量预占约 **129 KB**（`rbuf` 65544 + `wbuf` 65544）。缓冲按
+  reactor 从约 1 MiB、64 字节对齐的 slab chunk 中切出槽位复用，元数据不写入
+  槽位页；槽位页在真正读写前不落盘（此前每连接 `new uint8_t[]` 时 200 条空闲
+  连接实测约 **9 KB/连接**）。默认 `max_connections = 10000` 的预占上限约
+  **1.3 GB**，可用 `max_total_buffer_bytes` 收紧。
 - 最大帧 **64 KiB + 8 字节头**。
 - 在开发 VM 上，4 KB 批量 ingest 约 **2.8 GB/s**，占用 8 核中的约 0.83 核；
   这些数字依赖机器、内核和编译选项，不是承诺。

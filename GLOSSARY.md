@@ -6,6 +6,11 @@ ADRs, and commit messages instead of drifting to "component", "service", or
 
 - **frame** — the 8-byte big-endian header plus payload (≤ 64 KiB) on the wire.
 - **connection** — one accepted socket and all of its per-peer state.
+- **deadline sweep** — the periodic pass that classifies every live connection
+  once per `tick_ms` and acts on what is due: close wanted, idle, close-linger
+  expired, frame assembly stalled, read backpressure resumable.
+- **sweep cursor** — where the deadline sweep is in its current cycle, and when
+  its next slice is due.
 - **reactor** — one `sub_reactor`: a thread that owns a set of connections and drives
   their epoll I/O, parsing, and lifecycle.
 - **close protocol** — the staged shutdown (serve buffered input → drain output →

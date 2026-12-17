@@ -14,6 +14,28 @@ bash verify/run.sh        # 默认配置；ENABLE_ASAN=1 / ENABLE_TSAN=1 追加�
 - 头文件被多个翻译单元包含时的 ODR/重复定义问题
 - syscall seam 的六条失败路径：用编译期 policy 一次性注入 `recv` / `sendmsg` / `shutdown` / `epoll_ctl` / `accept4` 的 errno，断言原有计数与 FIN/RST 行为，不再依赖 fork 或降 rlimit
 
+## 延迟与 sweep 套件
+
+- `sweep_slices.cpp`：T1 在 3000 / 600 条空闲连接上断言期限不早于超时、不晚于
+  一个 tick（sanitizer 下放宽），并检查单切片访问数不再接近全表；T2 在 10 ms
+  tick 下做连接 churn，断言无泄漏；T3 用 5500 条连接验证超出预分配表后仍被完整清扫。
+- `sweep_cursor.cpp`：直接驱动 `sweep_cursor`（真实 `conn_table`，不开 socket）：
+  一个 cycle 每条连接恰好访问一次、切片数按计划、到期时间按周期分散；切片超调不
+  超过一条桶链；插入触发 rehash 后 cycle 重启且不丢连接；空表完成一个 cycle；
+  cap 受限（31250 条连接 / tick 8 ms）时规划全部 31 个切片并把它们分散到每个
+  毫秒槽，而不是堆在 tick 边界。
+- `write_through.cpp`：FIN 紧跟请求、4 KiB 窗口下写不完的回复、分段到达的帧、
+  同时突发；断言每个请求都被回答、没有回复滞留。
+- `review_stress.cpp`：零拷贝 payload 跨 ring 回绕的逐字节校验；空闲 reactor 上
+  的 eventfd 合并唤醒不丢通知。
+- `io_backend.cpp`：直接验证默认 `epoll_io_backend` 的中性读写/挂断事件、tag 保留、
+  wake/drain 与 close 语义。
+- `io_backend_policy.cpp`：在包含头文件前定义 `TCP_SERVER_IO_BACKEND`，用 recording
+  backend 跑真实服务器，断言 open/add/mod/del/wait/wake/drain/close 都经过替换类型。
+
+1/8/16/32/64 ms 追赶预算的实测、16 ms 波动的原因和切片大小实验见
+[docs/deadline-sweep.md](../docs/deadline-sweep.md)。
+
 The FSM suite is the one that opens no sockets. It compiles
 the working-tree `conn_machine` and the checked-in `tcp-server-mt.prev.h`
 (the `close_fsm` at the branch point) into different namespaces, then checks

@@ -35,8 +35,10 @@
 #include <exception>
 #include <functional>
 #include <future>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <string>
 #include <thread>
@@ -94,20 +96,176 @@ using syscall_policy = TCP_SERVER_SYSCALL_POLICY;
 using syscall_policy = default_syscall_policy;
 #endif
 
+// ==================== I/O backend ====================
+// Readiness polling and wakeups go through this compile-time policy instead of
+// epoll and eventfd directly. The default backend is a concrete, non-virtual
+// type: each loop owns one instance (poller fd plus wake eventfd) and calls
+// inline methods, so there is no dispatch cost and no shared state. A test or
+// another platform backend can replace the whole type before including this
+// header by defining TCP_SERVER_IO_BACKEND; every translation unit in one
+// binary must see the same backend, the same ODR rule as the syscall policy.
+//
+// Events carry backend-neutral readiness bits and a 64-bit tag. Reactor events
+// use the connection id as tag (0 is the wake tag); the accept loop uses
+// ACCEPT_LISTEN_TAG for the listener and the wake tag for its eventfd.
+enum io_ready : uint32_t {
+    io_read   = 1u << 0,
+    io_write  = 1u << 1,
+    io_error  = 1u << 2,
+    io_hangup = 1u << 3,
+};
+
+struct io_event {
+    uint32_t events = 0;
+    uint64_t tag    = 0;
+};
+
+class epoll_io_backend {
+ public:
+    static constexpr int k_max_events = 1024;
+    epoll_io_backend() noexcept = default;
+    ~epoll_io_backend() { close(); }
+    epoll_io_backend(const epoll_io_backend&) = delete;
+    epoll_io_backend& operator=(const epoll_io_backend&) = delete;
+
+    // Creates the epoll set and its wake eventfd, and registers the wake fd
+    // under wake_tag. On failure nothing stays open.
+    bool open(uint64_t wake_tag) noexcept {
+        close();
+        poll_fd_ = ::epoll_create1(EPOLL_CLOEXEC);
+        if (poll_fd_ < 0) return false;
+        wake_fd_ = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        if (wake_fd_ < 0) {
+            close();
+            return false;
+        }
+        if (add(wake_fd_, io_read, wake_tag) != 0) {
+            close();
+            return false;
+        }
+        return true;
+    }
+
+    void close() noexcept {
+        if (wake_fd_ >= 0) {
+            ::close(wake_fd_);
+            wake_fd_ = -1;
+        }
+        if (poll_fd_ >= 0) {
+            ::close(poll_fd_);
+            poll_fd_ = -1;
+        }
+    }
+
+    int add(int fd, uint32_t interest, uint64_t tag) noexcept {
+        if (poll_fd_ < 0) {
+            errno = EBADF;
+            return -1;
+        }
+        struct epoll_event ev{};
+        ev.events = to_epoll(interest);
+        ev.data.u64 = tag;
+        return syscall_policy::epoll_ctl(poll_fd_, EPOLL_CTL_ADD, fd, &ev);
+    }
+
+    int mod(int fd, uint32_t interest, uint64_t tag) noexcept {
+        if (poll_fd_ < 0) {
+            errno = EBADF;
+            return -1;
+        }
+        struct epoll_event ev{};
+        ev.events = to_epoll(interest);
+        ev.data.u64 = tag;
+        return syscall_policy::epoll_ctl(poll_fd_, EPOLL_CTL_MOD, fd, &ev);
+    }
+
+    int del(int fd) noexcept {
+        if (poll_fd_ < 0) {
+            errno = EBADF;
+            return -1;
+        }
+        return syscall_policy::epoll_ctl(poll_fd_, EPOLL_CTL_DEL, fd, nullptr);
+    }
+
+    int wait(io_event* events, int capacity, int timeout_ms) noexcept {
+        if (poll_fd_ < 0) {
+            errno = EBADF;
+            return -1;
+        }
+        const int cap = std::min(capacity, k_max_events);
+        const int n = ::epoll_wait(poll_fd_, raw_events_.data(), cap,
+                                   timeout_ms);
+        if (n <= 0) return n;
+        for (int i = 0; i < n; ++i) {
+            events[i].events = from_epoll(raw_events_[i].events);
+            events[i].tag = raw_events_[i].data.u64;
+        }
+        return n;
+    }
+
+    void wake() noexcept {
+        if (wake_fd_ < 0) return;
+        uint64_t v = 1;
+        ssize_t r = 0;
+        do {
+            r = syscall_policy::wake_write(wake_fd_, &v);
+        } while (r < 0 && errno == EINTR);
+    }
+
+    void drain_wake() noexcept {
+        if (wake_fd_ < 0) return;
+        uint64_t v = 0;
+        ssize_t r = ::read(wake_fd_, &v, sizeof(v));
+        (void)r;
+    }
+
+ private:
+    static uint32_t to_epoll(uint32_t interest) noexcept {
+        uint32_t out = 0;
+        if (interest & io_read)  out |= EPOLLIN;
+        if (interest & io_write) out |= EPOLLOUT;
+        return out;
+    }
+    static uint32_t from_epoll(uint32_t events) noexcept {
+        uint32_t out = 0;
+        if (events & EPOLLIN)  out |= io_read;
+        if (events & EPOLLOUT) out |= io_write;
+        if (events & EPOLLERR) out |= io_error;
+        if (events & EPOLLHUP) out |= io_hangup;
+        return out;
+    }
+
+    int poll_fd_ = -1;
+    int wake_fd_ = -1;
+    std::array<struct epoll_event, k_max_events> raw_events_;
+};
+
+#ifdef TCP_SERVER_IO_BACKEND
+using io_backend = TCP_SERVER_IO_BACKEND;
+#else
+using io_backend = epoll_io_backend;
+#endif
+
 // ==================== Frame protocol ====================
 constexpr uint16_t FRAME_MAGIC       = 0xEB90;
 constexpr size_t   FRAME_HEADER_SIZE = 8;
+#ifdef TCP_SERVER_MAX_FRAME_PAYLOAD
+constexpr uint32_t MAX_FRAME_PAYLOAD = TCP_SERVER_MAX_FRAME_PAYLOAD;
+#else
 constexpr uint32_t MAX_FRAME_PAYLOAD = 64 * 1024;
+#endif
 // The largest frame that can appear on the wire: one header plus the maximum
 // payload. Buffers that must hold any legal frame are sized from this rather
 // than from a rounded number that happens to be close.
 constexpr size_t   MAX_FRAME_SIZE = FRAME_HEADER_SIZE + MAX_FRAME_PAYLOAD;
 
-// epoll_event.data.u64 tag reserved for a reactor's wake eventfd. Connection
-// ids start at 1 (next_conn_id_), so 0 can never name a connection. Events
-// carry the id rather than the fd, which is what makes a stale event unable to
-// alias a connection that recycled the descriptor number.
+// Event tags. A reactor's wake eventfd uses REACTOR_WAKE_TAG; connection ids
+// start at 1 (next_conn_id_), so 0 can never name a connection. Events carry
+// the id rather than the fd, which is what makes a stale event unable to alias
+// a connection that recycled the descriptor number. The accept loop has its
+// own backend and uses ACCEPT_LISTEN_TAG for the listener.
 constexpr uint64_t REACTOR_WAKE_TAG = 0;
+constexpr uint64_t ACCEPT_LISTEN_TAG = 1;
 
 enum class frame_type : uint16_t {
     DATA = 0x0001,
@@ -264,6 +422,11 @@ struct alignas(64) reactor_slot {
     std::atomic<uint64_t> bytes_recv{0};
     std::atomic<uint64_t> bytes_sent{0};
     std::atomic<size_t>   connections{0};
+    // Free slots in this reactor's two slab buffer pools. Published once per
+    // loop iteration; after the chunks drain this settles at or below the pool
+    // keep limit (256 per size), while partially live chunks can hold more.
+    std::atomic<size_t>   pool_free_rbuf{0};
+    std::atomic<size_t>   pool_free_wbuf{0};
     std::atomic<int64_t>  last_progress_ms{0};
     std::atomic<bool>     dead{false};
     // A reactor that is alive but has stopped completing loop iterations: the
@@ -293,10 +456,10 @@ class ring_buffer {
     // May throw bad_alloc; the caller chooses the policy (once per connection,
     // at setup).
     // A connection is default-constructed and initialised a few lines later,
-    // so for a short while cap_ really is 0. Every `+= N % cap_` below is UB
-    // for that value -- integer division by zero, which is a trap rather than
-    // a wrong answer -- so it is rejected here instead of being argued about
-    // per method.
+    // so for a short while cap_ really is 0. advance() below subtracts cap_
+    // from a sum that is already within [0, 2*cap_); a zero cap_ would make
+    // that sum meaningless, so init() rejects it and the few methods that can
+    // run before it either guard cap_ == 0 or return early on an empty ring.
     void init(size_t cap) {
         // resizing over live data would drop it silently
         assert(empty());
@@ -312,6 +475,24 @@ class ring_buffer {
         cap_  = cap;
         head_ = 0;
         size_ = 0;
+    }
+
+    // Takes ownership of already-allocated storage from a buffer_pool. The
+    // caller guarantees p holds at least cap bytes and the ring is empty.
+    // detach() is the mirror: the pool takes the block back and this ring
+    // becomes uninitialised again. Attached storage belongs to the pool's slab,
+    // so the owner must detach() before destroying the ring (connection's
+    // destructor does); standalone init() storage is still deleted normally.
+    void attach(uint8_t* p, size_t cap) noexcept {
+        buf_.reset(p);
+        cap_  = cap;
+        head_ = 0;
+        size_ = 0;
+    }
+    uint8_t* detach() noexcept {
+        uint8_t* p = buf_.release();
+        cap_ = head_ = size_ = 0;
+        return p;
     }
 
     size_t capacity()  const noexcept { return cap_; }
@@ -348,7 +529,11 @@ class ring_buffer {
     size_t peek_at(size_t skip, uint8_t* p, size_t n) const noexcept {
         if (skip >= size_) return 0;
         size_t r = std::min(n, size_ - skip);
-        size_t at = (head_ + skip) % cap_;
+        // A zero-length request is not a request to touch p: callers may pass
+        // an empty vector's data(), which can be null, and memcpy(p, ..., 0)
+        // with a null pointer is undefined even though it copies nothing.
+        if (r == 0) return 0;
+        size_t at = advance(skip);
         size_t first = std::min(r, cap_ - at);
         std::memcpy(p, buf_.get() + at, first);
         if (r > first) std::memcpy(p + first, buf_.get(), r - first);
@@ -375,7 +560,7 @@ class ring_buffer {
     void consume(size_t n) noexcept {
         size_t r = std::min(n, size_);
         if (r == 0) return;    // also covers the uninitialised cap_ == 0 case
-        head_ = (head_ + r) % cap_;
+        head_ = advance(r);
         size_ -= r;
     }
 
@@ -400,16 +585,202 @@ class ring_buffer {
     void clear() noexcept { head_ = 0; size_ = 0; }
 
  private:
+    // Wrap head_ + n into [0, cap_) without a division. Precondition:
+    // head_ < cap_, n <= cap_, so the sum is below 2*cap_ and one conditional
+    // subtraction is enough. initialised ring only: callers with a possible
+    // cap_ == 0 check it before arriving here.
+    size_t advance(size_t n) const noexcept {
+        const size_t pos = head_ + n;
+        return pos >= cap_ ? pos - cap_ : pos;
+    }
+
     // Offset of the write end. Defined as 0 for the uninitialised ring; every
     // public method checks cap_ == 0 before it gets here.
     size_t write_tail() const noexcept {
-        return cap_ == 0 ? 0 : (head_ + size_) % cap_;
+        return cap_ == 0 ? 0 : advance(size_);
     }
 
     std::unique_ptr<uint8_t[]> buf_;
     size_t cap_  = 0;
     size_t head_ = 0;
     size_t size_ = 0;
+};
+
+// ==================== Buffer pool ====================
+// One pool per reactor per buffer size. All connections on a reactor use the
+// same two capacities, so no size classes are needed. Storage is carved from
+// ~1 MiB, 64-byte-aligned chunks into fixed-size slots; free stacks and chunk
+// links live out of band, so no metadata is ever written into slot pages. The
+// pool is mutex-protected because the last shared_ptr to a connection can be
+// released on a caller thread, not only the owner reactor; the lock is taken
+// only at accept and teardown, never on the read/write path.
+//
+// Retention: a released slot goes back to its chunk. When a chunk has no live
+// slots and the pool holds more than keep slots, the whole chunk is returned
+// to the allocator, so a burst's peak memory is not pinned forever. keep is a
+// slot budget rounded down to whole chunks; 0 means one whole chunk. That
+// bounds retention by chunk size instead of pinning 256 slots of a 64KB
+// buffer. free_count() reports slots still held and can transiently exceed
+// keep while chunks with live slots have holes.
+class buffer_pool {
+ public:
+    buffer_pool() noexcept = default;
+    ~buffer_pool() { clear(); }
+    buffer_pool(const buffer_pool&) = delete;
+    buffer_pool& operator=(const buffer_pool&) = delete;
+
+    void init(size_t cap, size_t keep = 0) noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        release_all_locked();
+        // 64-byte stride keeps adjacent connections off each other's cache
+        // lines; a buffer larger than the target gets one slot per chunk.
+        const size_t max_slot = static_cast<size_t>(-1) - (kSlotAlign - 1);
+        slot_stride_ = cap > max_slot
+            ? cap
+            : (cap + kSlotAlign - 1) & ~(kSlotAlign - 1);
+        if (slot_stride_ == 0) slot_stride_ = kSlotAlign;
+        size_t slots = kChunkTarget / slot_stride_;
+        if (slots == 0) slots = 1;
+        if (slots > UINT32_MAX) slots = UINT32_MAX;
+        slots_per_chunk_ = slots;
+        chunk_bytes_ = slots_per_chunk_ * slot_stride_;
+        keep_ = keep == 0 ? slots_per_chunk_ : keep;
+    }
+
+    uint8_t* acquire() {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!partial_) add_chunk_locked();  // may throw; caller handles it
+        slab_chunk* ch = partial_;
+        uint32_t idx = 0;
+        if (ch->free_n > 0) {
+            idx = ch->free_idx[--ch->free_n];
+        } else {
+            idx = ch->next_new++;
+        }
+        if (ch->free_n == 0 && ch->next_new == ch->slots)
+            unlink_partial(ch);
+        free_count_.fetch_sub(1, std::memory_order_relaxed);
+        return ch->base + static_cast<size_t>(idx) * slot_stride_;
+    }
+
+    void release(uint8_t* p) noexcept {
+        if (!p) return;
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = chunks_.upper_bound(reinterpret_cast<uintptr_t>(p));
+        if (it == chunks_.begin()) return;  // acquire() is the only source
+        --it;
+        slab_chunk* ch = it->second;
+        const uintptr_t off =
+            reinterpret_cast<uintptr_t>(p) -
+            reinterpret_cast<uintptr_t>(ch->base);
+        if (off >= chunk_bytes_) return;
+        const uintptr_t idx = off / slot_stride_;
+        if (idx * slot_stride_ != off) return;
+        if (ch->free_n >= ch->slots) return;  // defensive double-release guard
+        if (ch->free_n == 0 && ch->next_new == ch->slots)
+            link_partial(ch);
+        ch->free_idx[ch->free_n++] = static_cast<uint32_t>(idx);
+        free_count_.fetch_add(1, std::memory_order_relaxed);
+        // No live slot left in this chunk: reclaim it once the pool already
+        // has its keep quota, so a closed burst does not pin its chunks.
+        if (ch->free_n == ch->next_new &&
+            free_count_.load(std::memory_order_relaxed) > keep_) {
+            free_chunk(ch);
+        }
+    }
+
+    void clear() noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        release_all_locked();
+    }
+
+    size_t free_count() const noexcept {
+        return free_count_.load(std::memory_order_relaxed);
+    }
+
+ private:
+    static constexpr size_t kSlotAlign = 64;
+    static constexpr size_t kChunkTarget = 1u << 20;
+
+    struct slab_chunk {
+        uint8_t*    base = nullptr;
+        uint32_t*   free_idx = nullptr;  // returned slot indices, out of band
+        uint32_t    slots = 0;
+        uint32_t    next_new = 0;        // slots [0, next_new) were issued
+        uint32_t    free_n = 0;          // entries currently in free_idx
+        slab_chunk* prev = nullptr;
+        slab_chunk* next = nullptr;
+    };
+
+    void link_partial(slab_chunk* ch) noexcept {
+        ch->prev = nullptr;
+        ch->next = partial_;
+        if (partial_) partial_->prev = ch;
+        partial_ = ch;
+    }
+
+    void unlink_partial(slab_chunk* ch) noexcept {
+        if (ch->prev) ch->prev->next = ch->next;
+        else partial_ = ch->next;
+        if (ch->next) ch->next->prev = ch->prev;
+        ch->prev = ch->next = nullptr;
+    }
+
+    // Slot storage stays uninitialised (no touch on accept): a connection
+    // reads only bytes it wrote after attach(), like the old new[] blocks.
+    void add_chunk_locked() {
+        const uint32_t slots = static_cast<uint32_t>(slots_per_chunk_);
+        uint8_t* base = static_cast<uint8_t*>(
+            std::aligned_alloc(kSlotAlign, chunk_bytes_));
+        if (!base) throw std::bad_alloc();
+        std::unique_ptr<uint32_t[]> free_idx;
+        std::unique_ptr<slab_chunk> ch;
+        try {
+            free_idx.reset(new uint32_t[slots]);
+            ch.reset(new slab_chunk());
+            ch->base = base;
+            ch->free_idx = free_idx.get();
+            ch->slots = slots;
+            chunks_.emplace(reinterpret_cast<uintptr_t>(base), ch.get());
+        } catch (...) {
+            std::free(base);
+            throw;
+        }
+        free_idx.release();
+        slab_chunk* fresh = ch.release();
+        link_partial(fresh);
+        free_count_.fetch_add(slots, std::memory_order_relaxed);
+    }
+
+    void free_chunk(slab_chunk* ch) noexcept {
+        unlink_partial(ch);
+        chunks_.erase(reinterpret_cast<uintptr_t>(ch->base));
+        free_count_.fetch_sub(ch->slots, std::memory_order_relaxed);
+        std::free(ch->base);
+        delete[] ch->free_idx;
+        delete ch;
+    }
+
+    void release_all_locked() noexcept {
+        for (auto& kv : chunks_) {
+            std::free(kv.second->base);
+            delete[] kv.second->free_idx;
+            delete kv.second;
+        }
+        chunks_.clear();
+        partial_ = nullptr;
+        free_count_.store(0, std::memory_order_relaxed);
+    }
+
+    std::mutex                       mu_;
+    std::map<uintptr_t, slab_chunk*> chunks_;
+    slab_chunk*                      partial_ = nullptr;
+    std::atomic<size_t>              free_count_{0};
+    size_t                           keep_ = 1;
+    size_t                           slot_stride_ = kSlotAlign;
+    size_t                           slots_per_chunk_ =
+        kChunkTarget / kSlotAlign;
+    size_t                           chunk_bytes_ = kChunkTarget;
 };
 
 // ==================== Latency histograms (opt-in) ====================
@@ -559,8 +930,8 @@ struct server_stats {
     std::atomic<uint64_t> bytes_dropped{0};
     // forced disconnects (RST), not a graceful close
     std::atomic<uint64_t> aborted{0};
-    // frames dropped because a close was already in progress: the peer gets the
-    // orderly FIN, not an answer to these.
+    // PING frames dropped because a close was already in progress: the peer
+    // gets the orderly FIN, not a PONG.
     std::atomic<uint64_t> frames_dropped_on_close{0};
     // The stream could not be framed: a bad magic or an over-length frame. The
     // remedy is the same for both, which is why they share a counter -- look at
@@ -573,6 +944,15 @@ struct server_stats {
     // version was not, so the operator looks in a different place.
     std::atomic<uint64_t> unknown_frame_types{0};
     std::atomic<uint64_t> idle_timeouts{0};
+    // Deadline-sweep slices run, and the most connections any one slice
+    // visited. The second is a work-division figure, not a stall bound: with
+    // slicing active it sits at the per-slice cap however many connections
+    // there are, but a slice also performs the closes it selected, so a
+    // near-cap reading says nothing about how late a deadline fired. A value
+    // near the connection count means the tick had no slots to divide the
+    // cycle in (e.g. tick_ms=1), or the per-slice raise hit its cap.
+    std::atomic<uint64_t> sweep_slices{0};
+    std::atomic<uint64_t> sweep_slice_max{0};
     // A partial frame did not complete within frame_assembly_timeout_ms. Unlike
     // idle_timeouts, this fires while bytes are still arriving.
     std::atomic<uint64_t> frame_assembly_timeouts{0};
@@ -628,11 +1008,13 @@ struct server_stats {
     // this doubles as a probe for whether the reactor is spinning on one FIN:
     // across a parked drain it should barely move.
     std::atomic<uint64_t> eof_reads{0};
-    // close_connection() sent, then refused by the queue. The request is not
-    // lost: close_wanted hands it to do_tick's sweep, which closes the
-    // connection within one tick. The counter remains because a refused
-    // hand-off is still a queue-pressure signal, and it is observable where a
-    // delayed close is not.
+    // close_connection() sent, then refused either by a full queue or by a
+    // reactor/server that has stopped accepting. A full queue is recoverable:
+    // close_wanted hands the request to do_tick's sweep, which closes the
+    // connection within one tick. A lifecycle refusal returns false and is
+    // closed by shutdown cleanup instead. The counter remains because a
+    // refused hand-off is still a queue-pressure signal, and it is observable
+    // where a delayed close is not.
     std::atomic<uint64_t> close_requests_dropped{0};
     // Read-side backpressure engaged: pending output crossed the high
     // watermark and EPOLLIN was dropped. Counts transitions, not bytes.
@@ -721,29 +1103,32 @@ struct ip_admission {
 };
 
 // One reservation follows a socket from the accept queue through connection
-// lifetime. Every failure/discard path releases it through the same destructor.
+// lifetime. It is move-only and lives inline in the handoff task and then the
+// connection, so admission costs no heap allocation; every failure/discard path
+// releases through reset() or the destructor, exactly once.
 // The RMWs are relaxed, same policy as every other gauge: RMW cannot lose an
 // update, nothing non-atomic is published through the count, and the accept
 // loop's cap check is advisory by nature (the load races the reservation by
 // definition). The ++/-- operator forms would quietly mean seq_cst.
 struct admission_ticket {
-    std::atomic<size_t>& count;
-    std::atomic<size_t>& bytes;
-    size_t               reserved;
+    std::atomic<size_t>* count = nullptr;
+    std::atomic<size_t>* bytes = nullptr;
+    size_t               reserved = 0;
     std::shared_ptr<ip_admission> ip_table;
     std::string          ip_key;
     bool                 ip_held = false;
 
+    admission_ticket() noexcept = default;
     // May allocate (the key copy); the caller is the accept loop's try block.
     admission_ticket(std::atomic<size_t>& value,
                      std::atomic<size_t>& byte_gauge,
                      size_t byte_reservation,
                      std::shared_ptr<ip_admission> table = {},
                      std::string key = {})
-        : count(value), bytes(byte_gauge), reserved(byte_reservation),
+        : count(&value), bytes(&byte_gauge), reserved(byte_reservation),
           ip_table(std::move(table)), ip_key(std::move(key)) {
-        count.fetch_add(1, std::memory_order_relaxed);
-        bytes.fetch_add(reserved, std::memory_order_relaxed);
+        count->fetch_add(1, std::memory_order_relaxed);
+        bytes->fetch_add(reserved, std::memory_order_relaxed);
     }
     // Takes the per-IP slot, if one is configured. Called after construction;
     // false means the cap is reached and no slot was taken.
@@ -755,13 +1140,47 @@ struct admission_ticket {
     }
     admission_ticket(const admission_ticket&) = delete;
     admission_ticket& operator=(const admission_ticket&) = delete;
-    admission_ticket(admission_ticket&&) = delete;
-    admission_ticket& operator=(admission_ticket&&) = delete;
-    ~admission_ticket() {
-        count.fetch_sub(1, std::memory_order_relaxed);
-        bytes.fetch_sub(reserved, std::memory_order_relaxed);
-        if (ip_table && ip_held) ip_table->release(ip_key);
+    admission_ticket(admission_ticket&& o) noexcept
+        : count(o.count), bytes(o.bytes), reserved(o.reserved),
+          ip_table(std::move(o.ip_table)), ip_key(std::move(o.ip_key)),
+          ip_held(o.ip_held) {
+        o.count = nullptr;
+        o.bytes = nullptr;
+        o.reserved = 0;
+        o.ip_held = false;
     }
+    admission_ticket& operator=(admission_ticket&& o) noexcept {
+        if (this != &o) {
+            reset();
+            count = o.count;
+            bytes = o.bytes;
+            reserved = o.reserved;
+            ip_table = std::move(o.ip_table);
+            ip_key = std::move(o.ip_key);
+            ip_held = o.ip_held;
+            o.count = nullptr;
+            o.bytes = nullptr;
+            o.reserved = 0;
+            o.ip_held = false;
+        }
+        return *this;
+    }
+    void reset() noexcept {
+        if (count) {
+            count->fetch_sub(1, std::memory_order_relaxed);
+            count = nullptr;
+        }
+        if (bytes) {
+            bytes->fetch_sub(reserved, std::memory_order_relaxed);
+            bytes = nullptr;
+        }
+        if (ip_table && ip_held) ip_table->release(ip_key);
+        reserved = 0;
+        ip_held = false;
+        ip_table.reset();
+        ip_key.clear();
+    }
+    ~admission_ticket() { reset(); }
 };
 
 // How far a drain got. These used to be 0 / 1 / -1 with two different outcomes
@@ -2441,12 +2860,16 @@ inline bool is_done(const conn_state& s) noexcept {
     const conn_phase p = s.phase();
     return p == conn_phase::fin_sent || p == conn_phase::closed;
 }
-// Whether read-side backpressure may act: not once a close is parked, and not
-// inside a serving round.
+// Whether read-side backpressure may act: only while the read side is still
+// active. A paused connection has nothing left to pause, and an eof connection
+// has no pause transition in the generated table -- pretending it does makes
+// pause_read() silently fail while the caller returns as if it succeeded.
+// Not once a close is parked either, and not inside a serving round.
 inline bool backpressure_applies(const conn_state& s) noexcept {
     const conn_phase p = s.phase();
-    const bool may_pause = p == conn_phase::open ||
-                           p == conn_phase::draining;
+    const bool may_pause = (p == conn_phase::open ||
+                            p == conn_phase::draining) &&
+                           s.read() == read_mode::active;
     return may_pause && !s.in_round();
 }
 // Whether a state carries the stamp payload.
@@ -2523,11 +2946,12 @@ inline bool on_set_write(conn_state& s, bool armed) noexcept {
     return s.id != before;
 }
 
-// The epoll interest set this state asks for. The only place it is derived.
+// The I/O readiness interest set this state asks for. The only place it is
+// derived.
 inline uint32_t interest(const conn_state& s) noexcept {
     uint32_t ev = 0;
-    if (s.read() == read_mode::active) ev |= EPOLLIN;
-    if (s.write_armed()) ev |= EPOLLOUT;
+    if (s.read() == read_mode::active) ev |= io_read;
+    if (s.write_armed()) ev |= io_write;
     return ev;
 }
 
@@ -2677,11 +3101,14 @@ class conn_machine {
     // instead of overtaking it. Counted before the queue attempt, not after it:
     // a handler already running on the owner thread could otherwise pass the
     // fast-path check in that window and write ahead of a close that was
-    // already queued (R9-4). The count is never given back: a request the
-    // queue refused is still honoured (see post_close_wanted), so the
-    // connection is closing from then on either way.
-    void note_close_request() noexcept {
-        close_requests_.fetch_add(1, std::memory_order_release);
+    // already queued (R9-4). Returns true only for the first request: repeated
+    // close_connection() must not queue a second close_task. The count is never
+    // given back: a request the queue refused is still honoured -- by
+    // post_close_wanted's tick sweep for a full queue, or by shutdown's cleanup
+    // when the reactor or server has stopped accepting -- so the connection is
+    // closing from then on either way.
+    bool note_close_request() noexcept {
+        return close_requests_.fetch_add(1, std::memory_order_release) == 0;
     }
     bool close_request_pending() const noexcept {
         return close_requests_.load(std::memory_order_acquire) != 0;
@@ -2695,6 +3122,9 @@ class conn_machine {
     bool take_close_wanted() noexcept {
         return close_wanted_.load(std::memory_order_acquire) &&
                close_wanted_.exchange(false, std::memory_order_acq_rel);
+    }
+    bool close_wanted_pending() const noexcept {
+        return close_wanted_.load(std::memory_order_acquire);
     }
 
     // ---- reactor thread only ----
@@ -2806,6 +3236,12 @@ class conn_machine {
 };
 
 // ==================== Connection ====================
+struct connection;
+
+namespace detail {
+void release_connection_buffers(connection* c) noexcept;
+}
+
 struct connection {
     uint64_t    id    = 0;
     int         fd    = -1;
@@ -2892,11 +3328,22 @@ struct connection {
     std::atomic<size_t> pending_bytes{0};
     // Worker-owned continuation after a parsing budget.
     bool read_pending = false;
+    // The readiness mask the backend currently holds for this fd (io_read |
+    // io_write subset), tracked so apply_interest() can skip a backend MOD that
+    // would change nothing. Written only where this reactor updates the
+    // backend for the fd: the ADD at accept and apply_interest().
+    // Reactor-thread-only.
+    uint32_t registered_events = 0;
     connection* read_next = nullptr;
     connection* read_prev = nullptr;
-    std::shared_ptr<admission_ticket> admission;
+    admission_ticket admission;
 
     ~connection() noexcept {
+        // Return pooled ring storage before the ring_buffer members run their
+        // own destructors. detach() leaves them empty, so nothing is freed
+        // twice. The pool accepts returns from any thread: the last shared_ptr
+        // can be dropped by a caller thread.
+        detail::release_connection_buffers(this);
         // Backstop: close at most once. The normal path already leaves fd at
         // -1.
         if (fd >= 0) {
@@ -2972,17 +3419,278 @@ struct closed_conn {
     std::shared_ptr<connection> conn;
     uint64_t              id     = 0;
     std::string           peer;
-    std::string           reason;
+    const char*           reason = "";
+};
+
+// ==================== Connection table ====================
+// One reactor's live connections plus a one-bit-per-bucket index of where they
+// are. The map is pre-sized for max_connections, so a reactor configured for
+// far more connections than it holds must not walk every empty bucket: the
+// sweep asks for the next populated bucket instead. Keeping the index here, on
+// insert and erase, is the point -- the invariant lives in one class rather
+// than at every map call site. A rehash moves every bucket and invalidates the
+// index; the sweep's ensure() rebuilds it, and a failed rebuild leaves it
+// unusable so the sweep falls back to scanning bucket by bucket.
+class conn_table {
+ public:
+    using map_type = std::unordered_map<uint64_t, std::shared_ptr<connection>>;
+    using iterator = map_type::iterator;
+    using local_iterator = map_type::local_iterator;
+
+    void reserve(size_t n) {
+        map_.reserve(n);
+        ensure();
+    }
+
+    // Copies the shared_ptr, like the map assignment this replaces, and may
+    // throw on allocation; the accept path already owns the rollback.
+    void insert(uint64_t id, const std::shared_ptr<connection>& c) {
+        const size_t buckets = map_.bucket_count();
+        map_[id] = c;
+        if (map_.bucket_count() != buckets)
+            invalidate();  // a rehash moved every bucket
+        else
+            mark(id);
+    }
+
+    iterator find(uint64_t id) noexcept { return map_.find(id); }
+    iterator begin() noexcept { return map_.begin(); }
+    iterator end() noexcept { return map_.end(); }
+    size_t size() const noexcept { return map_.size(); }
+    bool empty() const noexcept { return map_.empty(); }
+    size_t bucket_count() const noexcept { return map_.bucket_count(); }
+
+    void clear() noexcept {
+        map_.clear();
+        invalidate();
+    }
+
+    void erase(uint64_t id) noexcept {
+        const iterator it = map_.find(id);
+        if (it == map_.end()) return;
+        const size_t b = map_.bucket(id);
+        map_.erase(it);
+        prune(b);
+    }
+
+    // Teardown keeps the value alive after the entry is gone: the close
+    // callback runs on a stack that no longer holds the map.
+    std::shared_ptr<connection> take(uint64_t id) noexcept {
+        const iterator it = map_.find(id);
+        if (it == map_.end()) return {};
+        const size_t b = map_.bucket(id);
+        std::shared_ptr<connection> keep = std::move(it->second);
+        map_.erase(it);
+        prune(b);
+        return keep;
+    }
+
+    // ---- sweep side ----
+    void ensure() noexcept {
+        if (covered_ != map_.bucket_count()) rebuild();
+    }
+    bool usable() const noexcept {
+        return !bits_.empty() && covered_ == map_.bucket_count();
+    }
+    // The first populated bucket at or after `bucket`, or bucket_count() when
+    // there is none. Stale bits found on the way are cleared. The caller checks
+    // usable() first; without it this returns `bucket` unchanged.
+    size_t next_used(size_t bucket) noexcept {
+        if (!usable() || bucket >= covered_) return bucket;
+        size_t wi = bucket >> 6;
+        uint64_t word = bits_[wi] & (~uint64_t{0} << (bucket & 63));
+        for (;;) {
+            while (word != 0) {
+                const size_t found =
+                    wi * 64 + static_cast<size_t>(__builtin_ctzll(word));
+                if (found >= covered_) return covered_;
+                if (map_.begin(found) != map_.end(found)) return found;
+                bits_[wi] &= ~(uint64_t{1} << (found & 63));
+                word &= word - 1;  // this bit was stale; keep scanning
+            }
+            if (++wi >= bits_.size()) return covered_;
+            word = bits_[wi];
+        }
+    }
+    local_iterator bucket_begin(size_t b) noexcept { return map_.begin(b); }
+    local_iterator bucket_end(size_t b) noexcept { return map_.end(b); }
+
+ private:
+    void invalidate() noexcept {
+        bits_.clear();
+        covered_ = 0;
+    }
+
+    void rebuild() noexcept {
+        try {
+            const size_t buckets = map_.bucket_count();
+            std::vector<uint64_t> fresh((buckets + 63) / 64, 0);
+            for (const auto& kv : map_) {
+                const size_t b = map_.bucket(kv.first);
+                if (b < buckets) fresh[b >> 6] |= uint64_t{1} << (b & 63);
+            }
+            bits_.swap(fresh);
+            covered_ = buckets;
+        } catch (...) {
+            invalidate();
+        }
+    }
+
+    void mark(uint64_t id) noexcept {
+        if (!usable()) return;
+        const size_t b = map_.bucket(id);
+        if (b < covered_)
+            bits_[b >> 6] |= uint64_t{1} << (b & 63);
+    }
+
+    void prune(size_t b) noexcept {
+        if (!usable() || b >= covered_) return;
+        if (map_.begin(b) == map_.end(b))
+            bits_[b >> 6] &= ~(uint64_t{1} << (b & 63));
+    }
+
+    map_type map_;
+    std::vector<uint64_t> bits_;  // one bit per bucket
+    size_t covered_ = 0;          // bucket_count bits_ was built for
+};
+
+// ==================== Sweep cursor ====================
+// One reactor's position in a sliced deadline-sweep cycle. A cycle visits
+// every live connection once per tick_ms; the cursor owns where the cycle is,
+// how it divides the period, when the next slice is due, and both ways to
+// walk the table (the bucket index, and the bounded bucket scan used when the
+// index is unusable). The table owns the storage and the index.
+//
+// A slice stops only at a bucket boundary. That is the finest checkpoint that
+// survives between slices: the connections a slice selects are closed before
+// the next slice runs, so no iterator into the table may outlive its slice.
+// The overshoot is therefore one bucket's chain, not one slice's worth.
+class sweep_cursor {
+ public:
+    sweep_cursor(conn_table& table, int tick_ms) noexcept
+        : table_(table), tick_ms_(tick_ms) {}
+
+    // The first slice is due one tick from here, matching the period the
+    // loop's epoll_wait timeout is computed against.
+    void begin(int64_t now) noexcept { next_due_ms_ = now + tick_ms_; }
+
+    int64_t next_due_ms() const noexcept { return next_due_ms_; }
+
+    // Runs the next due slice, calling visit(const shared_ptr<connection>&)
+    // for each connection it walks. The visitor must not insert or erase:
+    // effects run after the slice, never under it. A template, so the walk
+    // adds no indirection and a test can pass a lambda.
+    template <class F>
+    void advance(int64_t now, F&& visit) {
+        if (buckets_ == 0 || table_.bucket_count() != buckets_) {
+            table_.ensure();
+            buckets_ = table_.bucket_count();
+            cycle_start_ms_ = now;
+            next_bucket_ = 0;
+            slice_ = 0;
+            // Slices are spaced across the period by integer milliseconds:
+            // the clock and the epoll_wait timeout have 1 ms grain, so the
+            // tick offers `slots` millisecond slots. A slice visits at least
+            // k_slice connections, more when there are more connections than
+            // slots. Smaller slices would not be spaced out but run back to
+            // back, a burst of non-blocking iterations that defeats the
+            // point. The raise is capped at k_slice_max so tick_ms=1 cannot
+            // turn one slice into a full-table scan. When the cap binds the
+            // cycle needs more slices than slots; plan all of them so
+            // tick_ms>1 spreads them across its millisecond slots instead of
+            // clamping the count and making the remainder due at the tick
+            // boundary in one burst. With tick_ms=1 there is one slot, so all
+            // slices share it and the catch-up budget bounds each loop
+            // iteration.
+            const size_t slots =
+                static_cast<size_t>(tick_ms_ > 1 ? tick_ms_ : 1);
+            const size_t size = table_.size();
+            per_slice_ = std::min<size_t>(
+                k_slice_max,
+                std::max<size_t>(k_slice, (size + slots - 1) / slots));
+            slices_ = std::max<size_t>(
+                1, (size + per_slice_ - 1) / per_slice_);
+        }
+
+        const size_t first = next_bucket_;
+        size_t bucket = first;
+        size_t visited = 0;
+        const bool indexed = table_.usable();
+        while (bucket < buckets_ && visited < per_slice_ &&
+               (indexed || bucket - first < k_scan_buckets)) {
+            if (indexed) bucket = table_.next_used(bucket);
+            if (bucket >= buckets_) break;
+            for (auto it = table_.bucket_begin(bucket);
+                 it != table_.bucket_end(bucket); ++it) {
+                ++visited;
+                visit(it->second);
+            }
+            ++bucket;
+        }
+
+        next_bucket_ = bucket;
+        ++slice_;
+        if (bucket >= buckets_) {  // the cycle is complete
+            buckets_ = 0;
+            next_due_ms_ = cycle_start_ms_ + tick_ms_;
+        } else {
+            // Spaced across the period. When the per-slice cap binds the
+            // cycle plans more slices than tick_ms slots; quantizing the due
+            // times to milliseconds puts a bounded group of slices in each
+            // millisecond rather than making the remainder due at the tick
+            // boundary. A cycle that walks more slices than planned (the
+            // scan fallback can stop a slice early) clamps the extra slices
+            // to the tick boundary, and if any work does not fit it overruns
+            // into later loop iterations rather than stalling here.
+            next_due_ms_ = std::min<int64_t>(
+                cycle_start_ms_ +
+                    static_cast<int64_t>(slice_) * tick_ms_ /
+                        static_cast<int64_t>(slices_),
+                cycle_start_ms_ + tick_ms_);
+        }
+    }
+
+ private:
+    // A slice ends once it has visited this many connections (~0.3 us each
+    // of classification, so the walk itself is tens of microseconds). The
+    // figure is a floor: advance() raises it when the tick has too few 1 ms
+    // slots to space that many slices, up to k_slice_max. The closes a slice
+    // then performs are additional: when many deadlines expire together a
+    // slice costs far more than its walk. Slices are cut by what they visit,
+    // not by a range of buckets: the index jumps to the next populated
+    // bucket, so empty space in a pre-sized table does not multiply the
+    // slice count.
+    static constexpr size_t k_slice = 128;
+    // The raise is capped so one slice cannot walk the whole table when the
+    // tick leaves no slots to space slices in (tick_ms=1). A cap-bound cycle
+    // plans ceil(size / k_slice_max) slices; when that exceeds tick_ms the
+    // slices share the millisecond slots, and at tick_ms=1 the catch-up
+    // budget bounds each loop iteration. A bounded slice beats a full scan.
+    static constexpr size_t k_slice_max = 1024;
+    // Fallback bound only, used when the bucket index is unusable (its
+    // allocation failed or its bucket count no longer matches the map). With
+    // the index, a slice jumps to the next populated bucket instead.
+    static constexpr size_t k_scan_buckets = 16384;
+
+    conn_table& table_;
+    const int tick_ms_;
+    size_t buckets_ = 0;         // bucket_count at cycle start; 0 = idle
+    size_t next_bucket_ = 0;     // first bucket the next slice visits
+    size_t slices_ = 1;          // slices this cycle is divided into
+    size_t slice_ = 0;           // slices already run
+    int64_t cycle_start_ms_ = 0;
+    int64_t next_due_ms_ = 0;    // when the next slice is due
+    size_t per_slice_ = 128;     // connections per slice, fixed per cycle
 };
 
 // ==================== Tick sweep classification ====================
-// Which bucket of do_tick's walk a connection belongs in. The five buckets used
-// to exist only as five push_back + continue pairs inside the walk, which made
-// their priority the statement order -- readable once and testable only through
-// a live reactor and a clock. Naming the outcome puts that order in one place
-// that a test can call with a connection it built itself and no sockets at
-// all; no suite does so today, so this stays a pure, directly callable seam
-// rather than a claim that one exercises it.
+// Which bucket of the sweep's walk a connection belongs in. The five buckets
+// used to exist only as five push_back + continue pairs inside the walk, which
+// made their priority the statement order -- readable once and testable only
+// through a live reactor and a clock. Naming the outcome puts that order in
+// one place that a test can call with a connection it built itself and no
+// sockets at all; no suite does so today, so this stays a pure, directly
+// callable seam rather than a claim that one exercises it.
 namespace detail {
 
 enum class sweep_action {
@@ -2994,11 +3702,11 @@ enum class sweep_action {
     stalled,    // bytes arriving, frame never completing -> forced
 };
 
-// One tick's worth of inputs, so the classifier never reads the clock or the
+// One slice's worth of inputs, so the classifier never reads the clock or the
 // live config: those are read once, at the top of do_tick, and shared by the
-// whole walk -- two connections cannot disagree about which tick it is.
+// whole slice -- two connections cannot disagree about which instant it is.
 struct sweep_ctx {
-    int64_t now           = 0;  // ms, one clock read per tick
+    int64_t now           = 0;  // ms, one clock read per slice
     int64_t cutoff        = 0;  // now - idle_timeout_ms
     int64_t linger        = 0;  // close_linger_ms
     int64_t frame_timeout = 0;  // resolved_frame_assembly_timeout_ms
@@ -3064,8 +3772,8 @@ inline sweep_action classify_sweep(const connection& c,
 class sub_reactor {
     friend class multi_reactor_server;
  public:
-    sub_reactor(int idx, multi_reactor_server* server) noexcept
-        : idx_(idx), server_(server) {}
+    sub_reactor(int idx, multi_reactor_server* server, int tick_ms) noexcept
+        : idx_(idx), server_(server), sweep_(conns_, tick_ms) {}
     ~sub_reactor() noexcept { stop(); }
 
     sub_reactor(const sub_reactor&) = delete;
@@ -3074,14 +3782,17 @@ class sub_reactor {
     bool start() noexcept;
     void stop()  noexcept;
 
-    // Submit through the server's lifetime barrier. New-connection submission
-    // always consumes its fd_guard; failed sends require a byte-reservation
-    // rollback.
-    bool submit_new_connection(fd_guard fd, std::string peer, uint64_t id,
-                               std::shared_ptr<admission_ticket> admission)
-        noexcept;
+    // Submit through the server's lifetime barrier. A refused send requires a
+    // byte-reservation rollback by the caller.
     bool submit_send(uint64_t id, std::vector<uint8_t> frame) noexcept;
     bool submit_close(uint64_t id) noexcept;
+    // False once this reactor's loop has left or start() failed; submissions
+    // are refused from then on. close_connection() uses it to tell a full
+    // queue (recoverable by the tick sweep) from a reactor that will never run
+    // do_tick again.
+    bool accepting() const noexcept {
+        return running_.load(std::memory_order_acquire);
+    }
 
     // The reactor thread this call is running on, if any. send_to() uses it for
     // the owner-thread fast path; application and accept threads see null.
@@ -3099,6 +3810,11 @@ class sub_reactor {
 
     int idx() const noexcept { return idx_; }
 
+    // Buffer-pool returns. Called from connection's destructor, possibly on
+    // a caller thread; buffer_pool takes its own lock.
+    void release_rbuf(uint8_t* p) noexcept { rbuf_pool_.release(p); }
+    void release_wbuf(uint8_t* p) noexcept { wbuf_pool_.release(p); }
+
  private:
     inline static thread_local sub_reactor* current_ = nullptr;
     void loop() noexcept;
@@ -3110,8 +3826,15 @@ class sub_reactor {
     // work at all, which drain_input_then_close() uses to tell "the peer asked
     // for nothing more" from "answers are queued behind us".
     int  handle_read(connection* c) noexcept;
+    // Serve a readable connection and put its replies on the wire before the
+    // reactor moves to the next one (see the definition).
+    void serve_readable(connection* c) noexcept;
     void handle_write(connection* c) noexcept;
-    void parse_frames(connection* c, int& frames_left) noexcept;
+    // Per-frame hot loop: keep its entry 128-byte aligned so the loop layout
+    // does not vary with the rest of the header; the ingest benchmark was
+    // ~10% slower when it straddled a 32/64-byte boundary.
+    __attribute__((aligned(128))) void parse_frames(connection* c,
+                                                   int& frames_left) noexcept;
     // graceful=true: whatever we still owe the peer is delivered before the
     // FIN, and the socket is closed only after the peer's own FIN (or
     // close_linger_ms). Use it whenever the peer is a legitimate counterparty
@@ -3150,6 +3873,7 @@ class sub_reactor {
     struct state_guard {
         explicit state_guard(connection* c) noexcept {
 #ifndef NDEBUG
+            assert(c != nullptr);
             c_ = c;
             check();
 #else
@@ -3164,9 +3888,7 @@ class sub_reactor {
         state_guard(const state_guard&) = delete;
         state_guard& operator=(const state_guard&) = delete;
 #ifndef NDEBUG
-        void check() const noexcept {
-            if (c_) c_->check_invariants();
-        }
+        void check() const noexcept { c_->check_invariants(); }
         connection* c_ = nullptr;
 #endif
     };
@@ -3179,15 +3901,25 @@ class sub_reactor {
     void apply_resume(connection* c, const read_resume& r) noexcept;
     void maybe_resume_read(connection* c) noexcept;
     void do_tick() noexcept;
+    void do_tick_impl();
     drain_outcome drain_wbuf_to_socket(connection* c) noexcept;
     // Typed queue tasks. Sends and closes are inline (no std::function
-    // allocation); a new connection is rare enough to keep behind a unique_ptr,
-    // which also lets its fd_guard stay move-only.
+    // allocation). New connections travel in their own value queue so a burst
+    // can move in under one lock without growing this variant and its send
+    // slots; the trailing stamp is only for the queue-wait histogram.
     struct new_conn_task {
         fd_guard   fd;
         std::string peer;
-        uint64_t  id = 0;
-        std::shared_ptr<admission_ticket> admission;
+        uint64_t   id = 0;
+        int64_t    accepted_at_ms = 0;
+        admission_ticket admission;
+        std::chrono::steady_clock::time_point enqueued_at{};
+
+        new_conn_task() noexcept = default;
+        new_conn_task(new_conn_task&&) noexcept = default;
+        new_conn_task& operator=(new_conn_task&&) noexcept = default;
+        new_conn_task(const new_conn_task&) = delete;
+        new_conn_task& operator=(const new_conn_task&) = delete;
     };
     struct send_task {
         uint64_t id = 0;
@@ -3197,9 +3929,9 @@ class sub_reactor {
     struct finish_peer_closed_task { uint64_t id = 0; };
     struct drain_input_task { uint64_t id = 0; };
     struct park_close_task { uint64_t id = 0; };
-    using queue_task = std::variant<std::unique_ptr<new_conn_task>, send_task,
-                                    close_task, finish_peer_closed_task,
-                                    drain_input_task, park_close_task>;
+    using queue_task = std::variant<send_task, close_task,
+                                    finish_peer_closed_task, drain_input_task,
+                                    park_close_task>;
     // Queue work paired with its enqueue stamp. The stamp is left at its
     // default value when the opt-in histograms are disabled.
     struct timed_task {
@@ -3207,7 +3939,10 @@ class sub_reactor {
         std::chrono::steady_clock::time_point enqueued_at{};
     };
     bool enqueue(queue_task task) noexcept;
-    void handle_task(std::unique_ptr<new_conn_task>& task) noexcept;
+    // Moves up to the free control-task slots out of tasks[0..count) and
+    // returns how many were queued; the caller counts the rest rejected.
+    size_t submit_new_connections(new_conn_task* tasks, size_t count) noexcept;
+    void handle_task(new_conn_task& task) noexcept;
     void handle_task(send_task& task) noexcept;
     void handle_task(close_task& task) noexcept;
     void handle_task(finish_peer_closed_task& task) noexcept;
@@ -3243,6 +3978,21 @@ class sub_reactor {
     void schedule_read(connection* c) noexcept;
     void unschedule_read(connection* c) noexcept;
     connection* read_head_ = nullptr;
+    // The connection whose service window is open: arm_write/disarm_write only
+    // change the machine's write flag for it, and serve_readable() applies the
+    // interest once when the window closes. Null outside a window.
+    connection* defer_interest_ = nullptr;
+
+    // A long event batch can leave several slices due at once. Catch up within
+    // this budget rather than one slice per loop iteration, and cap it rather
+    // than draining the whole backlog: an unbounded catch-up would turn the
+    // lag into exactly the full-scan stall this design removes. The budget
+    // bounds the extra work per iteration, not deadline lateness. When a
+    // slice's close work exceeds it (many deadlines expiring together), or the
+    // event batch between slices is long, a cycle spans several iterations
+    // and a deadline can fire later than one tick. A quiet reactor never
+    // reaches the budget because its next slice is in the future.
+    static constexpr int64_t k_sweep_catchup_ms = 8;
     connection* read_tail_ = nullptr;
 
     // Per-reactor traffic counters, each on its own cache line and published by
@@ -3261,8 +4011,7 @@ class sub_reactor {
     alignas(64) int      idx_;
     multi_reactor_server*  server_;
 
-    int               epoll_fd_ = -1;
-    int               wake_fd_  = -1;
+    io_backend        io_;
     // Worker-owned: false means this reactor accepts no more submissions.
     std::atomic<bool> running_{false};
     // Set once when this reactor's loop died (a throw, or epoll_wait failing).
@@ -3308,6 +4057,8 @@ class sub_reactor {
     std::mutex              pending_mutex_;
     std::vector<timed_task> pending_tasks_;
     std::vector<timed_task> active_tasks_;
+    std::vector<new_conn_task> pending_conns_;
+    std::vector<new_conn_task> active_conns_;
 
     // Deferred close notifications, one entry per closed connection. The four
     // fields used to be four parallel vectors "cleared together so their
@@ -3315,11 +4066,23 @@ class sub_reactor {
     // that can fail here: inserting four things can succeed three times. An
     // entry is now one object, so a partial notification is not representable.
     std::vector<closed_conn> pending_closes_;
+    std::vector<closed_conn> close_batch_;
 
-    std::unordered_map<uint64_t, std::shared_ptr<connection>> conns_;
+    conn_table conns_;
+    sweep_cursor sweep_;
+
+    // Initialised in start() from the server config; fixed for the run.
+    buffer_pool rbuf_pool_;
+    buffer_pool wbuf_pool_;
 
     std::vector<uint8_t> frame_scratch_;
 };
+
+inline void detail::release_connection_buffers(connection* c) noexcept {
+    if (!c || !c->owner) return;
+    c->owner->release_rbuf(c->rbuf.detach());
+    c->owner->release_wbuf(c->wbuf.detach());
+}
 
 // Defined after the class: GCC will not instantiate a member-function template
 // from an in-class initializer. Inline so every translation unit that includes
@@ -3328,6 +4091,38 @@ inline constexpr sub_reactor::dispatch_table sub_reactor::k_task_dispatch = (
     sub_reactor::make_task_dispatch(std::make_index_sequence<
         std::variant_size_v<sub_reactor::queue_task>>{}));
 
+// Accepted sockets inherit these options from the listening socket on Linux.
+// Setting them once on the listener removes five setsockopts from the accept
+// hot path; POSIX leaves option inheritance implementation-defined, so
+// prepare_accept() probes the first admitted socket and falls back to
+// per-connection calls when the socket did not inherit them.
+inline void apply_accept_socket_options(int fd) noexcept {
+    int one = 1;
+    int ka_idle = 30, ka_intvl = 10, ka_cnt = 3;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY,  &one, sizeof(one));
+    setsockopt(fd, SOL_SOCKET,  SO_KEEPALIVE, &one, sizeof(one));
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE,
+               &ka_idle, sizeof(ka_idle));
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL,
+               &ka_intvl, sizeof(ka_intvl));
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT,
+               &ka_cnt, sizeof(ka_cnt));
+}
+
+inline bool accept_socket_options_inherited(int fd) noexcept {
+    auto is = [fd](int level, int opt, int want) noexcept {
+        int value = 0;
+        socklen_t len = sizeof(value);
+        return ::getsockopt(fd, level, opt, &value, &len) == 0 &&
+               value == want;
+    };
+    return is(IPPROTO_TCP, TCP_NODELAY, 1) &&
+           is(SOL_SOCKET, SO_KEEPALIVE, 1) &&
+           is(IPPROTO_TCP, TCP_KEEPIDLE, 30) &&
+           is(IPPROTO_TCP, TCP_KEEPINTVL, 10) &&
+           is(IPPROTO_TCP, TCP_KEEPCNT, 3);
+}
+
 // Builds the connection's display name ("host:service") and the key the per-IP
 // cap uses. A dual-stack listener reports IPv4 peers as ::ffff:a.b.c.d, which
 // is stripped so spelling cannot bypass the cap. IPv6 is keyed by /64: the low
@@ -3335,43 +4130,57 @@ inline constexpr sub_reactor::dispatch_table sub_reactor::k_task_dispatch = (
 // one /64 a fresh slot per connection. A link-local scope suffix ("%eth0")
 // names an interface, not an address, so it is cut before parsing. getnameinfo
 // and allocation failure both leave the "unknown" keys, which the cap then
-// treats as one peer.
+// treats as one peer. A null ip_key skips the per-IP key entirely, which is the
+// default when no cap is configured.
 // Not noexcept on purpose: if resetting the keys after a failed assignment
-// itself throws, admit_accept's catch must see it and reject the connection
+// itself throws, the accept loop's catch must see it and reject the connection
 // rather than have std::terminate take every connection with it.
 inline void peer_strings_from_sockaddr(const struct sockaddr_storage& ss,
                                        socklen_t slen, std::string* peer,
                                        std::string* ip_key) {
     char hbuf[NI_MAXHOST], sbuf[NI_MAXSERV];
     *peer = "unknown";
-    *ip_key = "unknown";
-    if (::getnameinfo(reinterpret_cast<const struct sockaddr*>(&ss), slen,
-                      hbuf, sizeof(hbuf), sbuf, sizeof(sbuf),
-                      NI_NUMERICHOST | NI_NUMERICSERV) != 0)
+    if (ip_key) *ip_key = "unknown";
+    if (ss.ss_family == AF_INET &&
+        slen >= static_cast<socklen_t>(sizeof(struct sockaddr_in))) {
+        // The common case is a plain IPv4 peer; formatting it directly skips
+        // getnameinfo's generic NSS path. Other families keep getnameinfo so
+        // mapped IPv4, IPv6 scopes and /64 masking behave exactly as before.
+        const auto* sin = reinterpret_cast<const struct sockaddr_in*>(&ss);
+        if (!::inet_ntop(AF_INET, &sin->sin_addr, hbuf, sizeof(hbuf)))
+            return;
+        std::snprintf(sbuf, sizeof(sbuf), "%u",
+                      static_cast<unsigned>(ntohs(sin->sin_port)));
+    } else if (::getnameinfo(reinterpret_cast<const struct sockaddr*>(&ss),
+                             slen, hbuf, sizeof(hbuf), sbuf, sizeof(sbuf),
+                             NI_NUMERICHOST | NI_NUMERICSERV) != 0) {
         return;
+    }
     try {
-        ip_key->assign(hbuf);
-        static constexpr char k_mapped[] = "::ffff:";
-        if (ip_key->size() > sizeof(k_mapped) - 1 &&
-            ip_key->compare(0, sizeof(k_mapped) - 1, k_mapped) == 0 &&
-            ip_key->find('.', sizeof(k_mapped) - 1) != std::string::npos) {
-            ip_key->erase(0, sizeof(k_mapped) - 1);
-        }
-        if (ip_key->find(':') != std::string::npos) {
-            char v6[INET6_ADDRSTRLEN];
-            const std::string::size_type pct = ip_key->find('%');
-            const std::string::size_type v6len =
-                pct == std::string::npos ? ip_key->size() : pct;
-            struct in6_addr a6{};
-            if (v6len < sizeof v6) {
-                std::memcpy(v6, ip_key->data(), v6len);
-                v6[v6len] = '\0';
-                if (::inet_pton(AF_INET6, v6, &a6) == 1) {
-                    std::memset(a6.s6_addr + 8, 0, 8);
-                    char masked[INET6_ADDRSTRLEN];
-                    if (::inet_ntop(AF_INET6, &a6, masked, sizeof masked) !=
-                        nullptr)
-                        ip_key->assign(masked);
+        if (ip_key) {
+            ip_key->assign(hbuf);
+            static constexpr char k_mapped[] = "::ffff:";
+            if (ip_key->size() > sizeof(k_mapped) - 1 &&
+                ip_key->compare(0, sizeof(k_mapped) - 1, k_mapped) == 0 &&
+                ip_key->find('.', sizeof(k_mapped) - 1) != std::string::npos) {
+                ip_key->erase(0, sizeof(k_mapped) - 1);
+            }
+            if (ip_key->find(':') != std::string::npos) {
+                char v6[INET6_ADDRSTRLEN];
+                const std::string::size_type pct = ip_key->find('%');
+                const std::string::size_type v6len =
+                    pct == std::string::npos ? ip_key->size() : pct;
+                struct in6_addr a6{};
+                if (v6len < sizeof v6) {
+                    std::memcpy(v6, ip_key->data(), v6len);
+                    v6[v6len] = '\0';
+                    if (::inet_pton(AF_INET6, v6, &a6) == 1) {
+                        std::memset(a6.s6_addr + 8, 0, 8);
+                        char masked[INET6_ADDRSTRLEN];
+                        if (::inet_ntop(AF_INET6, &a6, masked, sizeof masked) !=
+                            nullptr)
+                            ip_key->assign(masked);
+                    }
                 }
             }
         }
@@ -3380,7 +4189,7 @@ inline void peer_strings_from_sockaddr(const struct sockaddr_storage& ss,
         peer->append(sbuf);
     } catch (...) {
         *peer = "unknown";
-        *ip_key = "unknown";
+        if (ip_key) *ip_key = "unknown";
     }
 }
 
@@ -3510,20 +4319,22 @@ class multi_reactor_server {
         // by putting them in the DATA payload, which keeps the type space a
         // closed set the library can validate.
         bool        allow_unknown_frame_types = false;
-        // Per-connection read buffer, allocated on accept. Must be >=
-        // MAX_FRAME_SIZE (start() refuses otherwise): a frame that does not fit
-        // is closed as incomplete, so a smaller buffer makes a legal maximum
-        // frame undeliverable. The floor is 65544, not the 65536 that "64 KiB"
-        // suggests -- 8 bytes of header sit outside MAX_FRAME_PAYLOAD.
+        // Per-connection read buffer, allocated on accept from a reactor slab
+        // slot. Must be >= MAX_FRAME_SIZE (start() refuses otherwise): a frame
+        // that does not fit is closed as incomplete, so a smaller buffer makes
+        // a legal maximum frame undeliverable. The floor is 65544, not the
+        // 65536 that "64 KiB" suggests -- 8 bytes of header sit outside
+        // MAX_FRAME_PAYLOAD.
         size_t      rbuf_capacity    = MAX_FRAME_SIZE;
-        // One maximum frame, not 256KB. The write buffer is allocated per
-        // accepted connection, so it is most of the per-connection memory cost:
-        // 324.7KB at 256KB, 128.8KB here, with no throughput change in the
-        // ingest benchmark. The default is MAX_FRAME_SIZE rather than a rounded
-        // number: send_to refuses a frame that does not fit, so a smaller
-        // buffer makes a maximum-size reply impossible to write, on an idle
-        // connection, forever. start() still accepts a smaller one on purpose
-        // -- send_results relies on that to exercise the send limits.
+        // One maximum frame, not 256KB. The write buffer is reserved per
+        // accepted connection, so it is most of the per-connection buffer
+        // cost: 324.7KB/conn at 256KB and 128.8KB here (RSS measured before
+        // slab chunking), with no throughput change in the ingest benchmark.
+        // The default is MAX_FRAME_SIZE rather than a rounded number: send_to
+        // refuses a frame that does not fit, so a smaller buffer makes a
+        // maximum-size reply impossible to write, on an idle connection,
+        // forever. start() still accepts a smaller one on purpose --
+        // send_results relies on that to exercise the send limits.
         size_t      wbuf_capacity    = MAX_FRAME_SIZE;
         // Matches the buffer above rather than repeating 256KB: start() clamps
         // this down to wbuf_capacity anyway, so a larger default would only be
@@ -3588,7 +4399,9 @@ class multi_reactor_server {
         // still be admitted just below it.
         size_t resolved_read_high_watermark_bytes() const noexcept {
             if (read_high_watermark_bytes > 0) return read_high_watermark_bytes;
-            const size_t maxp = max_pending_bytes;
+            // start() clamps max_pending_bytes to wbuf_capacity; resolve
+            // against the same effective ceiling callers will actually get.
+            const size_t maxp = std::min(max_pending_bytes, wbuf_capacity);
             size_t high = maxp - maxp / 4;
             if (high == 0) high = maxp;
             return high;
@@ -3655,6 +4468,7 @@ class multi_reactor_server {
         if (callback_server_ == this) {
             std::fprintf(stderr, k_fatal_error);
             std::fflush(stderr);
+            std::abort();
         }
         stop();
     }
@@ -3718,13 +4532,11 @@ class multi_reactor_server {
     // Not safe from a signal handler: it takes accept_fd_mutex_ and writes the
     // wake eventfd.
     void request_stop() noexcept { request_stop_internal(); }
-    // Blocks while is_running() holds, polling every 200ms. That is not the
-    // same as "until stop() was called": the accept thread's failure, or the
-    // failure of the last live reactor, clears the same flag, so returning
-    // means the server is down, not that it was asked to stop. A reactor that
-    // fails while another is alive is quarantined and does not make this
-    // return. Never call it from a callback -- that thread would be waiting
-    // for a condition only its own exit can satisfy, while stop() waits to join
+    // Blocks while is_running() holds, polling every 200ms. It returns once
+    // is_running() is false, including after request_stop() or a fatal
+    // failure; workers may still be finishing cleanup, so call stop() to join
+    // them. Never call it from a callback -- that thread would be waiting for
+    // a condition only its own exit can satisfy, while stop() waits to join
     // it.
     void wait()  noexcept;
 
@@ -3736,11 +4548,12 @@ class multi_reactor_server {
     // True means the close has been accepted: either queued to the owning
     // reactor, or -- when that queue was at its cap -- recorded in close_wanted
     // for do_tick's sweep, which performs the same drain-then-close within one
-    // tick. False means there was nothing to close: no such connection, no
-    // owner to hand it to, or the server is not running. A refused queue
-    // hand-off still counts in close_requests_dropped even though it returns
-    // true, because that counter is what tells an operator the reactor queues
-    // are under pressure.
+    // tick. False means there was nothing this call could close: no such
+    // connection, no owner to hand it to, the server is not running, or the
+    // owning reactor has stopped accepting (shutdown cleanup owns the
+    // connection from then on). A queue-full hand-off counts in
+    // close_requests_dropped even though it returns true; a lifecycle refusal
+    // counts there too, because that counter reports pressure, not lost closes.
     bool       close_connection(uint64_t conn_id) noexcept;
 
     // Runs fn on a handler-pool worker; tasks submitted for one connection run
@@ -3799,6 +4612,8 @@ class multi_reactor_server {
         uint64_t bytes_recv  = 0;
         uint64_t bytes_sent  = 0;
         size_t   connections = 0;
+        size_t   pool_free_rbuf = 0;
+        size_t   pool_free_wbuf = 0;
         int64_t  last_progress_ms = 0;
         bool     dead = false;
         // True while the watchdog considers this reactor stalled: no new
@@ -3812,10 +4627,6 @@ class multi_reactor_server {
     };
     std::vector<reactor_stats_view> reactor_stats() const;
 
-    // sub_reactor internal interface
-    bool   on_connection_opened(uint64_t id,
-                                std::shared_ptr<connection> c) noexcept;
-    void   on_connection_closed(uint64_t id) noexcept;
     // running means: lifecycle reached running AND no fatal failure has been
     // raised. A reactor failure is not fatal while another reactor is alive:
     // the dead reactor is quarantined (no new connections, its connections
@@ -3836,14 +4647,19 @@ class multi_reactor_server {
     bool latency_histograms_enabled() const noexcept {
         return latency_histograms_;
     }
+
+ private:
+    friend class sub_reactor;
+
+    // sub_reactor internal interface
+    bool   on_connection_opened(uint64_t id,
+                                std::shared_ptr<connection> c) noexcept;
+    void   on_connection_closed(uint64_t id) noexcept;
     server_stats&       stats_ref() noexcept { return stats_; }
     message_handler&    msg_handler_ref() noexcept { return msg_handler_; }
     conn_state_handler& state_handler_ref() noexcept {
         return state_handler_;
     }
-
- private:
-    friend class sub_reactor;
 
     // Shared body of the three handler installers. The lifecycle mutex is
     // taken with try_to_lock on purpose: a setter that races start() or stop()
@@ -3910,9 +4726,9 @@ class multi_reactor_server {
     // particular the one owning a connection, found through
     // reactor_stats()[i].connections.
     std::atomic<int> fail_worker_reactor_for_test_{-1};
-    // One-shot: the next accept setup's first epoll registration fails, after
-    // the spare descriptor has been opened. Used to prove a failed start
-    // releases the spare as well as the descriptors start() knows about.
+    // One-shot: the next accept setup's listener registration fails, after the
+    // spare descriptor has been opened. Used to prove a failed start releases
+    // the spare as well as the descriptors start() knows about.
     std::atomic<bool> fail_epoll_add_for_test_{false};
     // One-shot: the next handler-pool start refuses, after the listening
     // socket, the reactors and the accept thread exist. Used to prove the
@@ -4027,16 +4843,30 @@ class multi_reactor_server {
     enum class accept_wait_outcome { events, interrupted, fatal };
     enum class accept_batch_outcome { round_done, round_stopped };
     accept_wait_outcome wait_for_accept_events(
-        struct epoll_event* events, int capacity, int& n) noexcept;
-    bool        drain_accept_events(const struct epoll_event* events,
+        io_event* events, int capacity, int& n) noexcept;
+    bool        drain_accept_events(const io_event* events,
                                     int n) noexcept;
     accept_batch_outcome accept_ready_connections() noexcept;
     bool        open_accept_descriptors() noexcept;
     void        close_accept_descriptors() noexcept;
     enum class accept_salvage { progress, backoff, stop };
     accept_salvage salvage_descriptor_exhaustion(int accept_errno) noexcept;
-    void        admit_accept(int cfd, const struct sockaddr_storage& ss,
-                             socklen_t slen) noexcept;
+    // A drained accept round is dispatched in reactor bursts of this many
+    // consecutive connections; shorter rounds stay per-connection round-robin
+    // so low-rate activity still spreads across reactors.
+    static constexpr int    k_max_accept_per_round = 256;
+    static constexpr size_t k_conn_burst = 16;
+    struct accept_pending {
+        fd_guard fd;
+        struct sockaddr_storage ss;
+        socklen_t slen = 0;
+        // Captured right after accept4, before the socket waits in the batch:
+        // the idle timeout must start at accept, not at reactor registration.
+        int64_t accepted_at_ms = 0;
+    };
+    bool prepare_accept(accept_pending& entry, sub_reactor*& target,
+                        sub_reactor::new_conn_task& out) noexcept;
+    void flush_accept_batch(accept_pending* batch, int count) noexcept;
     struct accept_cleanup {
         multi_reactor_server* server;
         ~accept_cleanup() { server->close_accept_descriptors(); }
@@ -4079,8 +4909,7 @@ class multi_reactor_server {
     // it without synchronization.
     bool latency_histograms_ = false;
     int listen_fd_ = -1;
-    int epoll_fd_  = -1;
-    int wake_fd_   = -1;
+    io_backend accept_io_;
     // One descriptor held in reserve so that EMFILE can be answered instead of
     // waited out (see salvage_descriptor_exhaustion). Created by
     // open_accept_descriptors() under accept_fd_mutex_, accept-thread-owned
@@ -4089,6 +4918,13 @@ class multi_reactor_server {
     // Rate limit for the out-of-descriptors warning: a storm would otherwise
     // print once per failed accept, which is hundreds of lines a second.
     int64_t last_fd_log_ms_ = 0;
+    // Whether accepted sockets carry the options set on the listener, probed
+    // once on the first admitted connection; accept-thread-only.
+    bool accept_options_probed_ = false;
+    bool accept_options_inherited_ = false;
+    // Accept-thread scratch for one reactor burst, reserved at accept setup so
+    // a burst handoff never allocates per connection.
+    std::vector<sub_reactor::new_conn_task> accept_conn_batch_;
     // Resolved from the bound socket, never from cfg_. The obvious alternative
     // -- writing it back into cfg_.port after bind() -- makes the next start()
     // after a stop() bind last run's throwaway number instead of asking for a
@@ -4155,10 +4991,16 @@ class multi_reactor_server {
     std::vector<std::thread> handler_threads_;
     std::mutex               handler_mutex_;
     std::condition_variable  handler_cv_;
-    std::unordered_map<uint64_t, std::deque<std::function<void()>>>
-        handler_queues_;
-    std::unordered_set<uint64_t> handler_active_;
-    std::deque<uint64_t>         handler_ready_;
+    struct handler_conn {
+        uint64_t id = 0;
+        std::deque<std::function<void()>> queue;
+        bool active = false;
+        bool in_ready = false;
+        handler_conn* next_ready = nullptr;
+    };
+    std::unordered_map<uint64_t, handler_conn> handler_queues_;
+    handler_conn* handler_ready_head_ = nullptr;
+    handler_conn* handler_ready_tail_ = nullptr;
     std::atomic<bool>            handler_running_{false};
     std::atomic<size_t>          handler_queued_{0};
 
@@ -4188,49 +5030,53 @@ inline bool sub_reactor::start() noexcept {
         server_->published_slots_.load(std::memory_order_acquire);
     slot_ = slots ? &slots[idx_] : nullptr;
 
-    epoll_fd_ = ::epoll_create1(EPOLL_CLOEXEC);
-    if (epoll_fd_ < 0) {
+    if (!io_.open(REACTOR_WAKE_TAG)) {
         running_.store(false); return false;
-    }
-
-    wake_fd_ = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-    if (wake_fd_ < 0) {
-        ::close(epoll_fd_); epoll_fd_ = -1;
-        running_.store(false); return false;
-    }
-
-    struct epoll_event ev{};
-    ev.events = EPOLLIN; ev.data.u64 = REACTOR_WAKE_TAG;
-    if (syscall_policy::epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, wake_fd_, &ev) <
-        0) {
-        ::close(wake_fd_); ::close(epoll_fd_);
-        wake_fd_ = epoll_fd_ = -1; running_.store(false); return false;
     }
 
     // Computed here rather than in the constructor: the reactor count and the
     // connection ceiling are both decisions the server makes later, and this is
-    // the first point at which both are final.
+    // the first point at which both are final. Use the count the server
+    // actually started (published in reactor_run_count_ before these threads
+    // exist), not a fresh resolution of the config: start() may have applied
+    // resolved_reactor_count_for_test_, and dividing by the un-overridden
+    // number would shrink every queue below its intended share.
+    const size_t run_reactors = std::max<size_t>(
+        1, server_->reactor_run_count_.load(std::memory_order_acquire));
     const size_t share =
-        static_cast<size_t>(server_->cfg_.max_connections) /
-        static_cast<size_t>(server_->cfg_.resolved_reactor_count());
+        static_cast<size_t>(server_->cfg_.max_connections) / run_reactors;
     pending_task_cap_ = std::max(k_min_pending_tasks, share * 4);
     data_task_cap_ = pending_task_cap_ - k_control_task_reserve;
+    // Fixed for this run; all connections on this reactor share two sizes.
+    rbuf_pool_.init(server_->rbuf_capacity());
+    wbuf_pool_.init(server_->wbuf_capacity());
     // Both batch vectors reserve the cap up front, so the swap in
-    // process_pending() never allocates.
+    // process_pending() never allocates. Connection handoffs get a small
+    // initial reservation and grow amortized rather than reserving cap-sized
+    // buffers for every reactor.
     try {
         pending_tasks_.reserve(pending_task_cap_);
         active_tasks_.reserve(pending_task_cap_);
+        const size_t conn_hint =
+            std::min<size_t>(pending_task_cap_, 256);
+        pending_conns_.reserve(conn_hint);
+        active_conns_.reserve(conn_hint);
         frame_scratch_.resize(MAX_FRAME_PAYLOAD);
+        // A rehash is an O(connections) pause on this thread, and a connect
+        // burst is exactly when one would land. Sized for half again this
+        // reactor's fair share, so a moderately uneven spread does not reach
+        // it.
+        conns_.reserve(std::max<size_t>(1024, share + share / 2));
     } catch (...) {
-        ::close(wake_fd_); ::close(epoll_fd_);
-        wake_fd_ = epoll_fd_ = -1; running_.store(false); return false;
+        io_.close();
+        running_.store(false); return false;
     }
 
     try {
         thread_ = std::thread([this]() noexcept { loop(); });
     } catch (...) {
-        ::close(wake_fd_); ::close(epoll_fd_);
-        wake_fd_ = epoll_fd_ = -1; running_.store(false); return false;
+        io_.close();
+        running_.store(false); return false;
     }
     return true;
 }
@@ -4247,22 +5093,19 @@ inline void sub_reactor::stop() noexcept {
     if (thread_.joinable()) thread_.join();
     cleanup();
     std::lock_guard<std::mutex> lk(pending_mutex_);
-    if (wake_fd_  >= 0) {
-        ::close(wake_fd_);  wake_fd_  = -1;
-    }
-    if (epoll_fd_ >= 0) {
-        ::close(epoll_fd_); epoll_fd_ = -1;
-    }
+    io_.close();
 }
 
 inline void sub_reactor::cleanup(const char* reason) noexcept {
     multi_reactor_server::callback_scope callbacks(server_);
     // Discard waiting tasks. A new_conn_task's fd_guard closes an unclaimed
-    // socket; a send_task's frame vector is freed with the task.
+    // socket and its admission ticket releases the reservation; a send_task's
+    // frame vector is freed with the task.
     {
         std::lock_guard<std::mutex> lk(pending_mutex_);
         server_->stats_ref().pending_tasks_depth.fetch_sub(
-            pending_tasks_.size(), std::memory_order_relaxed);
+            pending_tasks_.size() + pending_conns_.size(),
+            std::memory_order_relaxed);
         // The send_tasks dropped here already counted their frames into
         // pending_bytes when they were submitted, and that reservation is not
         // given back. It is not a leak: pending_bytes is per connection and
@@ -4272,6 +5115,7 @@ inline void sub_reactor::cleanup(const char* reason) noexcept {
         // about, which is the same reason discard_pending_output() owns only
         // the wbuf half.
         pending_tasks_.clear();
+        pending_conns_.clear();
     }
 
     while (!conns_.empty()) {
@@ -4284,6 +5128,7 @@ inline void sub_reactor::cleanup(const char* reason) noexcept {
     }
     flush_close_callbacks();
     active_tasks_.clear();
+    active_conns_.clear();
     conns_.clear();
     // The slot is read by operators after a stop/quarantine; leaving the last
     // published count behind reports connections that no longer exist.
@@ -4291,32 +5136,50 @@ inline void sub_reactor::cleanup(const char* reason) noexcept {
 }
 
 inline void sub_reactor::wakeup() noexcept {
-    if (wake_fd_ < 0) return;
-    uint64_t v = 1;
-    ssize_t r = syscall_policy::wake_write(wake_fd_, &v);
-    (void)r;
+    io_.wake();
 }
 
-// eventfd clears its accumulated count in one read, so there is nothing to
-// loop over.
 inline void sub_reactor::drain_wakeup() noexcept {
-    uint64_t v = 0;
-    ssize_t r = ::read(wake_fd_, &v, sizeof(v));
-    (void)r;
+    io_.drain_wake();
 }
 
+// Runs the queued cross-thread tasks and delivers the close notifications they
+// produce. The per-task flush is what lets a callback's stop() take effect
+// before the rest of the batch, and keeps a close notification from waiting
+// behind unrelated tasks. The final flush is unconditional: a callback run by
+// the event-dispatch flush can synchronously tear down another connection
+// (send_to's fast path failing epoll_ctl), and that notification must not wait
+// for the next loop iteration. One batch is delivered per flush; a callback
+// that closes yet another connection defers that new notification to the next
+// pass, rather than looping inside this one.
 inline void sub_reactor::process_pending() noexcept {
     {
         std::lock_guard<std::mutex> lk(pending_mutex_);
-        if (pending_tasks_.empty()) return;
-        active_tasks_.swap(pending_tasks_);
-        server_->stats_ref().pending_tasks_depth.fetch_sub(
-            active_tasks_.size(), std::memory_order_relaxed);
+        if (!pending_tasks_.empty())
+            active_tasks_.swap(pending_tasks_);
+        if (!pending_conns_.empty())
+            active_conns_.swap(pending_conns_);
+        const size_t moved = active_tasks_.size() + active_conns_.size();
+        if (moved != 0)
+            server_->stats_ref().pending_tasks_depth.fetch_sub(
+                moved, std::memory_order_relaxed);
     }
+    for (auto& c : active_conns_) {
+        if (!running_.load() || !server_->is_running()) break;
+        {
+            detail::latency_sample sample(
+                server_->latency_histograms_enabled()
+                    ? &server_->stats_ref().queue_wait_us : nullptr,
+                c.enqueued_at);
+            handle_task(c);
+        }
+        flush_close_callbacks();
+    }
+    // The tasks left after a break are dropped with their send_task frames;
+    // their pending_bytes reservations are not returned (cleanup() explains
+    // why that cannot leak and is not counted). The same break drops remaining
+    // connection tasks, whose fd_guard and ticket clean up on destruction.
     for (auto& t : active_tasks_) {
-        // The tasks left after a break are dropped with their send_task
-        // frames; their pending_bytes reservations are not returned (cleanup()
-        // explains why that cannot leak and is not counted).
         if (!running_.load() || !server_->is_running()) break;
         {
             detail::latency_sample sample(
@@ -4328,6 +5191,7 @@ inline void sub_reactor::process_pending() noexcept {
         }
         flush_close_callbacks();
     }
+    active_conns_.clear();
     active_tasks_.clear();
     flush_close_callbacks();
 }
@@ -4335,7 +5199,7 @@ inline void sub_reactor::process_pending() noexcept {
 inline bool sub_reactor::enqueue(queue_task task) noexcept {
     // A reply flood stops at data_task_cap_; close/drain/park and
     // new-connection tasks may use the reserved slots up to the full cap.
-    // Same deque, so submission order (answer, then close) is unchanged.
+    // Submission order within the task queue (answer, then close) is unchanged.
     // Both caps are written before this reactor's thread starts and never
     // change while it runs, so reading them here, outside the mutex, is safe.
     const size_t cap = std::holds_alternative<send_task>(task)
@@ -4343,7 +5207,7 @@ inline bool sub_reactor::enqueue(queue_task task) noexcept {
     {
         std::lock_guard<std::mutex> lk(pending_mutex_);
         if (!running_.load() || !server_->is_running() ||
-            pending_tasks_.size() >= cap) {
+            pending_tasks_.size() + pending_conns_.size() >= cap) {
             server_->stats_ref().queue_drops.fetch_add(
                 1, std::memory_order_relaxed);
             return false;
@@ -4353,7 +5217,8 @@ inline bool sub_reactor::enqueue(queue_task task) noexcept {
         // non-empty queue is already covered by the wake that made the first
         // task of that batch visible. Writing once per task turned broadcast
         // load into one eventfd syscall per frame.
-        const bool was_empty = pending_tasks_.empty();
+        const bool was_empty =
+            pending_tasks_.empty() && pending_conns_.empty();
         const auto stamp = server_->latency_histograms_enabled()
                                ? std::chrono::steady_clock::now()
                                : std::chrono::steady_clock::time_point{};
@@ -4363,47 +5228,79 @@ inline bool sub_reactor::enqueue(queue_task task) noexcept {
         server_->stats_ref().pending_tasks_depth.fetch_add(
             1, std::memory_order_relaxed);
         // Serialize notification with stop's descriptor cleanup. No producer
-        // touches wake_fd_ after releasing this lock.
+        // touches the backend wake fd after releasing this lock.
         if (was_empty) wakeup();
     }
     return true;
 }
 
-inline bool sub_reactor::submit_new_connection(
-        fd_guard fd, std::string peer, uint64_t id,
-        std::shared_ptr<admission_ticket> admission) noexcept {
-    try {
-        auto task = std::make_unique<new_conn_task>();
-        task->fd = std::move(fd);
-        task->peer = std::move(peer);
-        task->id = id;
-        task->admission = std::move(admission);
-        return enqueue(queue_task{std::move(task)});
-    } catch (...) {
-        // The local fd_guard closes the socket; nothing was offered to the
-        // queue, so the accept loop counts this as rejected.
-        return false;
+inline size_t sub_reactor::submit_new_connections(
+        new_conn_task* tasks, size_t count) noexcept {
+    if (count == 0) return 0;
+    std::lock_guard<std::mutex> lk(pending_mutex_);
+    if (!running_.load() || !server_->is_running()) {
+        server_->stats_ref().queue_drops.fetch_add(
+            count, std::memory_order_relaxed);
+        return 0;
     }
+    const size_t total = pending_tasks_.size() + pending_conns_.size();
+    const size_t room =
+        total < pending_task_cap_ ? pending_task_cap_ - total : 0;
+    const size_t queued = std::min(count, room);
+    if (queued == 0) {
+        server_->stats_ref().queue_drops.fetch_add(
+            count, std::memory_order_relaxed);
+        return 0;
+    }
+    // The connection queue grows amortized; a failed growth refuses the batch
+    // before anything is moved, keeping the partial-accounting contract.
+    try {
+        const size_t need = pending_conns_.size() + queued;
+        if (need > pending_conns_.capacity())
+            pending_conns_.reserve(need);
+    } catch (...) {
+        server_->stats_ref().queue_drops.fetch_add(
+            count, std::memory_order_relaxed);
+        return 0;
+    }
+    const bool was_empty =
+        pending_tasks_.empty() && pending_conns_.empty();
+    const auto stamp = server_->latency_histograms_enabled()
+                           ? std::chrono::steady_clock::now()
+                           : std::chrono::steady_clock::time_point{};
+    for (size_t i = 0; i < queued; ++i) {
+        tasks[i].enqueued_at = stamp;
+        pending_conns_.emplace_back(std::move(tasks[i]));
+    }
+    if (count > queued)
+        server_->stats_ref().queue_drops.fetch_add(
+            count - queued, std::memory_order_relaxed);
+    server_->stats_ref().pending_tasks_total.fetch_add(
+        queued, std::memory_order_relaxed);
+    server_->stats_ref().pending_tasks_depth.fetch_add(
+        queued, std::memory_order_relaxed);
+    // Serialize notification with stop's descriptor cleanup. No producer
+    // touches the backend wake fd after releasing this lock.
+    if (was_empty) wakeup();
+    return queued;
 }
 
-inline void sub_reactor::handle_task(
-        std::unique_ptr<new_conn_task>& task) noexcept {
-    new_conn_task& t = *task;
+inline void sub_reactor::handle_task(new_conn_task& t) noexcept {
     try {
         auto c = std::make_shared<connection>();
         c->id = t.id;
         c->peer = std::move(t.peer);
         c->owner = this;
         c->admission = std::move(t.admission);
-        c->last_recv_ms = now_ms();
-        c->rbuf.init(server_->rbuf_capacity());
-        c->wbuf.init(server_->wbuf_capacity());
+        // Idle time starts when accept4 returned, even if the handoff task
+        // waited behind a slow accept4 or a busy reactor queue.
+        c->last_recv_ms =
+            t.accepted_at_ms != 0 ? t.accepted_at_ms : now_ms();
+        c->rbuf.attach(rbuf_pool_.acquire(), server_->rbuf_capacity());
+        c->wbuf.attach(wbuf_pool_.acquire(), server_->wbuf_capacity());
         c->sm.attach(&c->wbuf, &c->rbuf, &c->pending_bytes);
 
-        struct epoll_event ev{};
-        ev.events = EPOLLIN; ev.data.u64 = t.id;
-        if (syscall_policy::epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, t.fd.fd,
-                                      &ev) < 0) {
+        if (io_.add(t.fd.fd, io_read, t.id) < 0) {
             server_->stats_ref().epoll_ctl_errors.fetch_add(
                 1, std::memory_order_relaxed);
             server_->stats_ref().rejected.fetch_add(
@@ -4411,6 +5308,7 @@ inline void sub_reactor::handle_task(
             return;  // The task's fd_guard closes the descriptor.
         }
         c->fd = t.fd.release();
+        c->registered_events = io_read;   // what the ADD above registered
         if (server_->cfg_.socket_send_buffer_bytes > 0) {
             const size_t asked = server_->cfg_.socket_send_buffer_bytes;
             int sndbuf = asked > static_cast<size_t>(INT_MAX)
@@ -4422,7 +5320,7 @@ inline void sub_reactor::handle_task(
         }
 
         try {
-            conns_[t.id] = c;
+            conns_.insert(t.id, c);
         } catch (...) {
             // Roll back through the same path every other failure uses, so the
             // epoll registration does not outlive the map entry and the fd
@@ -4484,8 +5382,26 @@ inline void sub_reactor::handle_task(send_task& task) noexcept {
     const uint64_t id = task.id;
     std::vector<uint8_t>& f = task.frame;
     auto it = conns_.find(id);
-    if (it == conns_.end()) return;
-    connection* c = it->second.get();
+    if (it == conns_.end()) {
+        // The frame was accepted (send_to returned ok) but its connection was
+        // torn down before this task ran: a close or abort earlier in the
+        // batch, or the peer's error between enqueue and dispatch. The
+        // reservation died with the connection, and the peer never received
+        // the bytes -- the same event the two refusal branches below account
+        // for. Without this, a reply lost this way is invisible in both drop
+        // counters.
+        server_->stats_ref().bytes_dropped.fetch_add(
+            f.size(), std::memory_order_relaxed);
+        server_->stats_ref().queue_drops.fetch_add(
+            1, std::memory_order_relaxed);
+        return;
+    }
+    // Same hold as close_task: arm_write()/maybe_resume_read() can reach
+    // teardown_closed(), whose deferred-close insertion may fail and drop the
+    // last reference. Keep the connection alive while this frame still reads
+    // it -- including the state_guard's destructor in debug builds.
+    std::shared_ptr<connection> keep = it->second;
+    connection* c = keep.get();
     state_guard guard(c);
     // A parked close still accepts the reply queued before it: the close task
     // only marks the connection when it runs, and it runs after this one in the
@@ -4566,7 +5482,9 @@ inline bool sub_reactor::try_send_local(multi_reactor_server* expected,
         return true;
     }
     // A close request is already ahead of this send: take the queued path so
-    // the frame is ordered after it and dropped, exactly as before.
+    // the frame is ordered after it. While the close is still draining its
+    // buffered requests, this preserves the answer-then-close contract; once
+    // parked, the queued task refuses the frame.
     if (c->sm.close_request_pending())
         return false;
 
@@ -4598,8 +5516,11 @@ inline bool sub_reactor::try_send_local(multi_reactor_server* expected,
         len ? c->wbuf.write(static_cast<const uint8_t*>(data), len) : 0;
     if (hdr_wrote != sizeof hdr || (len != 0 && body_wrote != len)) {
         // The capacity check above makes this unreachable; if it ever happens,
-        // do not leave a partial frame in the stream.
-        c->pending_bytes.fetch_sub(frame_size, std::memory_order_relaxed);
+        // do not leave a partial frame in the stream. Release only the bytes
+        // that never entered wbuf; teardown releases the written prefix.
+        const size_t written = hdr_wrote + body_wrote;
+        c->pending_bytes.fetch_sub(frame_size - written,
+                                   std::memory_order_relaxed);
         close_conn(c, "wbuf short write", false);
         *out = send_result::overloaded;
         return true;
@@ -4628,16 +5549,19 @@ inline void sub_reactor::handle_task(close_task& task) noexcept {
         // hands its own reference to the deferred-close entry, so if queueing
         // that entry throws, the entry's destructor would drop the last
         // reference -- while drain_input_then_close() is still reading the
-        // connection. Holding it here costs nothing: the callbacks only run in
-        // flush_close_callbacks() below, after this scope is gone.
+        // connection. Holding it here costs nothing: process_pending() flushes
+        // the deferred callbacks after this task returns, once this scope --
+        // and the shared_ptr above -- is gone.
         std::shared_ptr<connection> c = it->second;
+        // A close already parked or completed owns the drain/FIN sequence;
+        // another close_task must not restart it or send FIN early.
+        if (c->sm.closing() || c->sm.closed()) return;
         // Default (graceful): this is an application-level "we are done", so
         // the reply queued just before it must still reach the peer -- and so
         // must answers to requests the peer already sent but this reactor has
         // not read yet.
         drain_input_then_close(c.get());
     }
-    flush_close_callbacks();
 }
 
 inline void sub_reactor::handle_task(finish_peer_closed_task& task) noexcept {
@@ -4675,25 +5599,30 @@ inline void sub_reactor::handle_task(park_close_task& task) noexcept {
     park_close(keep.get(), "requested");
 }
 
-// The one place that turns the connection's interest state into an epoll
+// The one place that turns the connection's interest state into a backend
 // registration. Every writer goes through it, or a pause can be silently
-// undone: arm_write used to set EPOLLIN unconditionally, and resume_read on a
+// undone: arm_write used to set io_read unconditionally, and resume_read on a
 // peer-FIN'd parked socket would restore the busy-poll the park is there to
 // avoid. fail_reason names the caller for the epoll_ctl_errors close.
 inline void sub_reactor::apply_interest(connection* c,
                                         const char* fail_reason) noexcept {
     if (c->fd < 0) return;
-    struct epoll_event ev{};
-    ev.data.u64 = c->id;
-    ev.events = c->sm.interest();
-    if (syscall_policy::epoll_ctl(epoll_fd_, EPOLL_CTL_MOD, c->fd, &ev) == 0)
+    // The kernel already holds exactly this set: nothing to tell it. This is
+    // what makes arm-then-disarm inside one service window free, and what stops
+    // a resume or a redundant arm from costing a syscall.
+    const uint32_t want = c->sm.interest();
+    if (want == c->registered_events) return;
+    if (io_.mod(c->fd, want, c->id) == 0) {
+        c->registered_events = want;
         return;
+    }
     if (errno == ENOENT) {
         // Registered set out of sync (fd was re-added elsewhere): restore it
         // with ADD.
-        if (syscall_policy::epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, c->fd, &ev) ==
-            0)
+        if (io_.add(c->fd, want, c->id) == 0) {
+            c->registered_events = want;
             return;
+        }
     }
     server_->stats_ref().epoll_ctl_errors.fetch_add(
         1, std::memory_order_relaxed);
@@ -4706,6 +5635,10 @@ inline void sub_reactor::arm_write(connection* c) noexcept {
     // each time bytes arrive would spin this reactor on level-triggered
     // EPOLLOUT for the rest of the connection's life.
     if (c->fd < 0 || !c->sm.on_set_write(true)) return;
+    // Inside this connection's service window the registration is settled once,
+    // at the end of it (serve_readable): the reply is usually on the wire by
+    // then and the write interest never needs to reach the kernel at all.
+    if (defer_interest_ == c) return;
     apply_interest(c, "epoll write registration failed");
 }
 
@@ -4726,6 +5659,7 @@ inline void sub_reactor::disarm_write(connection* c) noexcept {
     // already established there is nothing left to write. Leaving it to the
     // caller is what keeps this function a plain state transition.
     if (!c->sm.on_set_write(false)) return;
+    if (defer_interest_ == c) return;   // settled at the end of the window
     apply_interest(c, "epoll write registration failed");
 }
 
@@ -4868,6 +5802,12 @@ inline int sub_reactor::handle_read(connection* c) noexcept {
     // outside -- and only the second one has something to wait for.
     auto dispatched = [&frames_left] { return k_frame_budget - frames_left; };
 
+    // A recv() that returned less than it was offered found the socket's queue
+    // empty at that instant. Probing again would only learn EAGAIN, a syscall
+    // per request; level-triggered epoll reports anything that arrives after
+    // (including the peer's FIN, which is then observed once, as before), so
+    // nothing can be missed.
+    bool short_read = false;
     for (;;) {
         if (!server_->is_running()) return dispatched();
         // Parse whatever is already a complete frame
@@ -4913,11 +5853,13 @@ inline int sub_reactor::handle_read(connection* c) noexcept {
         // offers at least one byte. Near the end of the ring it offers only the
         // contiguous piece, down to one byte; the next recv() starts at the
         // wrapped tail. A read is never split across the wrap.
+        if (short_read) return dispatched();
         size_t want = std::min(c->rbuf.write_span(),
                                static_cast<size_t>(bytes_left));
         assert(want > 0);
         ssize_t n = syscall_policy::recv(c->fd, c->rbuf.write_ptr(), want, 0);
         if (n > 0) {
+            short_read = static_cast<size_t>(n) < want;
             c->rbuf.commit(static_cast<size_t>(n));
             bytes_left -= static_cast<int>(n);
             // Only ever read by drain_input_then_close(), which zeroes it
@@ -4972,12 +5914,53 @@ inline int sub_reactor::handle_read(connection* c) noexcept {
     }
 }
 
+// A connection's service window: read what it sent, run its handlers, and put
+// the replies on the wire before the reactor looks at the next ready
+// connection.
+//
+// Without this the replies waited for EPOLLOUT: arm_write() cost an epoll_ctl,
+// the write happened one epoll_wait later -- after every other connection in
+// the batch had been read -- and disarm_write() cost another epoll_ctl. A
+// request's service time grew with the number of requests that arrived with it
+// (11 us at 8, 84 us at 64, 368 us at 256, for a few us of work each), and
+// every response paid three extra syscalls.
+//
+// Here the eager drain is handle_write() itself, run exactly when EPOLLOUT
+// would have fired for a write interest this window created: the same drain,
+// the same budget, the same FIN and peer-FIN handling. Whatever does not fit in
+// the socket buffer stays armed and EPOLLOUT resumes it as before. The window
+// defers the epoll registration (defer_interest_), and apply_interest() skips a
+// MOD that changes nothing, so a reply that left in one sendmsg costs no
+// epoll_ctl at all.
+inline void sub_reactor::serve_readable(connection* c) noexcept {
+    defer_interest_ = c;
+    handle_read(c);
+    // A peer FIN can have parked the close and deferred the
+    // finish_peer_closed round. Do not drain here: the event loop's EPOLLOUT
+    // (or the deferred task) must be the single post-drain call, or a second
+    // handle_write before process_pending sees wbuf empty while queued replies
+    // are still reserved (pending_bytes > 0), re-enters finish_peer_closed, and
+    // closes gracefully over them.
+    if (!c->sm.closed() && c->sm.write_armed() && !c->sm.peer_closed() &&
+        server_->is_running())
+        handle_write(c);
+    defer_interest_ = nullptr;
+    if (!c->sm.closed())
+        apply_interest(c, "epoll interest registration failed");
+    // The window is the only place a registration may lag the machine; nothing
+    // leaves it behind.
+    assert(c->sm.closed() || c->fd < 0 ||
+           c->registered_events == c->sm.interest());
+}
+
 inline void sub_reactor::handle_write(connection* c) noexcept {
     state_guard guard(c);
     // Past our FIN there is nothing left to write, and the EPOLLOUT bit is kept
     // clear, so an event arriving here is stale: just make sure it is off.
     if (c->sm.fin_sent()) {
-        disarm_write(c); return;
+        disarm_write(c);
+        if (c->sm.peer_closed()) finish_peer_closed(c);
+        return;
     }
     const drain_outcome r = drain_wbuf_to_socket(c);
     const close_action a = conn_sm::on_drain_result(r);
@@ -5062,7 +6045,11 @@ inline bool sub_reactor::try_begin_write_shutdown(connection* c) noexcept {
     // Never FIN over bytes still in wbuf: they would be lost, and the peer
     // would see a clean end to a truncated stream.
     if (!c->sm.wbuf_empty()) return false;
-    if (syscall_policy::shutdown(c->fd, SHUT_WR) < 0) return false;
+    int r = 0;
+    do {
+        r = syscall_policy::shutdown(c->fd, SHUT_WR);
+    } while (r < 0 && errno == EINTR);
+    if (r < 0) return false;
     c->sm.on_fin_sent();
     return true;
 }
@@ -5322,13 +6309,10 @@ inline void sub_reactor::parse_frames(connection* c,
                     // until this handler returns (see teardown_closed).
                     payload = s.p1;
                 } else {
-                    // Unreachable, and kept: the alternative is an
-                    // out-of-bounds read. "It cannot happen" is a claim
-                    // about today's invariants, not about the next edit.
-                    // frame_scratch_ is resized to MAX_FRAME_PAYLOAD in
-                    // start(), which fails if that allocation fails, and len
-                    // was clamped above. It reads like a defence that fires.
-                    // It does not.
+                    // The frame wraps the ring buffer's end and spans two
+                    // segments; copy it into scratch so the handler receives
+                    // one contiguous payload. frame_scratch_ is resized to
+                    // MAX_FRAME_PAYLOAD in start().
                     if (len > frame_scratch_.size()) {
                         close_conn(c, "scratch too small", false); return;
                     }
@@ -5397,7 +6381,7 @@ inline void sub_reactor::unregister_conn(connection* c,
         lg.l_linger = 0;
         setsockopt(c->fd, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg));
     }
-    syscall_policy::epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, c->fd, nullptr);
+    io_.del(c->fd);
     ::close(c->fd);
     c->fd = -1;
 }
@@ -5532,10 +6516,14 @@ inline void sub_reactor::park_close(connection* c,
     }
     // wbuf empty: either every byte is in the socket buffer, or sendmsg stopped
     // exactly on the budget boundary. In both cases nothing more can be queued
-    // (`closing` refuses submissions), so this is where the FIN goes out. If
-    // shutdown() fails there is no FIN to wait for, and do_tick's close_linger
-    // deadline becomes the only thing left to end the connection.
-    try_begin_write_shutdown(c);
+    // (`closing` refuses submissions), so this is where the FIN goes out.
+    if (!try_begin_write_shutdown(c)) {
+        teardown_closed(c, "shutdown failed", false);
+        return;
+    }
+    // The peer's FIN may already have been consumed while wbuf was draining;
+    // no further epoll event will wake this connection to finish the close.
+    if (c->sm.peer_closed()) finish_peer_closed(c);
 }
 
 // close_connection() asked to hang up while the peer's request may still be
@@ -5707,13 +6695,7 @@ inline void sub_reactor::teardown_closed(connection* c, const char* reason,
     // close so a close callback reading stats sees it.
     discard_pending_output(c);
 
-    std::shared_ptr<connection> keep_alive;
-    {
-        auto it = conns_.find(c->id);
-        if (it != conns_.end()) {
-            keep_alive = it->second; conns_.erase(it);
-        }
-    }
+    std::shared_ptr<connection> keep_alive = conns_.take(c->id);
     // EPOLL_CTL_DEL + close + fd = -1
     unregister_conn(c, graceful);
 
@@ -5743,7 +6725,7 @@ inline void sub_reactor::teardown_closed(connection* c, const char* reason,
         entry.conn   = std::move(keep_alive);
         entry.id     = c->id;
         entry.peer   = c->peer;
-        entry.reason = reason ? reason : "";
+        entry.reason = reason;
         pending_closes_.push_back(std::move(entry));
     } catch (...) {
         server_->stats_ref().close_callbacks_dropped.fetch_add(1,
@@ -5764,11 +6746,11 @@ inline void sub_reactor::finish_close(std::shared_ptr<connection>& c) noexcept {
 // is swapped out first, so a callback that closes more connections (or enqueues
 // work) lands in a fresh batch instead of invalidating this loop.
 inline void sub_reactor::flush_close_callbacks() noexcept {
-    std::vector<closed_conn> batch;
-    batch.swap(pending_closes_);
-    if (batch.empty()) return;
+    if (pending_closes_.empty()) return;
+    close_batch_.clear();
+    close_batch_.swap(pending_closes_);
 
-    for (auto& e : batch) {
+    for (auto& e : close_batch_) {
         finish_close(e.conn);              // connection may die here
         auto& sh = server_->state_handler_ref();
         // Each callback is contained separately: a throw from the state
@@ -5785,13 +6767,15 @@ inline void sub_reactor::flush_close_callbacks() noexcept {
         }
         if (server_->close_handler_) {
             try {
-                server_->close_handler_(e.id, e.peer, e.reason.c_str());
+                server_->close_handler_(e.id, e.peer,
+                                        e.reason ? e.reason : "");
             } catch (...) {
                 server_->stats_ref().callback_exceptions.fetch_add(
                     1, std::memory_order_relaxed);
             }
         }
     }
+    close_batch_.clear();
 }
 
 inline void sub_reactor::schedule_read(connection* c) noexcept {
@@ -5816,75 +6800,111 @@ inline void sub_reactor::unschedule_read(connection* c) noexcept {
     c->read_pending = false;
 }
 
+// One slice of the deadline sweep.
+//
+// The sweep used to visit every connection in one pass, on the reactor thread,
+// every tick_ms. It costs about 0.3 us per connection (each is its own heap
+// object, so it is cache-miss bound): 2.5 ms with 9,000 connections, measured.
+// Every request that arrived during it waited for it, which is what made the
+// p99 of a server with many idle connections ~30x worse than the same server
+// with none, while the median did not move.
+//
+// The rule is unchanged -- every connection is classified by classify_sweep
+// exactly as before -- only the work is divided: sweep_cursor starts a cycle
+// every tick_ms and walks the populated buckets in slices of at least
+// k_slice connections (raised, up to k_slice_max, when the tick has too few
+// 1 ms slots to space that many slices; a cap-bound cycle keeps the planned
+// slice count and shares the millisecond slots, a bounded group per ms),
+// spaced across the period. A bit per
+// bucket is maintained on insert and erase, so a table pre-sized for
+// max_connections far above the live count does not cost a cycle proportional
+// to its bucket array; without the index the walk falls back to scanning
+// k_scan_buckets at a time. When the reactor keeps
+// up with its event batches, every connection is visited once per tick_ms and
+// a deadline fires within one tick of its due time. When it does not -- a long
+// handler batch, or more simultaneous expiries than the catch-up budget can
+// absorb -- a cycle spans several ticks and deadlines can be correspondingly
+// late: the sweep bounds the work done per loop iteration, not the lateness.
+// The walk resumes by bucket index, so no iterator outlives a slice; the
+// connections that act are collected and acted on at the end of the slice, as
+// before, so nothing is erased under the walk. A server with few connections
+// has one slice per cycle: the old behavior exactly.
+//
+// A rehash would renumber the buckets under a cycle in progress; the map is
+// reserved at start so that does not happen in practice, and if it does the
+// cycle simply begins again.
 inline void sub_reactor::do_tick() noexcept {
+    try {
+        do_tick_impl();
+    } catch (...) {
+        // Allocation failure while collecting this slice: drop the slice and
+        // leave the cursor where it is; the next tick retries it. A tick must
+        // never terminate the process.
+    }
+}
+
+inline void sub_reactor::do_tick_impl() {
+    const int64_t now = now_ms();
+
     detail::sweep_ctx ctx{};
-    ctx.now           = now_ms();
+    ctx.now           = now;
     ctx.cutoff        = ctx.now - server_->idle_timeout_ms();
     ctx.linger        = server_->close_linger_ms();
     ctx.frame_timeout = server_->cfg_.resolved_frame_assembly_timeout_ms();
     ctx.low_watermark = server_->cfg_.resolved_read_low_watermark_bytes();
-    // Every due close is collected during the walk and performed after it,
-    // because close_conn is not always content to park the connection. Three
-    // ways in reach from a single call all erase from conns_ -- the map this
-    // range-for is holding an iterator into:
-    //   - a connection that has already sent its FIN goes straight to
-    //     teardown_closed (park_close returns early on fin_sent);
-    //   - park_close's own drain may fail (a peer that vanished and RST'd) and
-    //     takes the same teardown;
-    //   - arm_write/disarm_write abort the connection if epoll_ctl fails.
-    // none of them is reachable from the sweep today on purpose; all of them
-    // are reachable by accident. Moving the closes out of the loop makes the
-    // question moot instead of documented, which is stronger than the assert
-    // that would otherwise stand in for it -- an assert is compiled out under
-    // NDEBUG, leaving production with nothing.
-    //
-    // The connections are carried as shared_ptr: erase detaches them from
-    // conns_ between being chosen and being closed, and nothing else holds a
-    // reference across that gap.
     using connection_ptr = std::shared_ptr<connection>;
-    std::vector<connection_ptr> wanted;    // queue refused; sweep owes a close
+    std::vector<connection_ptr> wanted;     // close_wanted refused queue
     std::vector<connection_ptr> resumable;  // paused, backlog below low
-    std::vector<connection_ptr> idle;      // graceful: may still owe bytes
-    std::vector<connection_ptr> expired;   // past its deadline: forced
-    std::vector<connection_ptr> stalled;   // frame never completed
-    // The priority between the five buckets, and the condition behind each,
-    // live in detail::classify_sweep. What is left here is the one thing that
-    // function must not do -- mutating the close request it reports on -- and
-    // the counting, which belongs to the stats the sweep owns rather than to
-    // the state being classified.
-    for (auto& kv : conns_) {
-        connection* c = kv.second.get();
-        // Consume the flag here: claiming is a mutation the classifier must
-        // not perform, so it stays a pure function of the connection's state
-        // and can be used as a test oracle against this very walk.
-        const bool claimed = c->sm.take_close_wanted();
-        switch (detail::classify_sweep(*c, ctx, claimed)) {
+    std::vector<connection_ptr> idle;       // graceful: may still owe bytes
+    std::vector<connection_ptr> expired;    // past its deadline: forced
+    std::vector<connection_ptr> stalled;    // frame never completed
+    size_t visited = 0;
+    sweep_.advance(now, [&](const connection_ptr& cp)
+        __attribute__((always_inline)) {
+        ++visited;
+        connection* c = cp.get();
+        const bool claimed = c->sm.close_wanted_pending();
+        const detail::sweep_action action =
+            detail::classify_sweep(*c, ctx, claimed);
+        switch (action) {
             case detail::sweep_action::wanted:
-                wanted.push_back(kv.second);
+                wanted.push_back(cp);
+                if (claimed) (void)c->sm.take_close_wanted();
                 break;
             case detail::sweep_action::expired:
-                expired.push_back(kv.second);
+                expired.push_back(cp);
                 break;
             case detail::sweep_action::resumable:
-                resumable.push_back(kv.second);
+                resumable.push_back(cp);
                 break;
             case detail::sweep_action::idle:
+                idle.push_back(cp);
                 server_->stats_ref().idle_timeouts.fetch_add(
                     1, std::memory_order_relaxed);
-                idle.push_back(kv.second);
                 break;
             case detail::sweep_action::stalled:
+                stalled.push_back(cp);
                 server_->stats_ref().frame_assembly_timeouts.fetch_add(
                     1, std::memory_order_relaxed);
-                stalled.push_back(kv.second);
                 break;
             case detail::sweep_action::none: break;
         }
+        if (action != detail::sweep_action::wanted && claimed)
+            (void)c->sm.take_close_wanted();
+    });
+    {
+        server_stats& st = server_->stats_ref();
+        st.sweep_slices.fetch_add(1, std::memory_order_relaxed);
+        uint64_t seen = st.sweep_slice_max.load(std::memory_order_relaxed);
+        while (visited > seen &&
+               !st.sweep_slice_max.compare_exchange_weak(
+                   seen, visited, std::memory_order_relaxed)) {}
     }
     for (auto& c : wanted)    drain_input_then_close(c.get());
     for (auto& c : resumable) resume_read(c.get());
     for (auto& c : idle)    close_conn(c.get(), "idle timeout");
-    for (auto& c : expired) close_conn(c.get(), "close linger expired", false);
+    for (auto& c : expired)
+        close_conn(c.get(), "close linger expired", false);
     for (auto& c : stalled)
         close_conn(c.get(), "frame assembly timeout", false);
 }
@@ -5923,17 +6943,22 @@ inline void sub_reactor::publish_stats() noexcept {
                 bytes_sent_local_, std::memory_order_relaxed);
         bytes_sent_local_ = 0;
     }
-    if (slot_) slot_->connections.store(
-        conns_.size(), std::memory_order_relaxed);
+    if (slot_) {
+        slot_->connections.store(conns_.size(), std::memory_order_relaxed);
+        slot_->pool_free_rbuf.store(
+            rbuf_pool_.free_count(), std::memory_order_relaxed);
+        slot_->pool_free_wbuf.store(
+            wbuf_pool_.free_count(), std::memory_order_relaxed);
+    }
 }
 
 inline void sub_reactor::loop() noexcept {
     current_ = this;
     multi_reactor_server::callback_scope callbacks(server_);
     try {
-        std::array<struct epoll_event, 1024> events{};
-        auto last_tick = std::chrono::steady_clock::now();
+        std::array<io_event, 1024> events{};
         const int tick_ms = server_->tick_ms();
+        sweep_.begin(now_ms());
 
         while (running_.load(std::memory_order_acquire) &&
                server_->is_running()) {
@@ -5970,10 +6995,16 @@ inline void sub_reactor::loop() noexcept {
                     unschedule_read(read_head_); continue;
                 }
                 auto c = it->second;
-                handle_read(c.get());
+                serve_readable(c.get());
             }
+            flush_close_callbacks();
             publish_stats();
-            const int wait_ms = read_head_ ? 0 : tick_ms;
+            // Sleep until the next sweep slice is due, at most tick_ms; with a
+            // slice overdue there is nothing to wait for.
+            const int64_t until_slice = sweep_.next_due_ms() - now_ms();
+            const int wait_ms = read_head_ ? 0
+                : static_cast<int>(std::min<int64_t>(
+                      std::max<int64_t>(until_slice, 0), tick_ms));
             const bool measure_lag = server_->latency_histograms_enabled();
             std::chrono::steady_clock::time_point wait_start{};
             if (measure_lag) {
@@ -5985,8 +7016,8 @@ inline void sub_reactor::loop() noexcept {
                 detail::latency_sample lag(
                     measure_lag ? &server_->stats_ref().loop_lag_us : nullptr,
                     wait_start, static_cast<uint64_t>(wait_ms) * 1000);
-                n = ::epoll_wait(epoll_fd_, events.data(),
-                                 static_cast<int>(events.size()), wait_ms);
+                n = io_.wait(events.data(),
+                             static_cast<int>(events.size()), wait_ms);
                 // Capture errno before leaving the block. The sample is
                 // dismissed on an error, so its destructor does not read the
                 // clock today, but the EINTR test should not depend on that.
@@ -6003,12 +7034,15 @@ inline void sub_reactor::loop() noexcept {
                 break;
             }
             for (int i = 0; i < n; ++i) {
+                if (!running_.load(std::memory_order_acquire) ||
+                    !server_->is_running())
+                    break;
                 // Events carry the connection id, not the descriptor. A
                 // descriptor can be recycled by a close + accept in the same
                 // batch, and a stale event would then act on the new
                 // connection; an id is never reused, so a retired one simply
                 // fails the lookup below.
-                const uint64_t tag = events[i].data.u64;
+                const uint64_t tag = events[i].tag;
                 uint32_t ev = events[i].events;
 
                 // Only drain the wake count here. Queue work still runs once
@@ -6031,7 +7065,7 @@ inline void sub_reactor::loop() noexcept {
                 // reset, typically); draining into it cannot work. Abort so the
                 // peer is not left waiting on a stream that will never
                 // complete.
-                if (ev & EPOLLERR) {
+                if (ev & io_error) {
                     close_conn(c, "hup/err", false); continue;
                 }
                 // EPOLLHUP is not an error by itself. Linux raises it once both
@@ -6045,16 +7079,16 @@ inline void sub_reactor::loop() noexcept {
                 // the close reason read "hup/err", and any input the peer had
                 // already sent was dropped (measured: clean client close after
                 // the server's FIN -> reason "hup/err", aborted=1).
-                if (ev & EPOLLIN) {
-                    handle_read(c);
+                if (ev & io_read) {
+                    serve_readable(c);
                     if (c->sm.closed())
                         continue;
-                } else if (ev & EPOLLHUP) {
+                } else if (ev & io_hangup) {
                     // Nothing readable is left: both directions are shut and
                     // the read path has no EOF to report. End it.
                     close_conn(c, "hup/err", false); continue;
                 }
-                if (ev & EPOLLOUT) {
+                if (ev & io_write) {
                     handle_write(c);
                 }
             }
@@ -6064,13 +7098,25 @@ inline void sub_reactor::loop() noexcept {
             // the class contract): the calling thread is one stop() would have
             // to join.
             flush_close_callbacks();
+            if (!running_.load(std::memory_order_acquire) ||
+                !server_->is_running())
+                break;
             process_pending();
-            flush_close_callbacks();
+            if (!running_.load(std::memory_order_acquire) ||
+                !server_->is_running())
+                break;
 
-            auto now = std::chrono::steady_clock::now();
-            if (now - last_tick >= std::chrono::milliseconds(tick_ms)) {
-                last_tick = now;
-                do_tick();
+            if (now_ms() >= sweep_.next_due_ms()) {
+                const int64_t sweep_until_ms =
+                    now_ms() + k_sweep_catchup_ms;
+                do {
+                    do_tick();
+                } while (now_ms() >= sweep_.next_due_ms() &&
+                         now_ms() < sweep_until_ms);
+                // Sweep-initiated teardowns defer their callbacks and buffer
+                // release to pending_closes_; flush before parking in wait so
+                // an idle tick does not hold them until the next event.
+                flush_close_callbacks();
             }
         }
         publish_stats();
@@ -6079,6 +7125,7 @@ inline void sub_reactor::loop() noexcept {
         // failure flag; otherwise the server keeps serving on the survivors.
         // The lifecycle state stays untouched so a concurrent start() verdict
         // is not overwritten by a worker crash.
+        publish_stats();
         server_->on_reactor_failed(this);
     }
     // Reject submissions even when the loop failed rather than being stopped.
@@ -6127,6 +7174,7 @@ inline bool multi_reactor_server::init_listen_socket() noexcept {
             int zero = 0;
             setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof(zero));
         }
+        apply_accept_socket_options(fd);
         if (::bind(fd, p->ai_addr, p->ai_addrlen) < 0) {
             ::close(fd); continue;
         }
@@ -6134,6 +7182,8 @@ inline bool multi_reactor_server::init_listen_socket() noexcept {
             ::close(fd); continue;
         }
         listen_fd_ = fd;
+        accept_options_probed_ = false;
+        accept_options_inherited_ = false;
         // config::port == 0 asks the kernel to choose, and the number it chose
         // lives nowhere except on the socket. Without reading it back, a
         // default-config server starts, returns true, and is unreachable by any
@@ -6308,9 +7358,12 @@ inline void multi_reactor_server::warn_fd_ceiling() noexcept {
         // Descriptors the server needs besides one per connection: the accept
         // epoll + eventfd (2), one epoll + eventfd per reactor, and a small
         // margin. The old flat +64 under-counted from 32 reactors upwards.
+        // Use the count this run actually starts; ensure_reactor_slots()
+        // publishes it before this is called.
+        const size_t run_reactors = std::max<size_t>(
+            1, reactor_run_count_.load(std::memory_order_acquire));
         const uintmax_t overhead =
-            static_cast<uintmax_t>(
-                2 * (1 + cfg_.resolved_reactor_count())) + 16;
+            static_cast<uintmax_t>(2 * (1 + run_reactors)) + 16;
         const uintmax_t needed =
             static_cast<uintmax_t>(cfg_.max_connections) + overhead;
         // Compare in uintmax_t, never int: RLIM_INFINITY is "no limit", and
@@ -6357,7 +7410,8 @@ inline bool multi_reactor_server::start_reactors(int n_reactors) noexcept {
     try {
         reactors_.reserve(static_cast<size_t>(n_reactors));
         for (int i = 0; i < n_reactors; ++i)
-            reactors_.push_back(std::make_unique<sub_reactor>(i, this));
+            reactors_.push_back(
+                std::make_unique<sub_reactor>(i, this, tick_ms()));
     } catch (...) {
         return false;   // rollback_start() stops and clears the partial set
     }
@@ -6424,6 +7478,8 @@ inline void multi_reactor_server::rollback_start() noexcept {
         for (size_t i = 0; i < exposed; ++i) {
             reactor_slot& s = reactor_slots_[i];
             s.connections.store(0, std::memory_order_relaxed);
+            s.pool_free_rbuf.store(0, std::memory_order_relaxed);
+            s.pool_free_wbuf.store(0, std::memory_order_relaxed);
             s.last_progress_ms.store(0, std::memory_order_relaxed);
             s.dead.store(false, std::memory_order_relaxed);
             s.stalled.store(false, std::memory_order_relaxed);
@@ -6447,6 +7503,21 @@ inline bool multi_reactor_server::start() noexcept {
     start_rollback rollback{this};
 
     if (!validate_start_config()) return false;
+    // Size the global shard maps before any worker exists: a connect burst
+    // would otherwise rehash them under the exclusive shard lock while other
+    // reactors are trying to open or close connections.
+    try {
+        const size_t per_shard =
+            (static_cast<size_t>(cfg_.max_connections) + k_conn_shards - 1) /
+                k_conn_shards;
+        const size_t reserve_n = per_shard + per_shard / 4 + 1;
+        for (auto& shard : conn_shards_) {
+            std::unique_lock<std::shared_mutex> lk(shard.mutex);
+            shard.map.reserve(reserve_n);
+        }
+    } catch (...) {
+        return false;
+    }
     // Freeze the opt-in before any worker thread is created; workers read it
     // unsynchronized for the whole run.
     latency_histograms_ = cfg_.latency_histograms;
@@ -6528,13 +7599,16 @@ inline void multi_reactor_server::stop() noexcept {
     // Stop every reactor; is_running() already refuses new send_to /
     // close_connection
     for (auto& r : reactors_) r->stop();
-    reactors_.clear();
-    stop_handler_pool();
 
+    // Clear the shard maps while the reactor objects that own their
+    // connections are still alive: a shared_ptr dropped here must be able to
+    // reach a valid owner for its buffer release.
     for (auto& shard : conn_shards_) {
         std::unique_lock<std::shared_mutex> lk(shard.mutex);
         shard.map.clear();
     }
+    stop_handler_pool();
+    reactors_.clear();
     failed_.store(false, std::memory_order_release);
     life_.store(life::stopped, std::memory_order_release);
 }
@@ -6556,9 +7630,12 @@ inline bool multi_reactor_server::stop_gracefully(int timeout_ms) noexcept {
     // for every still-open id on every 10 ms pass made a connection that was
     // slow to drain collect one close request per pass -- on a large server
     // enough of them to fill the reactor queues, where they competed with the
-    // drain/park continuations the close itself depends on. Ask once per id;
-    // only a request the queue actually refused is retried. The connection's
-    // own linger deadline bounds the rest.
+    // drain/park continuations the close itself depends on. Ask once per id
+    // after a request returns true; a queue-full hand-off is already covered by
+    // close_wanted, so it is not asked again. A false return (unknown id, or a
+    // reactor that has stopped accepting) is retried on the next pass until it
+    // disappears or the deadline expires. The connection's own linger deadline
+    // bounds the rest.
     std::unordered_set<uint64_t> requested;
     while (now_ms() < deadline) {
         std::vector<uint64_t> ids;
@@ -6607,11 +7684,7 @@ inline void multi_reactor_server::wake_accept_loop() noexcept {
     // under accept_fd_mutex_, so a stop racing with accept-loop teardown can
     // never write into a recycled fd number.
     std::lock_guard<std::mutex> descriptors(accept_fd_mutex_);
-    if (wake_fd_ >= 0) {
-        uint64_t v = 1;
-        ssize_t r = ::write(wake_fd_, &v, sizeof(v));
-        (void)r;
-    }
+    accept_io_.wake();
 }
 
 inline bool multi_reactor_server::start_handler_pool() noexcept {
@@ -6651,8 +7724,8 @@ inline void multi_reactor_server::stop_handler_pool() noexcept {
     {
         std::lock_guard<std::mutex> lk(handler_mutex_);
         handler_queues_.clear();
-        handler_active_.clear();
-        handler_ready_.clear();
+        handler_ready_head_ = nullptr;
+        handler_ready_tail_ = nullptr;
         handler_queued_.store(0, std::memory_order_relaxed);
     }
 }
@@ -6665,17 +7738,21 @@ inline void multi_reactor_server::handler_worker() noexcept {
             std::unique_lock<std::mutex> lk(handler_mutex_);
             handler_cv_.wait(lk, [this] {
                 return !handler_running_.load(std::memory_order_acquire) ||
-                       !handler_ready_.empty();
+                       handler_ready_head_ != nullptr;
             });
             if (!handler_running_.load(std::memory_order_acquire)) return;
-            if (handler_ready_.empty()) continue;
-            conn_id = handler_ready_.front();
-            handler_ready_.pop_front();
-            auto it = handler_queues_.find(conn_id);
-            if (it == handler_queues_.end() || it->second.empty()) continue;
-            task = std::move(it->second.front());
-            it->second.pop_front();
-            handler_active_.insert(conn_id);
+            handler_conn* hc = handler_ready_head_;
+            if (hc == nullptr) continue;
+            handler_ready_head_ = hc->next_ready;
+            if (handler_ready_head_ == nullptr)
+                handler_ready_tail_ = nullptr;
+            hc->next_ready = nullptr;
+            hc->in_ready = false;
+            if (hc->queue.empty()) continue;
+            task = std::move(hc->queue.front());
+            hc->queue.pop_front();
+            hc->active = true;
+            conn_id = hc->id;
             handler_queued_.fetch_sub(1, std::memory_order_relaxed);
         }
         {
@@ -6689,11 +7766,23 @@ inline void multi_reactor_server::handler_worker() noexcept {
         }
         {
             std::lock_guard<std::mutex> lk(handler_mutex_);
-            handler_active_.erase(conn_id);
             auto it = handler_queues_.find(conn_id);
             if (it != handler_queues_.end()) {
-                if (!it->second.empty()) handler_ready_.push_back(conn_id);
-                else handler_queues_.erase(it);
+                handler_conn& hc = it->second;
+                hc.active = false;
+                if (!hc.queue.empty()) {
+                    if (!hc.in_ready) {
+                        hc.in_ready = true;
+                        hc.next_ready = nullptr;
+                        if (handler_ready_tail_ != nullptr)
+                            handler_ready_tail_->next_ready = &hc;
+                        else
+                            handler_ready_head_ = &hc;
+                        handler_ready_tail_ = &hc;
+                    }
+                } else if (!hc.in_ready) {
+                    handler_queues_.erase(it);
+                }
             }
         }
         handler_cv_.notify_one();
@@ -6703,6 +7792,7 @@ inline void multi_reactor_server::handler_worker() noexcept {
 inline bool multi_reactor_server::offload(uint64_t conn_id,
                                         std::function<void()> fn) noexcept {
     if (!handler_running_.load(std::memory_order_acquire)) return false;
+    bool inserted = false;
     try {
         std::lock_guard<std::mutex> lk(handler_mutex_);
         if (!handler_running_.load(std::memory_order_acquire)) return false;
@@ -6710,17 +7800,30 @@ inline bool multi_reactor_server::offload(uint64_t conn_id,
             cfg_.handler_queue_limit) {
             return false;
         }
-        auto& q = handler_queues_[conn_id];
-        const bool was_empty = q.empty();
-        q.push_back(std::move(fn));
+        auto res = handler_queues_.try_emplace(conn_id);
+        inserted = res.second;
+        handler_conn& hc = res.first->second;
+        hc.id = conn_id;
+        hc.queue.push_back(std::move(fn));
         handler_queued_.fetch_add(1, std::memory_order_relaxed);
-        if (was_empty &&
-            handler_active_.find(conn_id) == handler_active_.end()) {
-            handler_ready_.push_back(conn_id);
+        if (!hc.active && !hc.in_ready) {
+            hc.in_ready = true;
+            hc.next_ready = nullptr;
+            if (handler_ready_tail_ != nullptr)
+                handler_ready_tail_->next_ready = &hc;
+            else
+                handler_ready_head_ = &hc;
+            handler_ready_tail_ = &hc;
             handler_cv_.notify_one();
         }
         return true;
     } catch (...) {
+        if (inserted) {
+            std::lock_guard<std::mutex> lk(handler_mutex_);
+            auto it = handler_queues_.find(conn_id);
+            if (it != handler_queues_.end() && it->second.queue.empty())
+                handler_queues_.erase(it);
+        }
         return false;
     }
 }
@@ -6854,6 +7957,8 @@ inline bool multi_reactor_server::ensure_reactor_slots(size_t n) noexcept {
     for (size_t i = 0; i < exposed; ++i) {
         reactor_slot& s = reactor_slots_[i];
         s.connections.store(0, std::memory_order_relaxed);
+        s.pool_free_rbuf.store(0, std::memory_order_relaxed);
+        s.pool_free_wbuf.store(0, std::memory_order_relaxed);
         s.last_progress_ms.store(0, std::memory_order_relaxed);
         s.dead.store(false, std::memory_order_relaxed);
         s.stalled.store(false, std::memory_order_relaxed);
@@ -6880,6 +7985,8 @@ multi_reactor_server::reactor_stats() const {
         v.bytes_recv = s.bytes_recv.load(std::memory_order_relaxed);
         v.bytes_sent = s.bytes_sent.load(std::memory_order_relaxed);
         v.connections = s.connections.load(std::memory_order_relaxed);
+        v.pool_free_rbuf = s.pool_free_rbuf.load(std::memory_order_relaxed);
+        v.pool_free_wbuf = s.pool_free_wbuf.load(std::memory_order_relaxed);
         v.last_progress_ms =
             s.last_progress_ms.load(std::memory_order_relaxed);
         v.dead = s.dead.load(std::memory_order_acquire);
@@ -6985,27 +8092,21 @@ inline int multi_reactor_server::accept_wait_ms() const noexcept {
 // unwinding by hand.
 inline bool multi_reactor_server::open_accept_descriptors() noexcept {
     std::lock_guard<std::mutex> descriptors(accept_fd_mutex_);
-    epoll_fd_ = ::epoll_create1(EPOLL_CLOEXEC);
-    if (epoll_fd_ < 0) return false;
-    wake_fd_ = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-    if (wake_fd_ < 0) return false;
+    try {
+        accept_conn_batch_.reserve(k_conn_burst);
+    } catch (...) {
+        return false;
+    }
+    if (!accept_io_.open(REACTOR_WAKE_TAG)) return false;
     // Held back for EMFILE. Failure is not fatal: without it the accept loop
     // degrades to the old sleep-and-retry, which is worse but not wrong, and
     // salvage_descriptor_exhaustion checks for the -1.
     spare_fd_ = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
-    struct epoll_event ev{};
-    ev.events = EPOLLIN;
-    ev.data.fd = listen_fd_;
     if (fail_epoll_add_for_test_.load(std::memory_order_relaxed)) {
         fail_epoll_add_for_test_.store(false, std::memory_order_relaxed);
         return false;
     }
-    if (syscall_policy::epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, listen_fd_, &ev) !=
-        0)
-        return false;
-    ev.data.fd = wake_fd_;
-    return syscall_policy::epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, wake_fd_, &ev) ==
-           0;
+    return accept_io_.add(listen_fd_, io_read, ACCEPT_LISTEN_TAG) == 0;
 }
 
 inline void multi_reactor_server::close_accept_descriptors() noexcept {
@@ -7015,12 +8116,7 @@ inline void multi_reactor_server::close_accept_descriptors() noexcept {
     if (spare_fd_ >= 0) {
         ::close(spare_fd_); spare_fd_ = -1;
     }
-    if (wake_fd_ >= 0) {
-        ::close(wake_fd_); wake_fd_ = -1;
-    }
-    if (epoll_fd_ >= 0) {
-        ::close(epoll_fd_); epoll_fd_ = -1;
-    }
+    accept_io_.close();
     close_listen_socket();
 }
 
@@ -7086,19 +8182,20 @@ multi_reactor_server::salvage_descriptor_exhaustion(
     // the table full it reports EMFILE even when nothing is waiting. EAGAIN
     // here is that stale wake: the spare was spent and replaced and bought no
     // progress, so the caller returns to epoll_wait instead of spending the
-    // rest of this round's 64. EINTR and ECONNABORTED describe the attempt,
+    // rest of this round's 256. EINTR and ECONNABORTED describe the attempt,
     // not an empty queue, so the round keeps its budget and retries.
     if (victim < 0 && !accept_salvage_retries(victim_errno))
         return accept_salvage::stop;
     return accept_salvage::progress;
 }
 
-// Admission, options, peer keys and hand-off for one accepted socket. The
-// guard owns cfd on every path that does not hand it to a reactor.
-inline void multi_reactor_server::admit_accept(
-        int cfd, const struct sockaddr_storage& ss,
-        socklen_t slen) noexcept {
-    fd_guard cfd_guard(cfd);
+// Admission, options, peer keys and ticket for one accepted socket. The
+// entry's fd_guard owns the socket until it is moved into out; every failure
+// path leaves it to close and releases any ticket through its destructor.
+inline bool multi_reactor_server::prepare_accept(
+        accept_pending& entry, sub_reactor*& target,
+        sub_reactor::new_conn_task& out) noexcept {
+    fd_guard fd = std::move(entry.fd);
     bool reject = false;
     bool over_budget = false;
     if (admitted_.load() >= static_cast<size_t>(cfg_.max_connections))
@@ -7116,35 +8213,37 @@ inline void multi_reactor_server::admit_accept(
         if (over_budget)
             stats_.buffer_budget_rejections.fetch_add(
                 1, std::memory_order_relaxed);
-        return;   // cfd_guard closes it
+        return false;
     }
-
-    int one = 1;
-    setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY,  &one, sizeof(one));
-    setsockopt(cfd, SOL_SOCKET,  SO_KEEPALIVE, &one, sizeof(one));
-    int ka_idle = 30, ka_intvl = 10, ka_cnt = 3;
-    setsockopt(cfd, IPPROTO_TCP, TCP_KEEPIDLE,
-               &ka_idle, sizeof(ka_idle));
-    setsockopt(cfd, IPPROTO_TCP, TCP_KEEPINTVL,
-               &ka_intvl, sizeof(ka_intvl));
-    setsockopt(cfd, IPPROTO_TCP, TCP_KEEPCNT,
-               &ka_cnt, sizeof(ka_cnt));
-
     try {
-        std::string peer, ip_key;
-        peer_strings_from_sockaddr(ss, slen, &peer, &ip_key);
+        if (!accept_options_probed_) {
+            accept_options_probed_ = true;
+            accept_options_inherited_ = accept_socket_options_inherited(fd.fd);
+        }
+        if (!accept_options_inherited_)
+            apply_accept_socket_options(fd.fd);
 
-        sub_reactor* r = pick_reactor();
-        if (!r) {
-            // Every reactor is quarantined. The fd guard closes the socket;
-            // count the refusal so a dead pool is visible in rejected instead
-            // of looking like an accept that silently vanished.
-            stats_.rejected.fetch_add(1, std::memory_order_relaxed);
-            return;   // cfd_guard closes it
+        std::string peer;
+        std::optional<std::string> ip_key;
+        std::string* key_ptr = nullptr;
+        if (cfg_.max_connections_per_ip > 0) {
+            ip_key.emplace();
+            key_ptr = &*ip_key;
+        }
+        peer_strings_from_sockaddr(entry.ss, entry.slen, &peer, key_ptr);
+        if (!target) {
+            target = pick_reactor();
+            if (!target) {
+                // Every reactor is quarantined. The fd guard closes the
+                // socket; count the refusal so a dead pool is visible in
+                // rejected instead of looking like an accept that silently
+                // vanished.
+                stats_.rejected.fetch_add(1, std::memory_order_relaxed);
+                return false;
+            }
         }
 
-        uint64_t id = next_conn_id_.fetch_add(
-            1, std::memory_order_relaxed);
+        uint64_t id = next_conn_id_.fetch_add(1, std::memory_order_relaxed);
         // REACTOR_WAKE_TAG is 0. Skipping the wrap keeps that sentinel
         // unambiguous; the counter has to pass through 2^64 ids to get here,
         // so this is a formality that costs nothing.
@@ -7154,30 +8253,73 @@ inline void multi_reactor_server::admit_accept(
         // accepted is NOT bumped here: queueing a task is not a connection.
         // The reactor bumps it once the socket is registered in both maps, so
         // a task that fails during registration counts as rejected only.
-        auto admission = std::make_shared<admission_ticket>(
-            admitted_, stats_.buffer_bytes, per_conn_buffer_bytes_,
-            ip_table_, std::move(ip_key));
-        if (!admission->acquire_ip(cfg_.max_connections_per_ip)) {
-            // The ticket's destructor gives back the global count and byte
-            // reservation; no per-IP slot was taken.
-            stats_.rejected.fetch_add(1, std::memory_order_relaxed);
-            stats_.ip_rejections.fetch_add(1, std::memory_order_relaxed);
-            return;   // cfd_guard closes it
+        if (key_ptr) {
+            admission_ticket ticket(
+                admitted_, stats_.buffer_bytes, per_conn_buffer_bytes_,
+                ip_table_, std::move(*key_ptr));
+            if (!ticket.acquire_ip(cfg_.max_connections_per_ip)) {
+                // The ticket's destructor gives back the global count and
+                // byte reservation; no per-IP slot was taken.
+                stats_.rejected.fetch_add(1, std::memory_order_relaxed);
+                stats_.ip_rejections.fetch_add(1, std::memory_order_relaxed);
+                return false;
+            }
+            out.admission = std::move(ticket);
+        } else {
+            out.admission = admission_ticket(
+                admitted_, stats_.buffer_bytes, per_conn_buffer_bytes_);
         }
-        if (!r->submit_new_connection(std::move(cfd_guard), std::move(peer),
-                                      id, std::move(admission))) {
-            stats_.rejected.fetch_add(1, std::memory_order_relaxed);
-        }
+        out.id = id;
+        out.accepted_at_ms = entry.accepted_at_ms;
+        out.fd = std::move(fd);
+        out.peer = std::move(peer);
+        return true;
     } catch (...) {
-        // Before handoff, cfd_guard still owns the accepted socket.
+        // Before handoff, fd still owns the accepted socket.
         stats_.rejected.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+}
+
+// Dispatches one drained accept round. Bursts of consecutive sockets go to
+// one reactor through the batch enqueue, so a burst costs one mutex and one
+// wake per chunk; rounds shorter than a burst keep per-connection round-robin
+// so light load still spreads across reactors.
+inline void multi_reactor_server::flush_accept_batch(
+        accept_pending* batch, int count) noexcept {
+    if (count <= 0) return;
+    const bool chunked = static_cast<size_t>(count) >= k_conn_burst;
+    const size_t step = chunked ? k_conn_burst : 1;
+    for (size_t base = 0; base < static_cast<size_t>(count);) {
+        const size_t chunk = std::min(step, static_cast<size_t>(count) - base);
+        sub_reactor* target = nullptr;
+        accept_conn_batch_.clear();
+        for (size_t i = 0; i < chunk; ++i) {
+            accept_conn_batch_.emplace_back();
+            if (!prepare_accept(batch[base + i], target,
+                                accept_conn_batch_.back())) {
+                accept_conn_batch_.pop_back();
+            }
+        }
+        if (!accept_conn_batch_.empty()) {
+            const size_t n = accept_conn_batch_.size();
+            const size_t queued =
+                target->submit_new_connections(accept_conn_batch_.data(), n);
+            if (queued < n)
+                stats_.rejected.fetch_add(
+                    n - queued, std::memory_order_relaxed);
+        }
+        // Destroys moved-from and refused tasks: refused sockets close and
+        // their tickets release, exactly once.
+        accept_conn_batch_.clear();
+        base += chunk;
     }
 }
 
 inline multi_reactor_server::accept_wait_outcome
 multi_reactor_server::wait_for_accept_events(
-        struct epoll_event* events, int capacity, int& n) noexcept {
-    n = ::epoll_wait(epoll_fd_, events, capacity, accept_wait_ms());
+        io_event* events, int capacity, int& n) noexcept {
+    n = accept_io_.wait(events, capacity, accept_wait_ms());
     if (n >= 0) return accept_wait_outcome::events;
     if (errno == EINTR) {
         // A signal must not skip the only watchdog sample. Without this, a
@@ -7190,14 +8332,12 @@ multi_reactor_server::wait_for_accept_events(
 }
 
 inline bool multi_reactor_server::drain_accept_events(
-        const struct epoll_event* events, int n) noexcept {
+        const io_event* events, int n) noexcept {
     bool listen_ready = false;
     for (int i = 0; i < n; ++i) {
-        const int fd = events[i].data.fd;
-        if (fd == wake_fd_) {
-            uint64_t v = 0;
-            ssize_t r = ::read(wake_fd_, &v, sizeof(v)); (void)r;
-        } else if (fd == listen_fd_) {
+        if (events[i].tag == REACTOR_WAKE_TAG) {
+            accept_io_.drain_wake();
+        } else if (events[i].tag == ACCEPT_LISTEN_TAG) {
             listen_ready = true;
         }
     }
@@ -7207,15 +8347,26 @@ inline bool multi_reactor_server::drain_accept_events(
 inline multi_reactor_server::accept_batch_outcome
 multi_reactor_server::accept_ready_connections() noexcept {
     // Bounded, so a flood of new connections cannot starve the other fds.
-    constexpr int k_max_accept_per_round = 64;
+    // Sockets are buffered for the whole round, then dispatched in bursts;
+    // errors still flush what was already accepted before they stop or salvage.
+    std::array<accept_pending, k_max_accept_per_round> pending;
+    int pending_count = 0;
+    auto flush = [&]() noexcept {
+        if (pending_count > 0) {
+            flush_accept_batch(pending.data(), pending_count);
+            pending_count = 0;
+        }
+    };
     for (int k = 0; k < k_max_accept_per_round; ++k) {
-        struct sockaddr_storage ss{};
-        socklen_t slen = sizeof(ss);
-        int cfd = syscall_policy::accept4(
-            listen_fd_, (struct sockaddr*)&ss, &slen,
-            SOCK_NONBLOCK | SOCK_CLOEXEC);
+        accept_pending& slot = pending[pending_count];
+        slot.slen = sizeof(slot.ss);
+        const int cfd = syscall_policy::accept4(
+            listen_fd_, reinterpret_cast<struct sockaddr*>(&slot.ss),
+            &slot.slen, SOCK_NONBLOCK | SOCK_CLOEXEC);
         if (cfd >= 0) {
-            admit_accept(cfd, ss, slen);
+            slot.fd = fd_guard(cfd);
+            slot.accepted_at_ms = now_ms();
+            ++pending_count;
             continue;
         }
         if (errno == EINTR) continue;
@@ -7224,17 +8375,24 @@ multi_reactor_server::accept_ready_connections() noexcept {
         // asks for a short backoff, or ends this round. It never ends the
         // thread: the next readable event gets another round.
         if (accept_errno == EMFILE || accept_errno == ENFILE) {
+            flush();
             const accept_salvage action =
                 salvage_descriptor_exhaustion(accept_errno);
-            if (action != accept_salvage::stop) {
-                if (action == accept_salvage::backoff)
-                    std::this_thread::sleep_for(
-                        std::chrono::milliseconds(1));
-                continue;
+            // Back off on both non-progress outcomes. The listener can stay
+            // readable with no descriptor to accept into, so returning to
+            // epoll_wait without yielding would spin this thread at full CPU.
+            if (action == accept_salvage::backoff ||
+                action == accept_salvage::stop) {
+                std::this_thread::sleep_for(
+                    std::chrono::milliseconds(1));
             }
+            if (action == accept_salvage::progress) continue;
+            return accept_batch_outcome::round_stopped;
         }
+        flush();
         return accept_batch_outcome::round_stopped;
     }
+    flush();
     return accept_batch_outcome::round_done;
 }
 
@@ -7259,7 +8417,7 @@ inline void multi_reactor_server::accept_loop(
         fail(); return;
     }
 
-    std::array<struct epoll_event, 64> events{};
+    std::array<io_event, 64> events{};
     while (accepting_.load(std::memory_order_acquire) && is_running()) {
         // Reap before parking in epoll_wait. A failed reactor wakes this thread
         // through wake_accept_loop(), so at most one iteration passes between
@@ -7418,21 +8576,36 @@ inline bool multi_reactor_server::close_connection(uint64_t conn_id) noexcept {
     // fall back to the queued path from the moment the close starts being
     // queued, not from the moment the caller returns: otherwise a handler
     // already in flight can pass the fast-path check while the close task is
-    // being appended, and write ahead of it (R9-4).
-    c->sm.note_close_request();
+    // being appended, and write ahead of it (R9-4). Only the first request
+    // enqueues a close_task; a repeated close is already closing and returns
+    // true without letting a second task overtake queued replies.
+    if (!c->sm.note_close_request()) {
+        if (!is_running() || !c->owner || !c->owner->accepting())
+            return false;
+        return true;
+    }
     if (!c->owner->submit_close(conn_id)) {
-        // The queue refused the task, but the request is still honoured:
-        // close_wanted gives it to do_tick's sweep, which performs the same
-        // drain-then-close the task would have. The count stays incremented so
-        // a send racing this path keeps taking the queued branch, and the
-        // refusal is still visible as close_requests_dropped.
+        // A refused queue hand-off has two causes, and the difference decides
+        // whether this call can promise a close.
         //
-        // Returns true, not false: the close is going to happen, and reporting
-        // failure here made callers retry a request that was already
-        // guaranteed -- stop_gracefully() did exactly that, bumping
-        // close_requests once per 10 ms pass for every connection whose task
-        // the queue had refused, and competing with the drain it was waiting
-        // for.
+        // A full queue is recoverable: close_wanted gives the request to
+        // do_tick's sweep, which performs the same drain-then-close the task
+        // would have. Return true -- reporting failure here made callers retry
+        // a request that was already guaranteed, bumping close_requests once
+        // per 10 ms pass and competing with the drain they were waiting for.
+        //
+        // A reactor that has stopped accepting, or a server that has entered
+        // stopping, will never run that sweep; shutdown's cleanup owns the
+        // connection from here. Report that as "nothing to close" rather than
+        // promising a close this call cannot arrange. The server check is the
+        // one that matters during a concurrent stop(): stop() sets life to
+        // stopping before it waits for the submission lock this call holds,
+        // so enqueue can refuse while is_running() was true a moment ago.
+        if (!is_running() || !c->owner->accepting()) {
+            stats_.close_requests_dropped.fetch_add(
+                1, std::memory_order_relaxed);
+            return false;
+        }
         c->sm.post_close_wanted();
         stats_.close_requests_dropped.fetch_add(1, std::memory_order_relaxed);
         return true;

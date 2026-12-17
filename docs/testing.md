@@ -1,6 +1,6 @@
 # Testing
 
-Fifteen suites, seventeen runs, three configurations. `verify/run.sh` is the
+Nineteen suites, twenty-one runs, three configurations. `verify/run.sh` is the
 authority; `CMakeLists.txt` mirrors it for `ctest`. What follows is how a suite
 is written, and why the client half of every one of them now lives in a single
 file.
@@ -9,7 +9,7 @@ file.
 
 ```
 bash verify/run.sh                               # plain only
-ENABLE_ASAN=1 ENABLE_TSAN=1 bash verify/run.sh   # 51 configurations
+ENABLE_ASAN=1 ENABLE_TSAN=1 bash verify/run.sh   # 63 configurations
 ```
 
 Each run is a separate build: ASan and TSan cannot be linked into one binary, and
@@ -46,6 +46,25 @@ receive buffer.
 the byte order the reactor used before it, and drives 200000 deterministic
 inputs through the fuzz entry point. `verify/fuzz/decode_header.dict` is the
 word list for running that same entry point under clang's libFuzzer.
+
+### Latency and sweep suites
+
+Four suites cover the tail-latency changes directly. `sweep_slices.cpp`
+asserts that 3000 idle connections (and a 600-connection two-reactor case) are
+closed no earlier than their timeout and no later than one tick plus slack,
+that one slice never visits the whole table, and that churn and a connect burst
+past the pre-sized map leave no unclosed connection. `sweep_cursor.cpp` drives
+the cursor directly over a real `conn_table`: one cycle visits every connection
+exactly once in the planned slices, due times are spaced across the tick, a
+slice's overshoot is bounded by one bucket chain, and a rehash restarts the
+cycle without losing a connection. `write_through.cpp` covers
+a FIN behind a request, replies that cannot be written at once, frames split
+across segments, and simultaneous bursts. `review_stress.cpp` checks zero-copy
+payload integrity across the ring wrap and coalesced eventfd wakeups against an
+idle reactor. The measurements behind the sweep constants — including why
+`k_sweep_catchup_ms` is 8 ms and what changes at 16/32/64 — are in
+[deadline-sweep.md](deadline-sweep.md); `verify/bench/latency.cpp` and
+`verify/bench/busy_sweep.cpp` reproduce them.
 
 The machine is generated. `tools/conn_fsm_spec.h` holds the rules;
 `tools/gen_conn_fsm.cpp` derives the table and rewrites the header's generated
@@ -96,6 +115,19 @@ linked into a binary must see the same `syscall_policy` alias; `run.sh` and
 CMake compile this suite as its own target for that reason. Each case asserts
 both that its policy knob was consumed and that the observable result changed,
 so the suite tests the injection path rather than the loopback socket.
+
+### The I/O backend seam
+
+Readiness and wakeups go through `io_backend`, selected at compile time before
+the header is included. The default `epoll_io_backend` forwards `epoll_ctl` and
+the wake write through `syscall_policy`, while `epoll_create1`, `eventfd`,
+`epoll_wait` and the wake read stay inside the backend. `io_event` carries
+backend-neutral `io_read` / `io_write` / `io_error` / `io_hangup` bits and a
+64-bit tag. `verify/suites/io_backend.cpp` tests the default backend directly
+(neutral read/write flags, hangup, tag preservation, wake and close);
+`verify/suites/io_backend_policy.cpp` defines `TCP_SERVER_IO_BACKEND` before the
+header and runs a server on a recording backend, asserting that every open,
+registration, wait, wake, removal and close passed through the replacement.
 
 ### Latency histograms
 
@@ -194,7 +226,7 @@ after a reset has been reported once, `recv()` returns 0, which is
 indistinguishable from an orderly FIN, so a second `expect_close(fin)` relabelled a
 reset connection as a clean one. `peer` now remembers what it observed.
 
-running the full 51 configurations -- not only the suites that were touched --
+running the full 63 configurations -- not only the suites that were touched --
 caught the other: `port_is_listening` closed its probe descriptor twice when the
 connect succeeded, and the second close could land on a descriptor number the
 accept loop had just handed out. TSan reported it once, in a suite the change had

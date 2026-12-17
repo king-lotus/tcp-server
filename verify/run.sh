@@ -82,6 +82,18 @@ build() {
         -o "$out/tcp_server_fsm_test"
     g++ "${base_flags[@]}" "$@" verify/suites/latency_histograms.cpp \
         -o "$out/latency_histograms"
+    g++ "${base_flags[@]}" "$@" verify/suites/sweep_slices.cpp \
+        -o "$out/sweep_slices"
+    g++ "${base_flags[@]}" "$@" verify/suites/sweep_cursor.cpp \
+        -o "$out/sweep_cursor"
+    g++ "${base_flags[@]}" "$@" verify/suites/write_through.cpp \
+        -o "$out/write_through"
+    g++ "${base_flags[@]}" "$@" verify/suites/review_stress.cpp \
+        -o "$out/review_stress"
+    g++ "${base_flags[@]}" "$@" verify/suites/io_backend.cpp \
+        -o "$out/io_backend"
+    g++ "${base_flags[@]}" "$@" verify/suites/io_backend_policy.cpp \
+        -o "$out/io_backend_policy"
     # The seam suite selects its policy in this TU only; a second
     # policy in the same binary would be an ODR violation.
     g++ "${base_flags[@]}" "$@" \
@@ -126,6 +138,12 @@ run_all() {
                    "frame_codec:$out/frame_codec" \
                    "tcp_server_fsm_test:$out/tcp_server_fsm_test" \
                    "latency_histograms:$out/latency_histograms" \
+                   "sweep_slices:$out/sweep_slices" \
+                   "sweep_cursor:$out/sweep_cursor" \
+                   "write_through:$out/write_through" \
+                   "review_stress:$out/review_stress" \
+                   "io_backend:$out/io_backend" \
+                   "io_backend_policy:$out/io_backend_policy" \
                    "syscall_seam:$out/syscall_seam"; do
         local name="${attempt%%:*}"
         local cmd="${attempt#*:}"
