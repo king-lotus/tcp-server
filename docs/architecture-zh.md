@@ -120,7 +120,7 @@ while (running && server->is_running()) {
 }
 ```
 
-`read_head_` 非空时 `epoll_wait` 超时为 0：本 reactor 还有欠读的连接，处理完再等。
+`read_head_` 非空时 `io_backend::wait` 超时为 0：本 reactor 还有欠读的连接，处理完再等。
 `do_tick()` 由 `sweep_cursor::next_due_ms()` 驱动：每个 `tick_ms` 开始一轮 deadline sweep，一轮被
 切成多个切片，切片按计划分散在整个周期内。reactor 跟得上事件批次时，每条连接在
 每个 tick 内被访问一次，期限在一个 tick 内触发；handler 批次很长、或大量连接同时
@@ -166,7 +166,7 @@ while (running && server->is_running()) {
 ## 4. 读路径
 
 ```
-epoll LT EPOLLIN
+level-triggered io_read
   → handle_read(c)
       预算：每次最多 64 KiB / 256 帧
       recv() 直接写进 rbuf 的连续可写段
@@ -267,7 +267,7 @@ server.set_message_handler(
 reactor 线程（队列路径）
   ├─ process_pending() 取出任务
   ├─ wbuf.write(frame)
-  ├─ arm_write(c)（按需打开 EPOLLOUT）
+  ├─ arm_write(c)（按需打开 io_write）
   └─ handle_write → drain_wbuf_to_socket
        每次最多写 write_budget_bytes
        帧的最后一个字节到达内核 → frames_sent++、bytes_sent += n
@@ -306,7 +306,7 @@ function-pointer table。发送仍分配 frame vector，owner 快路径两者都
    这 64 个槽位留给 close/drain/park/new-connection，避免回复风暴拒绝掉推进关闭
    所必需的任务。
 3. **读侧水位线**：`pending_bytes` 超过 `read_high_watermark_bytes` 时，reactor
-   停在帧边界、取消 `EPOLLIN`，让 TCP 对发送方施加压力；降到
+   停在帧边界、取消 `io_read`，让 TCP 对发送方施加压力；降到
    `read_low_watermark_bytes` 及以下再恢复。暂停期间跳过帧装配超时扫描，
    空闲超时仍按“最近收到字节或最近写出字节”计算。关闭请求会越过暂停，
    由 `close_input_bytes` 与 `close_linger_ms` 继续封顶。
@@ -345,7 +345,7 @@ function-pointer table。发送仍分配 frame vector，owner 快路径两者都
    管道、只剩 `close_linger_ms` 兜底——那等于把「我们不再理这个对端」的决定权
    交给对端。
 2. **排空输出**：`park_close()` 置 `closing=true`，把 wbuf 里已有的字节尽量写进
-   内核；写不完就打开 `EPOLLOUT`，由 `handle_write` 继续。
+   内核；写不完就打开 `io_write`，由 `handle_write` 继续。
 3. **发 FIN**：wbuf 空了以后 `shutdown(SHUT_WR)`。关闭**之前**已经排队的应答
    仍会被写出；`closing` 拒绝的是关闭之后的新提交。
 4. **等对端 FIN**：继续读，直到 `recv` 返回 0（对端 FIN）。整个关闭从
@@ -400,7 +400,7 @@ cleanup 完成。
 
 | 配置 | 默认 | 作用 |
 |---|---|---|
-| `tick_ms` | 500 | deadline sweep 的周期：空闲/linger/帧装配期限由切片检查；也是 `epoll_wait` 的基准超时 |
+| `tick_ms` | 500 | deadline sweep 的周期：空闲/linger/帧装配期限由切片检查；也是 `io_backend::wait` 的基准超时 |
 | `idle_timeout_ms` | 120000 | 超过这么久没收到任何字节，优雅关闭连接 |
 | `frame_assembly_timeout_ms` | `0`（= 5 × `idle_timeout_ms`） | 一个帧从第一个字节到装配完成的上限；超时中止连接 |
 | `close_linger_ms` | 5000 | 一次优雅关闭的总预算，从关闭被 park 起算：排空 wbuf、发 FIN、等对端 FIN；超时中止 |
@@ -435,7 +435,7 @@ cleanup 完成。
 | `idle_timeout_ms` | `120000` | 空闲关闭阈值，必须 > 0 |
 | `frame_assembly_timeout_ms` | `0` | 0 = `5 × idle_timeout_ms`；正数为绝对毫秒；必须 >= 0 |
 | `tick_ms` | `500` | 定时器粒度，必须 > 0 |
-| `reactor_stall_timeout_ms` | `0` | reactor 停滞看门狗；0 关闭，否则必须 >= `max(100, 2 × tick_ms)`（一轮循环 = `tick_ms` 的 `epoll_wait` + 循环体）；accept 线程至少每 `min(500 ms, timeout/2)` 采样一次。停滞有两个后果：计一次 `reactor_stalls` 并打日志；**新连接不再投给该 reactor**（`reactor_stall_skips`），直到它连续一个完整窗口有进展才恢复。既有连接不动，服务器不停 |
+| `reactor_stall_timeout_ms` | `0` | reactor 停滞看门狗；0 关闭，否则必须 >= `max(100, 2 × tick_ms)`（一轮循环 = `tick_ms` 的 backend wait + 循环体）；accept 线程至少每 `min(500 ms, timeout/2)` 采样一次。停滞有两个后果：计一次 `reactor_stalls` 并打日志；**新连接不再投给该 reactor**（`reactor_stall_skips`），直到它连续一个完整窗口有进展才恢复。既有连接不动，服务器不停 |
 | `rbuf_capacity` | `MAX_FRAME_SIZE` (65544) | 读缓冲；必须 >= 65544 |
 | `wbuf_capacity` | `MAX_FRAME_SIZE` (65544) | 写缓冲；必须 >= 8 |
 | `max_pending_bytes` | `MAX_FRAME_SIZE` (65544) | 单连接待发软上限；启动时会被压到 `<= wbuf_capacity` |
@@ -493,9 +493,9 @@ cleanup 完成。
 | `frame_assembly_timeouts` | 不完整帧超过 `frame_assembly_timeout_ms`（字节仍在到达） |
 | `sweep_slices` | deadline sweep 已运行的切片数；连接少时每 tick 一片，连接多时把一轮扫描分摊到 tick 内。切片同时执行它选出的关闭动作，所以这是工作量计数，不是延迟保证 |
 | `sweep_slice_max` | 单个切片访问过的最大连接数；分片生效时稳定在每切片上限（通常 128，`tick_ms` 槽位不足时最高 1024），与连接总数无关。它是工作量分配指标，不是停顿/延迟上界；读到 1024 说明上限生效，而不是分片失效 |
-| `epoll_ctl_errors` | `epoll_ctl` 失败 |
+| `epoll_ctl_errors` | backend 的 `add`/`mod` 注册失败（默认后端即 `epoll_ctl` 失败） |
 | `reactor_failures` | reactor 线程异常退出。该 reactor 被隔离：不再接新连接、其连接全部重置（关闭原因 `reactor failure`）；只要还有别的 reactor 存活，服务器继续服务 |
-| `accept_thread_failures` | accept 线程在运行时失败（`epoll_wait` 返回错误或 accept 循环抛异常）。启动时的描述符建立失败由 `start()` 报告，不计入此计数器。与 reactor 失败不同，它总是致命的：没有别的线程接受连接，服务器随即停止。与 `reactor_failures` 分开计数，便于和 `reactor_stats()` 对账 |
+| `accept_thread_failures` | accept 线程在运行时失败（backend `wait` 返回错误或 accept 循环抛异常）。启动时的描述符建立失败由 `start()` 报告，不计入此计数器。与 reactor 失败不同，它总是致命的：没有别的线程接受连接，服务器随即停止。与 `reactor_failures` 分开计数，便于和 `reactor_stats()` 对账 |
 | `reactor_stalls` | stall watchdog 发现某 reactor 超过 `reactor_stall_timeout_ms` 未完成一轮循环；每个"停滞 episode"计一次（连续一个完整窗口恢复后才算结束）；采样间隔不超过 `min(500 ms, timeout/2)`，更短的瞬态可能落在两次采样之间；只在服务器运行中采样；不停服 |
 | `reactor_stall_skips` | 本该投给停滞 reactor 的新连接改投给了存活 reactor。按连接计一次，不按被跳过的 reactor 计。看门狗关闭时为 0；全部 reactor 都停滞时也为 0（此时宁可按原轮转投递，也不拒绝连接） |
 | `handler_installs_refused` | `set_message_handler` / `set_conn_state_handler` / `set_close_handler` 在服务器未完全停止时被调用，或安装本身失败，handler 保持原样。worker 无同步地读这些 `std::function`，运行中替换是数据竞争而非"重新配置" |
@@ -504,7 +504,7 @@ cleanup 完成。
 | `pending_tasks_depth` | 当前队列深度（gauge） |
 | `eof_reads` | `recv` 返回 0 的次数（对端 FIN） |
 | `close_requests_dropped` | `close_connection` 的队列投递被拒；队列满时由 `do_tick` 完成，生命周期拒绝时由 shutdown cleanup 完成（计数表示队列压力） |
-| `read_pauses` | 读侧背压触发次数（`pending_bytes` 越过高位、取消 `EPOLLIN`） |
+| `read_pauses` | 读侧背压触发次数（`pending_bytes` 越过高位、取消 `io_read`） |
 | `epipe_writes` | `sendmsg` 返回 EPIPE（预期为 0，用于验证不可达路径） |
 | `close_callbacks_dropped` | 关闭回调因分配失败被丢弃（预期为 0） |
 | `callback_exceptions` | 关闭侧回调抛异常（已捕获并计数，进程继续运行） |
@@ -522,12 +522,12 @@ false sharing；同一个计数器（例如 `frames_sent`）仍由多个 reactor
 
 ### 9.1 reactor 隔离（quarantine）
 
-单个 reactor 的循环因异常或 `epoll_wait` 失败退出时，它把自己标记为 dead，
+单个 reactor 的循环因异常或 backend `wait` 失败退出时，它把自己标记为 dead，
 `reactor_failures` 加一，但**不会**立即让服务器失效。`live_reactors_` 是一个
 原子计数，在任何 reactor 线程启动前就被设为整组 reactor 的数量（某个
 `start()` 拒绝则减一）；只要它还大于零，`is_running()` 保持为真：
 accept 线程每轮调用
-`reap_dead_reactors()` 把这个 reactor `join` 掉、关闭它的 epoll/eventfd，
+`reap_dead_reactors()` 把这个 reactor `join` 掉、关闭它的 backend poller/wake fd，
 `pick_reactor()` 跳过它，因此它不再接新连接；它原有的连接在退出前的
 `cleanup("reactor failure")` 中全部以 RST 重置。最后一个存活 reactor 失败
 （`live_reactors_` 的递减返回 1）或 accept 线程失败时，才会调用 `fail()`，
@@ -809,7 +809,7 @@ python3 -m cpplint include/tcp-server-mt.h
   会中止它并计入 `frame_assembly_timeouts`。读侧背压暂停期间该期限不扫描
   （不读是本地输出积压，不是对端 dribble）；恢复读时重新计时。
   暂停期间对端 FIN 不会产生事件，要等恢复读或空闲回收；
-  对端 RST 仍以 `EPOLLERR` 立即中止。`rbuf_capacity` 和 TCP keepalive 仍是
+  对端 RST 仍以 `io_error` 立即中止。`rbuf_capacity` 和 TCP keepalive 仍是
   内存/死连接的第二道约束。如果合法客户端需要更久来装配一个最大帧，应显式调大
   该值。
 - **handler 不能抛异常**，也不能在回调里销毁 server。

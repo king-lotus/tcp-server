@@ -999,9 +999,10 @@ struct server_stats {
     // queue, so it does not touch either.
     alignas(64) std::atomic<uint64_t> pending_tasks_total{0};
     alignas(64) std::atomic<uint64_t> pending_tasks_depth{0};  // queue gauge
-    // recv returned 0 (peer's FIN). Under level-triggered epoll a peer that has
-    // half-closed makes epoll_wait hand back the same EPOLLIN every time, so
-    // this doubles as a probe for whether the reactor is spinning on one FIN:
+    // recv returned 0 (peer's FIN). Under level-triggered readiness (the
+    // epoll backend) a peer that has half-closed makes wait hand back the
+    // same io_read every time, so this doubles as a probe for whether the
+    // reactor is spinning on one FIN:
     // across a parked drain it should barely move.
     std::atomic<uint64_t> eof_reads{0};
     // close_connection() sent, then refused either by a full queue or by a
@@ -1013,13 +1014,14 @@ struct server_stats {
     // where a delayed close is not.
     std::atomic<uint64_t> close_requests_dropped{0};
     // Read-side backpressure engaged: pending output crossed the high
-    // watermark and EPOLLIN was dropped. Counts transitions, not bytes.
+    // watermark and io_read was dropped. Counts transitions, not bytes.
     std::atomic<uint64_t> read_pauses{0};
     // sendmsg returned EPIPE: the peer sent RST, so this socket will never take
     // another byte. Reaching it takes a narrow window. A RST that is already
-    // pending turns the next event into EPOLLHUP/EPOLLERR, which loop() handles
-    // before it looks at EPOLLOUT; and once our own FIN is out, the fin_sent
-    // guards in handle_write and park_close return before the drain is tried.
+    // pending turns the next event into io_hangup/io_error, which loop()
+    // handles before it looks at io_write; and once our own FIN is out, the
+    // fin_sent guards in handle_write and park_close return before the drain
+    // is tried.
     // So this is expected to stay at 0. The counter exists to keep that
     // expectation checkable: one increment means one of those guards has a hole
     // and the write path needs another look.
@@ -1187,7 +1189,7 @@ struct admission_ticket {
 // `wbuf.empty()` at each call site -- a fact none of them said out loud.
 enum class drain_outcome {
     drained,   // wbuf is empty: everything owed has reached the kernel
-    stalled,   // fair-share budget spent, or EAGAIN: EPOLLOUT will resume it
+    stalled,   // fair-share budget spent, or EAGAIN: io_write will resume it
     dead,      // EPIPE: this socket's write direction is finished, permanently
     error,     // any other failure: fatal
 };
@@ -1226,11 +1228,11 @@ enum class close_action {
 //          open and draining may go straight to closing (idle timeout, and a
 //          close that has nothing left to serve); any phase may go to closed.
 //   read   active | paused | eof.
-//          paused is read-side backpressure (EPOLLIN dropped); eof is the
+//          paused is read-side backpressure (io_read dropped); eof is the
 //          peer's FIN. A close resumes a paused connection as part of entering
 //          draining or closing, which is why the machine does it rather than
 //          the caller.
-//   write  EPOLLOUT wanted or not.
+//   write  io_write wanted or not.
 //   round  whether a serving round is on the stack, and which side owns the
 //          one queue round a close or a peer FIN may spend waiting for replies
 //          to land (none | close | peer_closed).
@@ -1293,7 +1295,7 @@ struct conn_facts {
     size_t pending = 0;     // pending_bytes: reserved, not yet in the kernel
 };
 
-// An implied resume of reads, for the reactor to apply (EPOLL_CTL_MOD, the
+// An implied resume of reads, for the reactor to apply (a backend MOD, the
 // frame-assembly deadline shift, the continuation). resumed == false means the
 // connection was not paused and there is nothing to apply.
 struct read_resume {
@@ -2797,7 +2799,7 @@ constexpr conn_step transition(conn_state_id s, conn_event e,
 // structurally absent where the state cannot have it.
 //   stamp_ms  One slot, read two ways, because the two uses never coexist (a
 //             paused connection is never closing). In a read=paused state: when
-//             EPOLLIN was dropped. In closing/fin_sent: when the close was
+//             io_read was dropped. In closing/fin_sent: when the close was
 //             parked. Everywhere else it is zero.
 //   budget    The input a graceful close still owes the peer: the bytes
 //             buffered and unserved when the close was first requested,
@@ -2820,7 +2822,7 @@ struct conn_state {
     bool        in_round() const noexcept { return in_round_of(id); }
     close_round round() const noexcept { return round_of(id); }
 
-    // The paused payload: when EPOLLIN was dropped (zero unless paused).
+    // The paused payload: when io_read was dropped (zero unless paused).
     int64_t paused_at_ms() const noexcept {
         return read() == read_mode::paused ? stamp_ms : 0;
     }
@@ -2906,7 +2908,7 @@ inline conn_step step(conn_state& s, conn_event e, guard g,
 
 // ----- read side -----
 
-// Take EPOLLIN away. False when it may not (already paused, peer FIN seen,
+// Take io_read away. False when it may not (already paused, peer FIN seen,
 // closed, parked, or inside a serving round): the caller does nothing.
 inline bool on_pause(conn_state& s, int64_t now) noexcept {
     conn_inputs in; in.now = now;
@@ -3017,7 +3019,7 @@ inline close_action on_input_defer_failed(conn_state& s) noexcept {
 }
 
 // What to do after a wbuf drain. dead/error end the connection; stalled leaves
-// the rest to a later EPOLLOUT; drained means wbuf is empty and the close
+// the rest to a later io_write; drained means wbuf is empty and the close
 // decision (FIN or otherwise) is made by the caller.
 inline close_action on_drain_result(drain_outcome r) noexcept {
     if (r == drain_outcome::error || r == drain_outcome::dead)
@@ -3130,7 +3132,7 @@ class conn_machine {
     }
     // The peer's FIN has been seen (recv returned 0). Set once, in handle_read;
     // handle_write consults it to finish a parked close deterministically the
-    // moment the drain completes, instead of waiting for a spurious EPOLLIN.
+    // moment the drain completes, instead of waiting for a spurious io_read.
     bool peer_closed() const noexcept { return st_.read() == read_mode::eof; }
     bool write_armed() const noexcept { return st_.write_armed(); }
     bool backpressure_applies() const noexcept {
@@ -3245,9 +3247,10 @@ struct connection {
     //
     // Last time a byte arrived from this peer, not last time a frame was
     // completed: an idle deadline is a promise about silence, and a peer
-    // dribbling one large frame over a slow link is not silent. Stamped only
-    // where bytes arrive (handle_read); parsing does not touch it, so a frame
-    // that completes late cannot extend the deadline.
+    // dribbling one large frame over a slow link is not silent. Initialised
+    // from the accept timestamp (handle_task) and refreshed only where bytes
+    // arrive (handle_read); parsing does not touch it, so a frame that
+    // completes late cannot extend the deadline.
     // Consequence: a peer that sends bytes which never complete a frame is not
     // idle-reclaimed. It is bounded by frame_assembly_timeout_ms instead (see
     // do_tick), by rbuf (a frame larger than rbuf_capacity is closed as
@@ -3357,7 +3360,7 @@ struct connection {
     // stays compiled so a suite need not depend on a debug build. A null return
     // means legal. Deliberately legal intermediates include a detached fd
     // before the closed phase (rejected-connection rollback), a paused
-    // connection being torn down, EPOLLOUT still armed just after our FIN, a
+    // connection being torn down, io_write still armed just after our FIN, a
     // close drain whose second request has set closing, and a drain whose
     // handler tore the connection down. In the last case in_round remains set
     // until handle_read returns, even though the descriptor is already gone.
@@ -4341,7 +4344,7 @@ class multi_reactor_server {
         // enforces its own minimum, so a tiny value is clamped, not refused.
         size_t      socket_send_buffer_bytes = 0;
         // Read-side backpressure. Above the high mark the reactor stops
-        // reading (and drops EPOLLIN) until pending output falls to the low
+        // reading (and drops io_read) until pending output falls to the low
         // mark; this is what lets a slow-but-alive client be slowed down
         // instead of reset when its replies back up. 0 means "decide for me":
         // high = 3/4 of the effective max_pending_bytes, low = high / 2.
@@ -5613,7 +5616,7 @@ inline void sub_reactor::arm_write(connection* c) noexcept {
     state_guard guard(c);
     // Nothing asked for can ever leave a dead write side, and asking for it
     // each time bytes arrive would spin this reactor on level-triggered
-    // EPOLLOUT for the rest of the connection's life.
+    // io_write for the rest of the connection's life.
     if (c->fd < 0 || !c->sm.on_set_write(true)) return;
     // Inside this connection's service window the registration is settled once,
     // at the end of it (serve_readable): the reply is usually on the wire by
@@ -5625,11 +5628,11 @@ inline void sub_reactor::arm_write(connection* c) noexcept {
 inline void sub_reactor::disarm_write(connection* c) noexcept {
     state_guard guard(c);
     // Target state, not a toggle: the machine's write flag says what the
-    // EPOLLOUT bit should be, so the transition is skipped when the bit is
+    // io_write bit should be, so the transition is skipped when the bit is
     // already right and issued when it is not. The two are not the same
     // question -- a park_close that drains completely sends its FIN without
     // having disarmed, so the flag can still be true past our shutdown, and
-    // skipping the MOD on the stale EPOLLOUT that follows would leave a
+    // skipping the MOD on the stale io_write that follows would leave a
     // half-closed connection spinning on a level-triggered event it can never
     // consume.
     if (c->fd < 0) return;
@@ -5644,7 +5647,7 @@ inline void sub_reactor::disarm_write(connection* c) noexcept {
 }
 
 // Stop reading from the kernel: the peer has more requests than we are willing
-// to have in flight. Dropping EPOLLIN is what applies TCP backpressure; the
+// to have in flight. Dropping io_read is what applies TCP backpressure; the
 // read side resumes from the drain or from the tick fallback.
 inline void sub_reactor::pause_read(connection* c) noexcept {
     state_guard guard(c);
@@ -5676,7 +5679,7 @@ inline void sub_reactor::apply_resume(connection* c,
     if (c->frame_started_at_ms != 0) c->frame_started_at_ms += r.paused_for_ms;
     apply_interest(c, "epoll resume registration failed");
     if (c->sm.closed() || c->sm.peer_closed()) return;
-    // Frames already in rbuf are not going to produce another EPOLLIN: the
+    // Frames already in rbuf are not going to produce another io_read: the
     // kernel had its say when they arrived. Queue a continuation so they are
     // served now, not at the next unrelated event.
     if (c->rbuf.readable() > 0) schedule_read(c);
@@ -5898,25 +5901,25 @@ inline int sub_reactor::handle_read(connection* c) noexcept {
 // the replies on the wire before the reactor looks at the next ready
 // connection.
 //
-// Without this the replies waited for EPOLLOUT: arm_write() cost an epoll_ctl,
+// Without this the replies waited for io_write: arm_write() cost an epoll_ctl,
 // the write happened one epoll_wait later -- after every other connection in
 // the batch had been read -- and disarm_write() cost another epoll_ctl. A
 // request's service time grew with the number of requests that arrived with it
 // (11 us at 8, 84 us at 64, 368 us at 256, for a few us of work each), and
 // every response paid three extra syscalls.
 //
-// Here the eager drain is handle_write() itself, run exactly when EPOLLOUT
+// Here the eager drain is handle_write() itself, run exactly when io_write
 // would have fired for a write interest this window created: the same drain,
 // the same budget, the same FIN and peer-FIN handling. Whatever does not fit in
-// the socket buffer stays armed and EPOLLOUT resumes it as before. The window
-// defers the epoll registration (defer_interest_), and apply_interest() skips a
-// MOD that changes nothing, so a reply that left in one sendmsg costs no
+// the socket buffer stays armed and io_write resumes it as before. The window
+// defers the backend registration (defer_interest_), and apply_interest() skips
+// a MOD that changes nothing, so a reply that left in one sendmsg costs no
 // epoll_ctl at all.
 inline void sub_reactor::serve_readable(connection* c) noexcept {
     defer_interest_ = c;
     handle_read(c);
     // A peer FIN can have parked the close and deferred the
-    // finish_peer_closed round. Do not drain here: the event loop's EPOLLOUT
+    // finish_peer_closed round. Do not drain here: the event loop's io_write
     // (or the deferred task) must be the single post-drain call, or a second
     // handle_write before process_pending sees wbuf empty while queued replies
     // are still reserved (pending_bytes > 0), re-enters finish_peer_closed, and
@@ -5934,7 +5937,7 @@ inline void sub_reactor::serve_readable(connection* c) noexcept {
 
 inline void sub_reactor::handle_write(connection* c) noexcept {
     state_guard guard(c);
-    // Past our FIN there is nothing left to write, and the EPOLLOUT bit is kept
+    // Past our FIN there is nothing left to write, and the io_write bit is kept
     // clear, so an event arriving here is stale: just make sure it is off.
     if (c->sm.fin_sent()) {
         disarm_write(c); return;
@@ -5944,11 +5947,11 @@ inline void sub_reactor::handle_write(connection* c) noexcept {
     if (a == close_action::close_abort) {
         // Nothing more will ever leave this socket, so there is nothing for the
         // rest of this function to wait for: no FIN can be negotiated (it
-        // requires an empty wbuf first) and no later EPOLLOUT can deliver what
+        // requires an empty wbuf first) and no later io_write can deliver what
         // is queued. Ending it here rather than waiting is also what keeps this
         // from becoming the write-side echo of the busy-poll the read side was
         // cured of -- a socket with send-buffer space and a broken peer reports
-        // EPOLLOUT on every single epoll_wait, and leaving the interest armed
+        // io_write on every single epoll_wait, and leaving the interest armed
         // would have this reactor re-run a failing sendmsg until some outside
         // deadline noticed.
         const char* reason =
@@ -5956,11 +5959,11 @@ inline void sub_reactor::handle_write(connection* c) noexcept {
         close_conn(c, reason, false);
         return;
     }
-    // fair-share budget or EAGAIN: EPOLLOUT refires
+    // fair-share budget or EAGAIN: io_write refires
     if (a == close_action::none) return;
 
     // A parked peer-close finishes here, deterministically, instead of waiting
-    // for the next spurious EPOLLIN to notice the drain completed.
+    // for the next spurious io_read to notice the drain completed.
     if (c->sm.peer_closed()) {
         finish_peer_closed(c);
         return;
@@ -6003,7 +6006,7 @@ inline void sub_reactor::handle_write(connection* c) noexcept {
     // queue_drops and bytes_dropped, so a reply lost this way is countable
     // rather than silent.
     // Adding a guard here would move that accounting nowhere and would make
-    // every EPOLLOUT on a parked socket wait another iteration to ask again.
+    // every io_write on a parked socket wait another iteration to ask again.
     disarm_write(c);
     if (c->sm.closing() &&
         !try_begin_write_shutdown(c)) {
@@ -6037,7 +6040,7 @@ inline bool sub_reactor::try_begin_write_shutdown(connection* c) noexcept {
 //
 // What happens next depends on what is still owed, in the order that keeps the
 // FIN behind every byte:
-//   1. wbuf holds bytes -- park, and drop EPOLLIN while parked: a FIN makes
+//   1. wbuf holds bytes -- park, and drop io_read while parked: a FIN makes
 //      the socket readable for the rest of its life, so with level-triggered
 //      read interest still armed every epoll_wait returns at once and the
 //      reactor busy-polls for the whole drain (measured: +35k FIN wakes in
@@ -6070,7 +6073,7 @@ inline void sub_reactor::finish_peer_closed(connection* c) noexcept {
         // registration with ADD -- without that recovery the socket goes
         // silent and the drain never resumes (measured: 3MB of 16MB, then
         // nothing). A registration the kernel will not accept ends the
-        // connection: EPOLLIN left armed on a FIN'd socket is a read event on
+        // connection: io_read left armed on a FIN'd socket is a read event on
         // every epoll_wait, each one re-running recv() -> 0 -> this same
         // failing call (measured: ~170k/s, one core, until the linger abort).
         if (c->fd >= 0) {
@@ -6231,10 +6234,11 @@ inline void sub_reactor::parse_frames(connection* c,
         c->rbuf.consume(FRAME_HEADER_SIZE);
         // This frame is complete; the next partial one starts a new deadline.
         c->frame_started_at_ms = 0;
-        // No per-frame clock read here. last_recv_ms is stamped once per recv()
-        // (handle_read), which is when bytes actually arrive; re-stamping it
-        // while parsing only refreshes the idle deadline with the age of data
-        // that already arrived. It also cost 18% of this reactor's CPU:
+        // No per-frame clock read here. last_recv_ms is set at accept and
+        // stamped per recv() (handle_read), which is when bytes actually
+        // arrive; re-stamping it while parsing only refreshes the idle
+        // deadline with the age of data that already arrived. It also cost
+        // 18% of this reactor's CPU:
         // clock_gettime showed up as a fifth of parse_frames in perf, because
         // at 20M frames/s it is one call per 64 bytes.
         ++frames_recv_local_;
@@ -6474,7 +6478,7 @@ inline void sub_reactor::park_close(connection* c,
     // The resume can end the connection (an epoll_ctl failure aborts it).
     if (c->sm.closed()) return;
     // Hand over what is already queued; whatever does not fit in the socket
-    // buffer stays in wbuf and is finished by handle_write (EPOLLOUT armed).
+    // buffer stays in wbuf and is finished by handle_write (io_write armed).
     const drain_outcome r = drain_wbuf_to_socket(c);
     switch (conn_sm::on_drain_result(r)) {
       case close_action::close_abort:
@@ -6484,7 +6488,7 @@ inline void sub_reactor::park_close(connection* c,
         // this same abort later.
         teardown_closed(c, reason, false); return;
       case close_action::none:
-        arm_write(c); return;   // stalled: wbuf non-empty, EPOLLOUT resumes
+        arm_write(c); return;   // stalled: wbuf non-empty, io_write resumes
       case close_action::drain_complete:
         break;   // wbuf empty, FIN goes out below
       default:
@@ -6668,7 +6672,7 @@ inline void sub_reactor::teardown_closed(connection* c, const char* reason,
     discard_pending_output(c);
 
     std::shared_ptr<connection> keep_alive = conns_.take(c->id);
-    // EPOLL_CTL_DEL + close + fd = -1
+    // backend del + close + fd = -1
     unregister_conn(c, graceful);
 
     server_->stats_ref().closed.fetch_add(1, std::memory_order_relaxed);
@@ -7010,24 +7014,25 @@ inline void sub_reactor::loop() noexcept {
                 if (!keep_alive) continue;
                 connection* c = keep_alive.get();
 
-                // EPOLLERR is the kernel telling us the socket is broken (a
+                // io_error means the backend says the socket is broken (a
                 // reset, typically); draining into it cannot work. Abort so the
                 // peer is not left waiting on a stream that will never
                 // complete.
                 if (ev & io_error) {
                     close_conn(c, "hup/err", false); continue;
                 }
-                // EPOLLHUP is not an error by itself. Linux raises it once both
-                // directions are shut -- exactly the state a server-initiated
-                // graceful close reaches: our shutdown(SHUT_WR), then the
-                // peer's FIN. The event normally carries EPOLLIN as well, and
-                // that is the path that knows whether the close is parked and
-                // should finish orderly (handle_read -> recv() == 0 ->
-                // finish_peer_closed). Checking HUP first classified the last
-                // step of every such close as an abort: `aborted` incremented,
-                // the close reason read "hup/err", and any input the peer had
-                // already sent was dropped (measured: clean client close after
-                // the server's FIN -> reason "hup/err", aborted=1).
+                // io_hangup is not an error by itself. The epoll backend
+                // raises it once both directions are shut -- exactly the state
+                // a server-initiated graceful close reaches: our
+                // shutdown(SHUT_WR), then the peer's FIN. The event normally
+                // carries io_read as well, and that is the path that knows
+                // whether the close is parked and should finish orderly
+                // (handle_read -> recv() == 0 -> finish_peer_closed). Checking
+                // hangup first classified the last step of every such close as
+                // an abort: `aborted` incremented, the close reason read
+                // "hup/err", and any input the peer had already sent was
+                // dropped (measured: clean client close after the server's FIN
+                // -> reason "hup/err", aborted=1).
                 if (ev & io_read) {
                     serve_readable(c);
                     if (c->sm.closed())
