@@ -177,32 +177,73 @@ void case_sendmsg_short_write() {
 }
 
 void case_shutdown_failure() {
-    std::printf("D. shutdown failure ends a parked close with a reset\n");
+    std::printf("D. shutdown failure aborts; EINTR retries to a clean FIN\n");
     seam_policy::reset();
-    harness::fixture f(base_config());
+    auto cfg = base_config();
+    cfg.close_linger_ms = 5000;
+    std::atomic<bool> saw_shutdown_failed{false};
+    harness::fixture f(cfg, {},
+        [&](uint64_t, const std::string&, const char* reason) {
+            if (reason != nullptr &&
+                std::strcmp(reason, "shutdown failed") == 0)
+                saw_shutdown_failed.store(true, std::memory_order_relaxed);
+        });
     harness::expect(f.started(), "server started");
     harness::peer p;
     harness::expect(!!p.connect(f.port()), "peer connected");
     harness::expect(wait_for(2000, [&] {
         return f.server().connection_count() >= 1;
-    }), "connection registered before stop");
+    }), "connection registered before close");
+    const auto ids = f.server().connection_ids();
+    const uint64_t id = ids.empty() ? 0 : ids[0];
 
     const uint64_t before_calls = counter(seam_policy::shutdown_calls);
     const uint64_t before_aborted = counter(f.stats().aborted);
-    // Graceful close needs a peer FIN before the server sends its own: the FSM
-    // sends FIN only from closing, and a public close parks first. Half-close
-    // the peer's write side so handle_read sees EOF while the close is parked.
     seam_policy::shutdown_errno.store(ENOTCONN, std::memory_order_release);
-    (void)f.server().stop_gracefully(2000);
-
+    harness::expect(ids.size() == 1 && f.server().close_connection(id),
+                    "close accepted");
     harness::expect(wait_for(2000, [&] {
         return counter(seam_policy::shutdown_calls) > before_calls;
     }), "shutdown was attempted through the seam");
     harness::expect(wait_for(2000, [&] {
         return counter(f.stats().aborted) > before_aborted;
-    }), "failed shutdown aborted the connection");
+    }), "failed shutdown aborted promptly");
+    harness::expect(wait_for(2000, [&] {
+        return saw_shutdown_failed.load(std::memory_order_relaxed);
+    }), "failed shutdown reports the shutdown failed reason");
     harness::expect(!!p.expect_close(harness::close_kind::rst),
                     "the peer saw a reset, not an unearned FIN");
+    p.close();
+    harness::expect(wait_for(2000, [&] {
+        return f.server().connection_count() == 0;
+    }), "failed-shutdown connection reclaimed");
+
+    // EINTR is transient: the retry must send a clean FIN, not reset.
+    harness::peer p2;
+    harness::expect(!!p2.connect(f.port()), "second peer connected");
+    harness::expect(wait_for(2000, [&] {
+        return f.server().connection_count() >= 1;
+    }), "second connection registered");
+    const auto ids2 = f.server().connection_ids();
+    const uint64_t id2 = ids2.empty() ? 0 : ids2[0];
+    const uint64_t before_calls2 = counter(seam_policy::shutdown_calls);
+    const uint64_t before_aborted2 = counter(f.stats().aborted);
+    seam_policy::shutdown_errno.store(EINTR, std::memory_order_release);
+    harness::expect(ids2.size() == 1 && f.server().close_connection(id2),
+                    "second close accepted");
+    harness::expect(wait_for(2000, [&] {
+        return counter(seam_policy::shutdown_calls) > before_calls2 + 1;
+    }), "EINTR shutdown was retried");
+    harness::close_kind end = harness::close_kind::any;
+    const harness::status st = p2.read_to_end(nullptr, &end, 2000);
+    harness::expect(static_cast<bool>(st) && end == harness::close_kind::fin,
+                    "EINTR retry ended with a clean FIN");
+    harness::expect(counter(f.stats().aborted) == before_aborted2,
+                    "EINTR retry did not abort");
+    p2.close();
+    harness::expect(wait_for(2000, [&] {
+        return f.server().connection_count() == 0;
+    }), "EINTR connection reclaimed");
 }
 
 void case_epoll_ctl_mod_failure() {

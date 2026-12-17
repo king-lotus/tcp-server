@@ -150,15 +150,16 @@ while (running && server->is_running()) {
 |---|---|
 | `PING` | 自动回一个 8 字节 `PONG`（无载荷），不经过应用回调 |
 | `PONG` | 直接消费，忽略 |
-| `DATA` 及其它非 PING/PONG 类型 | 把载荷交给 `message_handler(id, payload, len)` |
+| `DATA` | 把载荷交给 `message_handler(id, payload, len)` |
+| 未知类型 | 默认关闭连接并计入 `unknown_frame_types`；`allow_unknown_frame_types=true` 时作为 DATA 交给回调 |
 | magic 错 | `parse_errors++`，中止连接（RST） |
 | `length > MAX_FRAME_PAYLOAD` | `parse_errors++`，中止连接（RST） |
 | 帧不完整 | 留在 `rbuf`，等下一次 `recv` |
 | `rbuf` 满且帧仍不完整 | 中止连接（原因 `rbuf full with incomplete frame`） |
 
-注意：`message_handler` 只收到载荷，**收不到 type**。非 PING/PONG 的未定义类型
-也会被当作 DATA 交给回调；如果应用需要区分消息类型，应把类型编码进载荷，或修改
-实现。`PING` 的回 `PONG` 也受 `max_pending_bytes` 约束：预占失败时先暂停读
+注意：`message_handler` 只收到载荷，**收不到 type**。默认未定义类型会被拒绝；
+如果应用需要自定义 opcode，应显式打开 `allow_unknown_frame_types` 并把类型编码进
+载荷。`PING` 的回 `PONG` 也受 `max_pending_bytes` 约束：预占失败时先暂停读
 （见 6.4 的读侧背压），把同一帧留给恢复后重试，而不是直接中止连接。
 
 ---
@@ -409,8 +410,8 @@ cleanup 完成。
   事件批次时，实际触发最多晚一个 `tick_ms`；handler 批次很长或大量连接同时到期时，
   一轮扫描可能跨多个 tick，会晚得更多。`start()` 在 `tick_ms` 大于任一超时时打印
   警告，但不会拒绝启动。
-- 空闲看的是 `last_recv_ms`（最后一次 `recv` 到字节的时间），不是最后一帧完成的
-  时间。
+- 空闲看的是 `max(last_recv_ms, last_drain_progress_ms)`：最后一次收到字节或成功
+  向 socket 排空数据的时间，不是最后一帧完成的时间。
 - 帧装配期限看的是 `frame_started_at_ms`（当前不完整帧的第一个字节），**不随后续
   字节刷新**。这是它和 `idle_timeout_ms` 的分工：空闲管“对端是否还在发”，装配期限
   管“帧是否在前进”。
@@ -487,7 +488,7 @@ cleanup 完成。
 | `queue_drops` | 整帧被拒或丢失：`max_pending_bytes` 到顶、reactor 队列满，或排队任务执行时连接已销毁；控制类任务（新连接、close、续排）被同一队列拒绝也计入 |
 | `bytes_dropped` | 已接受但未发出的字节：整帧被丢弃（容量不足、连接已在关闭，或排队任务执行时找不到连接），或销毁时 wbuf 中仍未发出的部分 |
 | `aborted` | 强制断开（RST），不是优雅关闭 |
-| `frames_dropped_on_close` | 关闭已开始后被丢弃的帧（如关闭过程中的 PONG）：对端收到的是有序 FIN，不是这些回复 |
+| `frames_dropped_on_close` | 关闭已开始后被丢弃的 PING：对端收到的是有序 FIN，不是这些 PONG |
 | `parse_errors` | magic 错或长度超限 |
 | `idle_timeouts` | 空闲超时触发 |
 | `frame_assembly_timeouts` | 不完整帧超过 `frame_assembly_timeout_ms`（字节仍在到达） |
@@ -610,10 +611,9 @@ int main() {
 - **在 `start()` 之前安装**，运行期间不要替换（没有同步保护）。
 - 回调在多个 reactor 线程上并发执行，必须自己保证线程安全。
 - **不要抛异常**。message handler 与 conn-state handler 的 open 转换抛出的异常会被
-  捕获并丢弃（R8-2 / R9-2）：帧已经消费、连接仍然健康，没有可回滚的状态，也没有合适
-  的计数器。关闭侧回调（conn-state `false` 与 `close_handler`）运行在 `noexcept` 路径
-  上，抛出会直接 `std::terminate`。两条路径都不会到达 reactor 顶层，因此都不计入
-  `reactor_failures`。
+  捕获并丢弃（R8-2 / R9-2）。关闭侧回调（conn-state `false` 与 `close_handler`）抛出
+  的异常同样逐个捕获并计入 `callback_exceptions`，不会终止进程，另一回调仍会执行。
+  这些路径都不计入 `reactor_failures`。
 - **不要让回调阻塞**。回调在 owner reactor 线程上同步执行；一次慢调用（数据库、
   磁盘、锁、同步 RPC）会拖住该 reactor 上的所有连接，表现为其它连接的 PONG/应答
   延迟、空闲超时和尾延迟上升。需要阻塞工作时，用 `offload()`（需
@@ -719,11 +719,11 @@ bool recv_frame(int fd, industrial::frame_type* type,
 
 ```bash
 bash verify/run.sh                               # plain 配置
-ENABLE_ASAN=1 ENABLE_TSAN=1 bash verify/run.sh   # 51 个配置全跑
+ENABLE_ASAN=1 ENABLE_TSAN=1 bash verify/run.sh   # 69 次运行全跑
 ```
 
-十五个套件、每个配置 17 次运行（`close_semantics` 和 `reactor_spread` 各多跑一次
-不同 reactor 数），三种配置 `{plain, asan+ubsan, tsan}`，共 51 次。plain 每次运行由
+21 个套件二进制、每个配置 23 次运行（`close_semantics` 和 `reactor_spread` 各多跑一次
+不同 reactor 数），三种配置 `{plain, asan+ubsan, tsan}`，共 69 次。plain 每次运行由
 `timeout 180` 兜底，sanitizer 配置为 300 秒；非零退出即失败。
 
 ### 11.2 CMake
@@ -731,11 +731,11 @@ ENABLE_ASAN=1 ENABLE_TSAN=1 bash verify/run.sh   # 51 个配置全跑
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
-ctest --test-dir build --output-on-failure       # 17 个测试
+ctest --test-dir build --output-on-failure       # 23 个测试
 ```
 
 `-DTCP_SANITIZE=address,undefined` 或 `-DTCP_SANITIZE=thread` 切换 sanitizer；
-`-DTCP_BUILD_BENCH=ON` 打开四个 benchmark。
+`-DTCP_BUILD_BENCH=ON` 打开七个 benchmark。
 
 ### 11.3 cpplint
 
