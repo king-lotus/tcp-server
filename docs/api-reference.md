@@ -129,7 +129,7 @@ validated by `start()`; nothing is checked at construction.
 | `bind_addr` | `"0.0.0.0"` | Listen address. Defaults to every interface. |
 | `port` | `0` | Listen port. `0` asks the kernel to choose; read `server.port()` afterwards. |
 | `backlog` | `1024` | `listen()` backlog. Must be > 0. The kernel may cap it (`somaxconn`). |
-| `reuse_port` | `false` | Sets `SO_REUSEPORT`. Off by default: with it on, a second process can bind the same port and the kernel load-balances connections between them. |
+| `reuse_port` | `false` | Sets `SO_REUSEPORT`. Off by default: with it on, a second process can bind the same port and the kernel load-balances connections between them. Limits, stats and connection ids are per process; use an explicit port (not `0`) across processes. |
 | `num_reactors` | `0` | Reactor threads. `0` means `hardware_concurrency()`; capped at 64. |
 | `max_connections` | `10000` | Admission ceiling. A connection over it is accepted and immediately closed, counted in `rejected`. The memory this implies is bounded separately by `max_total_buffer_bytes`. |
 | `max_total_buffer_bytes` | `0` | Ceiling on buffer bytes admitted connections may reserve. `0` means `max_connections × (rbuf_capacity + wbuf_capacity)`. `start()` refuses a value below one connection's buffers. Rejections are counted in `buffer_budget_rejections`. |
@@ -285,10 +285,12 @@ are not woken here, so one may take up to `tick_ms` to notice; the controlling
 thread still has to call `stop()`, which wakes and joins them.
 
 **`wait()`** blocks while the server is running, polling every 200 ms. It
-returns once the server has stopped — including when the accept thread failed,
-or when the last live reactor failed; either sets `failed` and makes
-`is_running()` false. A reactor that fails while another is still alive is
-quarantined and does **not** make `wait()` return.
+returns once `is_running()` is false — including when the accept thread failed,
+or when the last live reactor failed; either sets `failed`. `request_stop()`
+also clears `is_running()` before the accept/reactor threads finish cleanup, so
+`wait()` may return while those workers are still winding down; call `stop()`
+to join them. A reactor that fails while another is still alive is quarantined
+and does **not** make `wait()` return.
 
 ### Sending
 
@@ -312,8 +314,11 @@ shutdown, a reset, or a later write failure can still discard it — that is wha
 | `overloaded` | The frame would exceed `max_pending_bytes`, the owner's queue is full, or the frame copy could not be allocated. |
 | `invalid_argument` | `len > 0` with a null `data`. |
 
-A `send_to` issued for a connection that is being closed returns `closed`
-rather than `ok`, so a caller cannot queue a reply behind the FIN.
+A `send_to` issued once a connection has parked its close (`closing`) returns
+`closed` rather than `ok`, so a caller cannot queue a reply behind the FIN.
+While a requested close is still draining buffered requests, a send racing
+`close_connection()` may return `ok`; `ok` means accepted, not delivered, and
+the close's drain decides whether the reply reaches the peer or is dropped.
 
 ```cpp
 bool close_connection(uint64_t conn_id) noexcept;
@@ -330,10 +335,11 @@ ticks). Returns `false` when there is nothing this call could close:
 the server is not running, the connection is unknown, it has no owner, or the
 owning reactor has stopped accepting (shutdown cleanup owns the connection from
 then on). Repeated calls while a close is already requested are idempotent:
-they return `true` and do not enqueue another close task. A queue-full
-hand-off returns `true` but still increments `close_requests_dropped`; a
-lifecycle refusal returns `false` and increments it too, because that counter
-is the queue-pressure signal, not a lost-close count.
+they return `true` and do not enqueue another close task, provided the owner is
+still accepting; after the server or reactor enters its refusal lifecycle they
+return `false`. A queue-full hand-off returns `true` but still increments
+`close_requests_dropped`; a lifecycle refusal returns `false` and increments it
+too, because that counter is the queue-pressure signal, not a lost-close count.
 
 A close answers what it promised and no more. What it serves is the input already
 in the read buffer when the request is dequeued — the `close_input_bytes` budget
@@ -463,7 +469,7 @@ after `stop()` when a stable snapshot matters.
 | `reactor_stalls` | The accept thread's watchdog observed a live reactor whose last completed loop iteration was older than `reactor_stall_timeout_ms`. One increment per episode, not per sample: the episode ends when the reactor has made progress for a full window again. Sampled at least every `min(500 ms, timeout/2)`; shorter transients can fall between samples, and a server that is no longer running is not sampled. The server is not stopped. |
 | `reactor_stall_skips` | A new connection that would have gone to a stalled reactor went to a live one instead. Counted once per connection, not once per reactor passed over. Zero while the watchdog is off, and zero when every reactor is stalled: the accept loop then takes the bad hand-off rather than refusing the connection. |
 | `handler_installs_refused` | `set_message_handler`, `set_conn_state_handler` or `set_close_handler` was called while the server was not fully stopped, or the install itself failed, and the handler was left unchanged. Handlers are read by every worker without synchronization, so installing one while they run is a data race rather than a reconfiguration. |
-| `accept_errors` | `accept4` failed. `EMFILE` is answered with the reserved descriptor; `ENFILE` is not, and keeps the backoff. |
+| `accept_errors` | `accept4` failed with `EMFILE`/`ENFILE`. `EMFILE` is answered with the reserved descriptor; `ENFILE` is not, and the accept round backs off and returns to `epoll_wait`. Other `accept4` errors end the round without incrementing this counter. |
 | `fd_exhausted_drops` | A connection was reset because the process ran out of descriptors and the spare was spent on it. The peer learns immediately instead of waiting in the backlog. |
 | `fd_exhausted_system` | `accept4` failed with `ENFILE`: the system-wide descriptor table is full, which closing one's own spare cannot fix. |
 | `read_pauses` | The reactor stopped reading a connection because its pending output passed the high watermark. |

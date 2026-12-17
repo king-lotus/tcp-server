@@ -194,9 +194,11 @@ int main() {
             pool.release(pool_ring.detach());
         }
         const size_t free_after = pool.free_count();
-        std::snprintf(detail, sizeof detail, "free=%zu keep=256", free_after);
+        std::snprintf(detail, sizeof detail,
+                      "free=%zu keep=one chunk (<=256 slots)", free_after);
         harness::expect(free_after > 0 && free_after <= 256,
-                        "a closed burst settles within the keep limit", detail);
+                        "a closed burst settles within one retained chunk",
+                        detail);
 
         bool clean = true;
         std::vector<uint8_t*> reused;

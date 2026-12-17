@@ -566,9 +566,9 @@ int main() {
         }
     }
 
-    // ---- A4: repeated close_connection keeps a queued reply ---------------
+    // ---- A4: repeated close_connection is idempotent; send after is closed -
     {
-        std::printf("A4. repeated close_connection keeps a queued reply\n");
+        std::printf("A4. repeated close_connection and send ordering\n");
         auto repeat_cfg = harness::quiet_config(1);
         repeat_cfg.close_linger_ms = 500;
         harness::fixture repeated(repeat_cfg);
@@ -585,14 +585,14 @@ int main() {
             const uint64_t id = ids.empty() ? 0 : ids[0];
             const std::string payload = "ANSWER-REPEAT";
             expect(ids.size() == 1, "exactly one connection id");
+            expect(repeated.server().send_to(id, payload.data(),
+                                             payload.size()) ==
+                       send_result::ok,
+                   "reply queued before close");
             expect(repeated.server().close_connection(id),
                    "first close accepted");
             expect(repeated.server().close_connection(id),
                    "second close is accepted idempotently");
-            expect(repeated.server().send_to(id, payload.data(),
-                                             payload.size()) ==
-                       send_result::ok,
-                   "reply after close request was queued");
             harness::close_kind end = harness::close_kind::any;
             std::vector<uint8_t> got;
             const harness::status read_st =
@@ -612,6 +612,73 @@ int main() {
             expect(wait_for(2000, [&] {
                        return repeated.server().connection_count() == 0;
                    }), "connection torn down after repeated close");
+        }
+    }
+
+    // ---- A5: park_close after the peer FIN was already consumed ------------
+    {
+        std::printf("A5. park_close after peer FIN completes promptly\n");
+        auto eof_cfg = harness::quiet_config(1);
+        eof_cfg.tick_ms = 20;
+        eof_cfg.close_linger_ms = 2000;
+        std::atomic<bool> in_handler{false};
+        std::atomic<bool> release_handler{false};
+        std::atomic<bool> saw_peer_closed{false};
+        std::atomic<multi_reactor_server*> eof_server{nullptr};
+        harness::fixture eof_fix(
+            eof_cfg,
+            [&](uint64_t id, const uint8_t* p, size_t n) {
+                multi_reactor_server* s =
+                    eof_server.load(std::memory_order_acquire);
+                if (s != nullptr) (void)s->send_to(id, p, n);
+                in_handler.store(true, std::memory_order_release);
+                while (!release_handler.load(std::memory_order_acquire))
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            },
+            [&](uint64_t, const std::string&, const char* reason) {
+                if (reason != nullptr &&
+                    std::strcmp(reason, "peer closed") == 0)
+                    saw_peer_closed.store(true, std::memory_order_relaxed);
+            });
+        eof_server.store(&eof_fix.server(), std::memory_order_release);
+        if (!eof_fix.started()) {
+            expect(false, "peer-EOF park server started");
+        } else {
+            harness::peer peer;
+            expect(static_cast<bool>(peer.connect(eof_fix.port())),
+                   "client connected");
+            expect(wait_for(2000, [&] {
+                       return eof_fix.server().connection_count() == 1;
+                   }), "connection registered");
+            const auto ids = eof_fix.server().connection_ids();
+            const uint64_t id = ids.empty() ? 0 : ids[0];
+            const std::string payload = "PEER-EOF-REPLY";
+            expect(!!peer.send(frame_type::DATA, payload.data(),
+                               payload.size()), "request sent");
+            expect(wait_for(2000, [&] { return in_handler.load(); }),
+                   "handler running");
+            ::shutdown(peer.fd(), SHUT_WR);
+            expect(eof_fix.server().close_connection(id),
+                   "close requested while peer FIN is pending");
+            release_handler.store(true, std::memory_order_release);
+            harness::close_kind end = harness::close_kind::any;
+            std::vector<uint8_t> got;
+            const harness::status read_st =
+                peer.read_to_end(&got, &end, 2000);
+            peer.close();
+            expect(static_cast<bool>(read_st) && end == harness::close_kind::fin,
+                   "peer got a prompt FIN");
+            expect(got.size() ==
+                       industrial::FRAME_HEADER_SIZE + payload.size(),
+                   "queued reply survived the peer FIN");
+            expect(wait_for(500, [&] {
+                       return eof_fix.server().connection_count() == 0;
+                   }), "connection released before close_linger");
+            expect(eof_fix.stats().aborted.load() == 0,
+                   "peer-EOF park did not abort");
+            expect(wait_for(200, [&] {
+                       return saw_peer_closed.load(std::memory_order_relaxed);
+                   }), "close reason is peer closed");
         }
     }
 
