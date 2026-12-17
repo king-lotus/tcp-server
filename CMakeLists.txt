@@ -103,8 +103,8 @@ if(TCP_BUILD_SUITES)
         endif()
     endif()
 
-    # The same twenty-one runs run.sh performs: nineteen suites, plus the two
-    # that run a second time at a different reactor count.
+    # The same twenty-three runs run.sh performs: twenty-one suites, plus the
+    # two that run a second time at a different reactor count.
     add_test(NAME close_semantics
              COMMAND ${TCP_TEST_PREFIX} $<TARGET_FILE:close_semantics>)
     add_test(NAME close_semantics_1_reactor

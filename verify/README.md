@@ -12,7 +12,7 @@ bash verify/run.sh        # 默认配置；ENABLE_ASAN=1 / ENABLE_TSAN=1 追加�
 - **运行时行为**：关闭语义、背压、空闲判定、故障注入、`send_to` 的每一种回答
 - race 与内存错误：ASan + UBSan、TSan 各跑一整套
 - 头文件被多个翻译单元包含时的 ODR/重复定义问题
-- syscall seam 的六条失败路径：用编译期 policy 一次性注入 `recv` / `sendmsg` / `shutdown` / `epoll_ctl` / `accept4` 的 errno，断言原有计数与 FIN/RST 行为，不再依赖 fork 或降 rlimit
+- syscall seam 的失败注入与唤醒计数：用编译期 policy 一次性注入 `recv` / `sendmsg` / `shutdown` / `epoll_ctl` / `accept4` 的 errno，并统计 eventfd `wake_write` 的调用次数，断言原有计数与 FIN/RST 行为，不再依赖 fork 或降 rlimit
 
 ## 延迟与 sweep 套件
 
