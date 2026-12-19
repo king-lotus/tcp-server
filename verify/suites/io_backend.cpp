@@ -11,7 +11,7 @@
 #include <cstring>
 #include <vector>
 
-using namespace industrial;
+using namespace tcp_server;
 
 static int fails = 0;
 #define CHECK(c) do { if (!(c)) { \

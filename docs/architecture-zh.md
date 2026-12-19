@@ -18,7 +18,7 @@
 
 ```cpp
 #include "tcp-server-mt.h"   // -I<repo>/include -std=c++17 -pthread
-industrial::multi_reactor_server server(cfg);
+tcp_server::multi_reactor_server server(cfg);
 ```
 
 ---
@@ -557,13 +557,13 @@ g++ -std=c++17 -O2 -pthread -I<repo>/include your_server.cpp -o your_server
 #include <string>
 
 int main() {
-    industrial::multi_reactor_server::config cfg;
+    tcp_server::multi_reactor_server::config cfg;
     cfg.bind_addr       = "0.0.0.0";
     cfg.port           = 9000;   // 0 = 内核选端口，启动后读 server.port()
     cfg.num_reactors    = 0;      // 0 = hardware_concurrency()
     cfg.max_connections = 10000;
 
-    industrial::multi_reactor_server server(cfg);
+    tcp_server::multi_reactor_server server(cfg);
 
     // 连接建立/关闭。false 回调是延迟执行的，可以安全地调用 stop()。
     server.set_conn_state_handler(
@@ -577,8 +577,8 @@ int main() {
     server.set_message_handler(
         [&server](uint64_t id, const uint8_t* data, size_t len) {
             // 回显。ok 只表示入队，不表示已送达。
-            const industrial::send_result r = server.send_to(id, data, len);
-            if (r != industrial::send_result::ok) {
+            const tcp_server::send_result r = server.send_to(id, data, len);
+            if (r != tcp_server::send_result::ok) {
                 // not_connected / closed / too_large / overloaded /
                 // invalid_argument：按业务决定记录或断开。
             }
@@ -629,7 +629,7 @@ int main() {
 
 ```cpp
 // 任意线程可调用。ok 表示已接受：owner 线程直接写 wbuf，其它线程入队。
-industrial::send_result r = server.send_to(id, reply.data(), reply.size());
+tcp_server::send_result r = server.send_to(id, reply.data(), reply.size());
 
 // 优雅关闭：先送完已排队的回复，再 FIN。
 // true = 请求到达 reactor 队列；false = 没送到，连接仍然活着。
@@ -676,11 +676,11 @@ bool read_all(int fd, void* buf, size_t len) {
     return true;
 }
 
-bool send_frame(int fd, industrial::frame_type type,
+bool send_frame(int fd, tcp_server::frame_type type,
                const void* payload, size_t len) {
-    if (len > industrial::MAX_FRAME_PAYLOAD) return false;
-    std::vector<uint8_t> frame(industrial::FRAME_HEADER_SIZE + len);
-    industrial::encode_frame_into(frame.data(), type, payload, len);
+    if (len > tcp_server::MAX_FRAME_PAYLOAD) return false;
+    std::vector<uint8_t> frame(tcp_server::FRAME_HEADER_SIZE + len);
+    tcp_server::encode_frame_into(frame.data(), type, payload, len);
     size_t off = 0;
     while (off < frame.size()) {
         ssize_t n = ::send(fd, frame.data() + off, frame.size() - off, 0);
@@ -690,21 +690,21 @@ bool send_frame(int fd, industrial::frame_type type,
     return true;
 }
 
-bool recv_frame(int fd, industrial::frame_type* type,
+bool recv_frame(int fd, tcp_server::frame_type* type,
                std::vector<uint8_t>* payload) {
-    uint8_t hdr[industrial::FRAME_HEADER_SIZE];
+    uint8_t hdr[tcp_server::FRAME_HEADER_SIZE];
     if (!read_all(fd, hdr, sizeof hdr)) return false;
 
     const uint16_t magic = (static_cast<uint16_t>(hdr[0]) << 8) | hdr[1];
-    if (magic != industrial::FRAME_MAGIC) return false;
+    if (magic != tcp_server::FRAME_MAGIC) return false;
 
-    *type = static_cast<industrial::frame_type>(
+    *type = static_cast<tcp_server::frame_type>(
         (static_cast<uint16_t>(hdr[2]) << 8) | hdr[3]);
     const uint32_t len = (static_cast<uint32_t>(hdr[4]) << 24)
                        | (static_cast<uint32_t>(hdr[5]) << 16)
                        | (static_cast<uint32_t>(hdr[6]) << 8)
                        |  static_cast<uint32_t>(hdr[7]);
-    if (len > industrial::MAX_FRAME_PAYLOAD) return false;
+    if (len > tcp_server::MAX_FRAME_PAYLOAD) return false;
 
     payload->resize(len);
     return read_all(fd, payload->data(), len);
@@ -754,7 +754,7 @@ python3 -m cpplint include/tcp-server-mt.h
 | `ping_pong` | PING/PONG、关闭途中到达的 PING |
 | `send_results` | `send_result` 每个值、`accept_errors`、关闭中发送、offload 串行且不阻塞 reactor |
 | `backpressure` | 广播时的队列上限与 `queue_drops` |
-| `fault_injection` | reactor/accept 线程异常后的恢复（故障开关是私有成员，经 `industrial::test_access` 扳动） |
+| `fault_injection` | reactor/accept 线程异常后的恢复（故障开关是私有成员，经 `tcp_server::test_access` 扳动） |
 | `reactor_spread` | 轮转分配确实把连接分到不同 reactor |
 | `config_budget` | 默认缓冲区预算、`buffer_pool` slab 槽位复用、`ring_buffer` 就地写 API、新配置的校验 |
 | `watermark` | 读侧背压：暂停/恢复、关闭覆盖暂停、帧装配超时豁免 |

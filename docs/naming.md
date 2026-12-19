@@ -108,7 +108,6 @@ Targets for the rename work. Each row can land as its own mechanical commit.
 
 | Current                                  | Target                                        |
 | ---------------------------------------- | --------------------------------------------- |
-| namespace `industrial`                   | namespace `tcp_server`                        |
 | `include/tcp-server-mt.h`                | `include/tcp_server.h`                        |
 | `multi_reactor_server`                   | `server`                                      |
 | `sub_reactor`                            | `reactor`                                     |

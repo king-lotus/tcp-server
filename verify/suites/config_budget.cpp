@@ -33,7 +33,7 @@
 
 #include "harness.h"
 
-using industrial::multi_reactor_server;
+using tcp_server::multi_reactor_server;
 
 namespace {
 
@@ -55,7 +55,7 @@ int main() {
     multi_reactor_server::config cfg;
     char detail[192];
 
-    const size_t frame_ceiling = industrial::MAX_FRAME_SIZE;
+    const size_t frame_ceiling = tcp_server::MAX_FRAME_SIZE;
 
     std::printf("== what a default config promises ==\n");
 
@@ -145,7 +145,7 @@ int main() {
     // The in-place write API has one caller today, but a commit that trusted
     // its argument instead of the span it offered would mark bytes it never
     // wrote as readable -- stale data handed to parse_frames.
-    industrial::ring_buffer ring(8);
+    tcp_server::ring_buffer ring(8);
     const uint8_t six[6] = {0, 1, 2, 3, 4, 5};
     ring.write(six, sizeof six);
     ring.consume(4);   // head_ = 4, size_ = 2, so only [6, 8) is contiguous
@@ -162,8 +162,8 @@ int main() {
     // out, a released burst settles at or below the keep limit, and reused
     // slots expose only bytes written after attach().
     {
-        industrial::buffer_pool pool;
-        const size_t cap = industrial::MAX_FRAME_SIZE;
+        tcp_server::buffer_pool pool;
+        const size_t cap = tcp_server::MAX_FRAME_SIZE;
         pool.init(cap);
         std::vector<uint8_t*> held;
         held.reserve(300);
@@ -186,7 +186,7 @@ int main() {
         harness::expect(aligned && disjoint,
                         "pool slots are 64-byte aligned and disjoint", detail);
 
-        industrial::ring_buffer pool_ring;
+        tcp_server::ring_buffer pool_ring;
         for (uint8_t* p : held) {
             pool_ring.attach(p, cap);
             const uint8_t old = 0xA5;

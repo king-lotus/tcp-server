@@ -31,15 +31,15 @@ trap 'rm -rf "$tmp"' EXIT
 
 cat > "$tmp/direct.cpp" <<'EOF'
 #include "tcp-server-mt.h"
-void fire(industrial::multi_reactor_server& s) {
+void fire(tcp_server::multi_reactor_server& s) {
     s.fail_worker_reactor_for_test_.store(0);
 }
 EOF
 
 cat > "$tmp/via_friend.cpp" <<'EOF'
 #include "harness.h"
-void fire(industrial::multi_reactor_server& s) {
-    industrial::test_access::fail_worker_reactor_once(s, 0);
+void fire(tcp_server::multi_reactor_server& s) {
+    tcp_server::test_access::fail_worker_reactor_once(s, 0);
 }
 EOF
 
@@ -61,6 +61,6 @@ if ! g++ "${flags[@]}" "$tmp/via_friend.cpp" 2> "$tmp/friend.log"; then
     sed -n '1,10p' "$tmp/friend.log"
     exit 1
 fi
-echo "  [PASS] industrial::test_access still reaches them"
+echo "  [PASS] tcp_server::test_access still reaches them"
 
 echo "settled: present in every build, reachable only through the friend accessor"

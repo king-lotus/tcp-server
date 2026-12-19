@@ -33,8 +33,8 @@
 #include "harness.h"
 #include "tcp-server-mt.h"
 
-using industrial::frame_type;
-using industrial::multi_reactor_server;
+using tcp_server::frame_type;
+using tcp_server::multi_reactor_server;
 
 namespace {
 
@@ -348,7 +348,7 @@ int main() {
         const int l = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
         int one = 1;
         ::setsockopt(l, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-        industrial::apply_accept_options(l);
+        tcp_server::apply_accept_options(l);
         struct sockaddr_in addr{};
         addr.sin_family = AF_INET;
         addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -362,10 +362,10 @@ int main() {
         harness::expect(l >= 0 && c >= 0 && s >= 0,
                         "socket-option probe setup succeeded");
         if (s >= 0) {
-            const bool inherited = industrial::accept_options_inherited(s);
-            if (!inherited) industrial::apply_accept_options(s);
+            const bool inherited = tcp_server::accept_options_inherited(s);
+            if (!inherited) tcp_server::apply_accept_options(s);
             harness::expect(
-                industrial::accept_options_inherited(s),
+                tcp_server::accept_options_inherited(s),
                 "accepted socket carries the listener options (inherited or "
                 "fallback)");
 
@@ -374,7 +374,7 @@ int main() {
             ::getpeername(s, reinterpret_cast<struct sockaddr*>(&peer_addr),
                           &peer_len);
             std::string peer, ip_key;
-            industrial::format_peer(peer_addr, peer_len,
+            tcp_server::format_peer(peer_addr, peer_len,
                                                    &peer, &ip_key);
             const auto* sin =
                 reinterpret_cast<const struct sockaddr_in*>(&peer_addr);
@@ -386,7 +386,7 @@ int main() {
                             "format",
                             peer + " / " + ip_key);
             std::string peer_no_key;
-            industrial::format_peer(peer_addr, peer_len,
+            tcp_server::format_peer(peer_addr, peer_len,
                                                    &peer_no_key, nullptr);
             harness::expect(peer_no_key == expected,
                             "omitting the per-IP key keeps the peer string "
@@ -403,16 +403,16 @@ int main() {
         std::printf("H. admission ticket moves and releases once\n");
         std::atomic<size_t> count{0};
         std::atomic<size_t> bytes{0};
-        std::shared_ptr<industrial::ip_admission> table =
-            std::make_shared<industrial::ip_admission>();
+        std::shared_ptr<tcp_server::ip_admission> table =
+            std::make_shared<tcp_server::ip_admission>();
         {
-            industrial::admission_ticket first(
+            tcp_server::admission_ticket first(
                 count, bytes, 4096, table, "127.0.0.1");
             harness::expect(first.acquire_ip(1), "the IP slot was acquired");
-            industrial::admission_ticket moved(std::move(first));
-            industrial::admission_ticket assigned;
+            tcp_server::admission_ticket moved(std::move(first));
+            tcp_server::admission_ticket assigned;
             assigned = std::move(moved);
-            industrial::admission_ticket rival(
+            tcp_server::admission_ticket rival(
                 count, bytes, 4096, table, "127.0.0.1");
             harness::expect(!rival.acquire_ip(1),
                             "the moved ticket still holds the IP slot");
@@ -422,7 +422,7 @@ int main() {
         harness::expect(count.load() == 0 && bytes.load() == 0,
                         "every reservation was released exactly once");
         {
-            industrial::admission_ticket again(
+            tcp_server::admission_ticket again(
                 count, bytes, 4096, table, "127.0.0.1");
             harness::expect(again.acquire_ip(1),
                             "moving the ticket did not leak the IP slot");

@@ -42,8 +42,8 @@
 
 #include "harness.h"
 
-using industrial::frame_type;
-using industrial::server_stats;
+using tcp_server::frame_type;
+using tcp_server::server_stats;
 
 namespace {
 
@@ -69,7 +69,7 @@ int main() {
 
     std::printf("== %d connections over %d reactor(s) ==\n", k_connections, reactors);
 
-    industrial::multi_reactor_server::config cfg;
+    tcp_server::multi_reactor_server::config cfg;
     cfg.bind_addr      = "127.0.0.1";
     cfg.port          = 0;        // let the kernel choose; port() reports it
     cfg.num_reactors   = reactors;

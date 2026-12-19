@@ -97,7 +97,7 @@ build() {
     # The seam suite selects its policy in this TU only; a second
     # policy in the same binary would be an ODR violation.
     g++ "${base_flags[@]}" "$@" \
-        -DTCP_SERVER_SYSCALL_POLICY=industrial::seam_policy \
+        -DTCP_SERVER_SYSCALL_POLICY=tcp_server::seam_policy \
         verify/suites/syscall_seam.cpp -o "$out/syscall_seam"
 }
 

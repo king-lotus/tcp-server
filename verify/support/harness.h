@@ -43,7 +43,7 @@
 
 #include "tcp-server-mt.h"
 
-namespace industrial {
+namespace tcp_server {
 
 // The fault-injection switches in multi_reactor_server are private members,
 // present in every build so that the class definition cannot vary between
@@ -113,7 +113,7 @@ struct test_access {
     }
 };
 
-}  // namespace industrial
+}  // namespace tcp_server
 
 namespace harness {
 
@@ -135,7 +135,7 @@ inline status failed(std::string why) { return status{false, std::move(why)}; }
 enum class close_kind { fin, rst, any };
 
 struct frame {
-    industrial::frame_type type    = industrial::frame_type::DATA;
+    tcp_server::frame_type type    = tcp_server::frame_type::DATA;
     std::vector<uint8_t>  payload;
 };
 
@@ -182,7 +182,7 @@ public:
     using close_handler = std::function<void(uint64_t, const std::string&, const char*)>;
     using conn_state_handler = std::function<void(uint64_t, const std::string&, bool)>;
 
-    explicit fixture(industrial::multi_reactor_server::config cfg,
+    explicit fixture(tcp_server::multi_reactor_server::config cfg,
                      message_handler handler = message_handler(),
                      close_handler close_cb = close_handler(),
                      conn_state_handler conn_state = conn_state_handler())
@@ -213,12 +213,12 @@ public:
     // reading it back is the only way to learn what it picked.
     uint16_t port() const noexcept { return server_.port(); }
 
-    industrial::multi_reactor_server&       server() noexcept { return server_; }
-    const industrial::server_stats&        stats() const noexcept { return server_.stats(); }
+    tcp_server::multi_reactor_server&       server() noexcept { return server_; }
+    const tcp_server::server_stats&        stats() const noexcept { return server_.stats(); }
 
 private:
-    industrial::multi_reactor_server::config cfg_;
-    industrial::multi_reactor_server         server_;
+    tcp_server::multi_reactor_server::config cfg_;
+    tcp_server::multi_reactor_server         server_;
     bool                                   started_ = false;
     bool                                   stopped_ = false;
 };
@@ -268,11 +268,11 @@ public:
         return ok();
     }
 
-    status send(industrial::frame_type type, const void* payload, size_t len) {
+    status send(tcp_server::frame_type type, const void* payload, size_t len) {
         if (fd_ < 0) return failed("send: not connected");
-        if (len > industrial::MAX_FRAME_PAYLOAD) return failed("send: payload too large");
-        std::vector<uint8_t> f(industrial::FRAME_HEADER_SIZE + len);
-        industrial::encode_frame_into(f.data(), type, payload, len);
+        if (len > tcp_server::MAX_FRAME_PAYLOAD) return failed("send: payload too large");
+        std::vector<uint8_t> f(tcp_server::FRAME_HEADER_SIZE + len);
+        tcp_server::encode_frame_into(f.data(), type, payload, len);
         return send_raw(f.data(), f.size());
     }
 
@@ -302,18 +302,18 @@ public:
         const auto deadline = std::chrono::steady_clock::now() +
                               std::chrono::milliseconds(timeout_ms);
         for (;;) {
-            if (buf.size() >= industrial::FRAME_HEADER_SIZE) {
+            if (buf.size() >= tcp_server::FRAME_HEADER_SIZE) {
                 const uint32_t len = (static_cast<uint32_t>(buf[4]) << 24)
                                    | (static_cast<uint32_t>(buf[5]) << 16)
                                    | (static_cast<uint32_t>(buf[6]) <<  8)
                                    |  static_cast<uint32_t>(buf[7]);
                 const size_t frame_bytes =
-                    industrial::FRAME_HEADER_SIZE + len;
+                    tcp_server::FRAME_HEADER_SIZE + len;
                 if (buf.size() >= frame_bytes) {
-                    out->type = static_cast<industrial::frame_type>(
+                    out->type = static_cast<tcp_server::frame_type>(
                         (static_cast<uint16_t>(buf[2]) << 8) | buf[3]);
                     out->payload.assign(
-                        buf.begin() + industrial::FRAME_HEADER_SIZE,
+                        buf.begin() + tcp_server::FRAME_HEADER_SIZE,
                         buf.begin() + frame_bytes);
                     // A second expect_frame() on the same peer must see the
                     // next frame, not parse this one again from byte zero.
@@ -504,8 +504,8 @@ inline uint16_t free_port() {
     return port;
 }
 
-inline industrial::multi_reactor_server::config quiet_config(int reactors = 1) {
-    industrial::multi_reactor_server::config cfg;
+inline tcp_server::multi_reactor_server::config quiet_config(int reactors = 1) {
+    tcp_server::multi_reactor_server::config cfg;
     cfg.bind_addr      = "127.0.0.1";
     cfg.port          = 0;
     cfg.num_reactors   = reactors;

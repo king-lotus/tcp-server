@@ -9,7 +9,7 @@
 #include <random>
 #include <thread>
 #include <vector>
-using namespace industrial;
+using namespace tcp_server;
 using srv = multi_reactor_server;
 static int fails = 0;
 #define CHECK(c) do { if (!(c)) { std::printf("  FAIL line %d: %s\n", __LINE__, #c); ++fails; } } while (0)

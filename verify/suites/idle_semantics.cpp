@@ -54,8 +54,8 @@
 #include "harness.h"
 #include "tcp-server-mt.h"
 
-using industrial::frame_type;
-using industrial::multi_reactor_server;
+using tcp_server::frame_type;
+using tcp_server::multi_reactor_server;
 
 namespace {
 
@@ -101,8 +101,8 @@ void case_half_frame() {
 
     const size_t k_chunk = 2000;
     const size_t k_total = 14000;
-    uint8_t hdr[industrial::FRAME_HEADER_SIZE];
-    industrial::write_frame_header(hdr, frame_type::DATA, k_total);
+    uint8_t hdr[tcp_server::FRAME_HEADER_SIZE];
+    tcp_server::write_frame_header(hdr, frame_type::DATA, k_total);
     if (!peer.send_raw(hdr, sizeof(hdr))) {
         harness::expect(false, "header sent");
         return;
@@ -184,9 +184,9 @@ void case_full_frames() {
     size_t sent = 0;
     for (int i = 0; i < 7; ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(150));
-        std::vector<uint8_t> f(industrial::FRAME_HEADER_SIZE + k_chunk);
-        industrial::encode_frame_into(f.data(), frame_type::DATA, nullptr, k_chunk);
-        std::memset(f.data() + industrial::FRAME_HEADER_SIZE, 'x', k_chunk);
+        std::vector<uint8_t> f(tcp_server::FRAME_HEADER_SIZE + k_chunk);
+        tcp_server::encode_frame_into(f.data(), frame_type::DATA, nullptr, k_chunk);
+        std::memset(f.data() + tcp_server::FRAME_HEADER_SIZE, 'x', k_chunk);
         if (!peer.send_raw(f.data(), f.size())) break;
         sent += f.size();
         if (hung_up(fd)) { fin = true; break; }
@@ -229,9 +229,9 @@ void case_half_frame_then_silent() {
     const int fd = peer.fd();
 
     const size_t k_chunk = 2000;
-    const size_t k_total = industrial::MAX_FRAME_PAYLOAD;
-    uint8_t hdr[industrial::FRAME_HEADER_SIZE];
-    industrial::write_frame_header(hdr, frame_type::DATA, k_total);
+    const size_t k_total = tcp_server::MAX_FRAME_PAYLOAD;
+    uint8_t hdr[tcp_server::FRAME_HEADER_SIZE];
+    tcp_server::write_frame_header(hdr, frame_type::DATA, k_total);
     if (!peer.send_raw(hdr, sizeof(hdr))) {
         harness::expect(false, "header sent");
         return;
@@ -293,8 +293,8 @@ void case_stuck_frame() {
     }
 
     const size_t k_total = 2000;
-    uint8_t hdr[industrial::FRAME_HEADER_SIZE];
-    industrial::write_frame_header(hdr, frame_type::DATA, k_total);
+    uint8_t hdr[tcp_server::FRAME_HEADER_SIZE];
+    tcp_server::write_frame_header(hdr, frame_type::DATA, k_total);
     if (!peer.send_raw(hdr, sizeof hdr)) {
         harness::expect(false, "header sent");
         return;

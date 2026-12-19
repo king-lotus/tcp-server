@@ -114,8 +114,8 @@ int __wrap_epoll_ctl(int epfd, int op, int fd, struct epoll_event* ev) {
 }
 }
 
-using industrial::FrameType;
-using industrial::MultiReactorServer;
+using tcp_server::FrameType;
+using tcp_server::MultiReactorServer;
 
 namespace {
 

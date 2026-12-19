@@ -5,7 +5,7 @@ thread with N sub-reactors. Everything is in that one file.
 
 ```cpp
 #include "tcp-server-mt.h"          // -I<repo>/include  -std=c++17  -pthread
-industrial::multi_reactor_server server(cfg);
+tcp_server::multi_reactor_server server(cfg);
 ```
 
 No `.cpp`, nothing to link, no third-party dependencies. To use it, copy

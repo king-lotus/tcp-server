@@ -50,7 +50,7 @@
 #include <array>
 #include <shared_mutex>
 
-namespace industrial {
+namespace tcp_server {
 
 // ==================== Syscall seam ====================
 // The five syscalls whose failure paths used to need a live socket, a fork or
@@ -1316,7 +1316,7 @@ struct close_step {
 // Defined only by tools/: the generator needs the vocabulary above (the enums
 // and the small structs the table is stated in) to build, and it must be able
 // to build before the generated region below exists -- it is what writes it.
-}  // namespace industrial
+}  // namespace tcp_server
 #else
 // ===== BEGIN GENERATED (tools/gen_conn_fsm.cpp; do not edit by hand) =====
 // Source of truth: tools/conn_fsm_spec.h (the rules) -> tools/gen_conn_fsm.cpp
@@ -8647,5 +8647,5 @@ inline std::vector<uint64_t> multi_reactor_server::conn_ids() const {
     return out;
 }
 
-}  // namespace industrial
+}  // namespace tcp_server
 #endif  // INDUSTRIAL_CONN_FSM_VOCABULARY_ONLY

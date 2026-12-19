@@ -26,7 +26,7 @@
 #include <string>
 #include <vector>
 
-using namespace industrial;
+using namespace tcp_server;
 
 static uint64_t g_sink = 0;
 

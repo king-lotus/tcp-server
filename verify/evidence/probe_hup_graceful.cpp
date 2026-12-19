@@ -33,7 +33,7 @@
 
 #include "tcp-server-mt.h"
 
-using industrial::multi_reactor_server;
+using tcp_server::multi_reactor_server;
 
 namespace {
 
@@ -53,8 +53,8 @@ bool connect_to(uint16_t port, int* out) {
 }
 
 bool send_request(int fd) {
-    uint8_t frame[industrial::FRAME_HEADER_SIZE + 2];
-    industrial::encode_frame_into(frame, industrial::frame_type::DATA, "hi", 2);
+    uint8_t frame[tcp_server::FRAME_HEADER_SIZE + 2];
+    tcp_server::encode_frame_into(frame, tcp_server::frame_type::DATA, "hi", 2);
     return ::send(fd, frame, sizeof(frame), MSG_NOSIGNAL) ==
            static_cast<ssize_t>(sizeof(frame));
 }

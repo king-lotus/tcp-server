@@ -34,7 +34,7 @@ case "$src" in
         flags+=(-DNEWH='"tcp-server-mt.h"' -DOLDH='"tcp-server-mt.prev.h"')
         ;;
     *syscall_seam.cpp)
-        flags+=(-DTCP_SERVER_SYSCALL_POLICY=industrial::seam_policy)
+        flags+=(-DTCP_SERVER_SYSCALL_POLICY=tcp_server::seam_policy)
         ;;
 esac
 

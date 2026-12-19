@@ -73,7 +73,7 @@ struct stamping_policy {
 #define TCP_SERVER_SYSCALL_POLICY stamping_policy
 #include "tcp-server-mt.h"
 
-using srv = industrial::multi_reactor_server;
+using srv = tcp_server::multi_reactor_server;
 
 static int dial(uint16_t port) {
     const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
@@ -156,8 +156,8 @@ int main(int argc, char** argv) {
             if (fd < 0) return;
             const std::vector<uint8_t> frame = [] {
                 std::vector<uint8_t> f(64, 0x5a);
-                industrial::write_frame_header(f.data(),
-                                               industrial::frame_type::DATA,
+                tcp_server::write_frame_header(f.data(),
+                                               tcp_server::frame_type::DATA,
                                                56);
                 return f;
             }();

@@ -69,8 +69,8 @@ void* __wrap__Znwm(size_t n) {
 }
 }
 
-using industrial::frame_type;
-using industrial::multi_reactor_server;
+using tcp_server::frame_type;
+using tcp_server::multi_reactor_server;
 
 namespace {
 
@@ -161,12 +161,12 @@ int main() {
     // 300 well-formed frames then one with a bad magic, in one send so the
     // client cannot accidentally let the reactor run between them.
     std::vector<uint8_t> burst;
-    burst.reserve(301 * industrial::FRAME_HEADER_SIZE);
-    uint8_t one[industrial::FRAME_HEADER_SIZE];
-    industrial::encode_frame_into(one, frame_type::DATA, nullptr, 0);
+    burst.reserve(301 * tcp_server::FRAME_HEADER_SIZE);
+    uint8_t one[tcp_server::FRAME_HEADER_SIZE];
+    tcp_server::encode_frame_into(one, frame_type::DATA, nullptr, 0);
     for (int i = 0; i < 300; ++i)
         burst.insert(burst.end(), one, one + sizeof(one));
-    uint8_t bad[industrial::FRAME_HEADER_SIZE];
+    uint8_t bad[tcp_server::FRAME_HEADER_SIZE];
     std::memcpy(bad, one, sizeof(bad));
     bad[0] = 0x00;
     bad[1] = 0x00;

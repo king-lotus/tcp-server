@@ -35,13 +35,13 @@
 
 namespace {
 
-using industrial::FRAME_HEADER_SIZE;
-using industrial::FRAME_MAGIC;
-using industrial::MAX_FRAME_PAYLOAD;
-using industrial::decode_header;
-using industrial::decoded_header;
-using industrial::frame_type;
-using industrial::header_status;
+using tcp_server::FRAME_HEADER_SIZE;
+using tcp_server::FRAME_MAGIC;
+using tcp_server::MAX_FRAME_PAYLOAD;
+using tcp_server::decode_header;
+using tcp_server::decoded_header;
+using tcp_server::frame_type;
+using tcp_server::header_status;
 
 #ifndef TCP_FUZZING
 std::array<uint8_t, FRAME_HEADER_SIZE> hdr(uint16_t magic, uint16_t type,
@@ -167,7 +167,7 @@ void check_wrap_without_division() {
         src[i] = static_cast<uint8_t>(i + 1);
 
     for (size_t prefix = 0; prefix < cap; ++prefix) {
-        industrial::ring_buffer r(cap);
+        tcp_server::ring_buffer r(cap);
         r.write(src.data(), prefix);
         r.consume(prefix);   // head_ == prefix, size_ == 0
         harness::expect(r.empty(), "the wrapped ring starts empty");
@@ -218,7 +218,7 @@ void check_payload_spans() {
     std::copy(payload.begin(), payload.end(),
               frame.begin() + FRAME_HEADER_SIZE);
 
-    industrial::ring_buffer contiguous{16};
+    tcp_server::ring_buffer contiguous{16};
     harness::expect(
         contiguous.write(frame.data(), frame.size()) == frame.size(),
         "the contiguous frame fits the ring");
@@ -233,7 +233,7 @@ void check_payload_spans() {
     harness::expect(contiguous.peek_at(0, nullptr, 0) == 0,
                     "a zero-length peek_at does not dereference the pointer");
 
-    industrial::ring_buffer wrapped{16};
+    tcp_server::ring_buffer wrapped{16};
     const std::array<uint8_t, 4> prefix{{1, 2, 3, 4}};
     harness::expect(
         wrapped.write(prefix.data(), prefix.size()) == prefix.size(),

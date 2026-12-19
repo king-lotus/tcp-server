@@ -66,7 +66,7 @@ if(TCP_BUILD_SUITES)
     target_include_directories(syscall_seam PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/verify/support")
     target_compile_definitions(syscall_seam PRIVATE
-        TCP_SERVER_SYSCALL_POLICY=industrial::seam_policy)
+        TCP_SERVER_SYSCALL_POLICY=tcp_server::seam_policy)
 
     foreach(suite IN LISTS TCP_SUITES)
         add_executable(${suite} verify/suites/${suite}.cpp)

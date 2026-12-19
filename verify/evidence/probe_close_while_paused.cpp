@@ -48,8 +48,8 @@
 
 #include "tcp-server-mt.h"
 
-using industrial::frame_type;
-using industrial::multi_reactor_server;
+using tcp_server::frame_type;
+using tcp_server::multi_reactor_server;
 
 namespace {
 
@@ -83,19 +83,19 @@ struct frame_stream {
         const auto deadline = std::chrono::steady_clock::now() +
                               std::chrono::milliseconds(timeout_ms);
         for (;;) {
-            if (pending.size() >= industrial::FRAME_HEADER_SIZE) {
+            if (pending.size() >= tcp_server::FRAME_HEADER_SIZE) {
                 const uint32_t len = (static_cast<uint32_t>(pending[4]) << 24)
                                    | (static_cast<uint32_t>(pending[5]) << 16)
                                    | (static_cast<uint32_t>(pending[6]) <<  8)
                                    |  static_cast<uint32_t>(pending[7]);
-                if (pending.size() >= industrial::FRAME_HEADER_SIZE + len) {
+                if (pending.size() >= tcp_server::FRAME_HEADER_SIZE + len) {
                     out.frame = true;
                     out.type = static_cast<frame_type>(
                         (static_cast<uint16_t>(pending[2]) << 8) | pending[3]);
                     out.payload = len;
                     pending.erase(
                         pending.begin(),
-                        pending.begin() + industrial::FRAME_HEADER_SIZE + len);
+                        pending.begin() + tcp_server::FRAME_HEADER_SIZE + len);
                     return out;
                 }
             }
@@ -153,10 +153,10 @@ bool send_all(int fd, const std::vector<uint8_t>& bytes) {
 
 std::vector<uint8_t> one_request(char tag, size_t count) {
     std::vector<uint8_t> batch;
-    batch.reserve(count * (industrial::FRAME_HEADER_SIZE + 1));
+    batch.reserve(count * (tcp_server::FRAME_HEADER_SIZE + 1));
     for (size_t i = 0; i < count; ++i) {
-        uint8_t frame[industrial::FRAME_HEADER_SIZE + 1];
-        industrial::encode_frame_into(frame, frame_type::DATA, &tag, 1);
+        uint8_t frame[tcp_server::FRAME_HEADER_SIZE + 1];
+        tcp_server::encode_frame_into(frame, frame_type::DATA, &tag, 1);
         batch.insert(batch.end(), frame, frame + sizeof(frame));
     }
     return batch;

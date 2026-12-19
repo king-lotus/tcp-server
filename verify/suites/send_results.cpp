@@ -68,9 +68,9 @@
 #include "harness.h"
 #include "tcp-server-mt.h"
 
-using industrial::frame_type;
-using industrial::multi_reactor_server;
-using industrial::send_result;
+using tcp_server::frame_type;
+using tcp_server::multi_reactor_server;
+using tcp_server::send_result;
 
 namespace {
 
@@ -123,8 +123,8 @@ void case_five_outcomes() {
     // A ceiling low enough that "over it" is a property of the frame rather
     // than of timing: any frame larger than 32 bytes is refused on sight, so
     // overloaded does not have to outrun the drain to be observed.
-    cfg.max_pending_bytes = industrial::FRAME_HEADER_SIZE * 4;
-    cfg.wbuf_capacity    = industrial::FRAME_HEADER_SIZE * 64;
+    cfg.max_pending_bytes = tcp_server::FRAME_HEADER_SIZE * 4;
+    cfg.wbuf_capacity    = tcp_server::FRAME_HEADER_SIZE * 64;
     harness::fixture server(cfg, [](uint64_t, const uint8_t*, size_t) {});
     if (!server.started()) { harness::expect(false, "start() ok"); return; }
 
@@ -145,7 +145,7 @@ void case_five_outcomes() {
     const send_result ok      = server.server().send_to(id, small.data(), small.size());
     const send_result unknown = server.server().send_to(never_issued, small.data(), small.size());
     const send_result too_big  = server.server().send_to(id, small.data(),
-                                             industrial::MAX_FRAME_PAYLOAD + 1);
+                                             tcp_server::MAX_FRAME_PAYLOAD + 1);
     const send_result no_data  = server.server().send_to(id, nullptr, 5);
     const send_result over    = server.server().send_to(id, big.data(), big.size());
     const bool offload_off =
@@ -255,13 +255,13 @@ void case_accept_errors() {
 // is helped by retrying the same round, so both stop it.
 void case_accept_retry_policy() {
     std::printf("accept rescue: which failures keep the accept round alive\n");
-    harness::expect(industrial::accept_salvage_retries(EINTR),
+    harness::expect(tcp_server::accept_salvage_retries(EINTR),
                     "EINTR retries");
-    harness::expect(industrial::accept_salvage_retries(ECONNABORTED),
+    harness::expect(tcp_server::accept_salvage_retries(ECONNABORTED),
                     "ECONNABORTED retries");
-    harness::expect(!industrial::accept_salvage_retries(EAGAIN),
+    harness::expect(!tcp_server::accept_salvage_retries(EAGAIN),
                     "EAGAIN stops the round");
-    harness::expect(!industrial::accept_salvage_retries(EMFILE),
+    harness::expect(!tcp_server::accept_salvage_retries(EMFILE),
                     "EMFILE stops the round");
 }
 

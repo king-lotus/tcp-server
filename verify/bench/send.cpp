@@ -40,9 +40,9 @@
 
 #include "tcp-server-mt.h"
 
-using industrial::frame_type;
-using industrial::FRAME_HEADER_SIZE;
-using industrial::multi_reactor_server;
+using tcp_server::frame_type;
+using tcp_server::FRAME_HEADER_SIZE;
+using tcp_server::multi_reactor_server;
 
 namespace {
 
@@ -87,7 +87,7 @@ void run_client(int messages, const std::vector<uint8_t>& payload,
                uint16_t port, std::atomic<int>* ready,
                std::atomic<bool>* go, client_result* result) {
     std::vector<uint8_t> frame(FRAME_HEADER_SIZE + payload.size());
-    industrial::encode_frame_into(frame.data(), frame_type::DATA,
+    tcp_server::encode_frame_into(frame.data(), frame_type::DATA,
                                 payload.data(), payload.size());
     std::vector<uint8_t> reply(frame.size());
 

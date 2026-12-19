@@ -36,8 +36,8 @@
 
 #include "tcp-server-mt.h"
 
-using industrial::FrameType;
-using industrial::MultiReactorServer;
+using tcp_server::FrameType;
+using tcp_server::MultiReactorServer;
 
 namespace {
 
@@ -70,8 +70,8 @@ int connectTo(uint16_t port) {
 }
 
 std::vector<uint8_t> encode(FrameType type, const void* payload, size_t len) {
-    std::vector<uint8_t> f(industrial::FRAME_HEADER_SIZE + len);
-    industrial::encodeFrameInto(f.data(), type, payload, len);
+    std::vector<uint8_t> f(tcp_server::FRAME_HEADER_SIZE + len);
+    tcp_server::encodeFrameInto(f.data(), type, payload, len);
     return f;
 }
 

@@ -37,8 +37,8 @@
 
 #include "tcp-server-mt.h"
 
-using industrial::FrameType;
-using industrial::MultiReactorServer;
+using tcp_server::FrameType;
+using tcp_server::MultiReactorServer;
 
 namespace {
 
@@ -74,8 +74,8 @@ int connectTo(uint16_t port) {
 }
 
 std::vector<uint8_t> encode(FrameType type, const void* p, size_t n) {
-    std::vector<uint8_t> f(industrial::FRAME_HEADER_SIZE + n);
-    industrial::encodeFrameInto(f.data(), type, p, n);
+    std::vector<uint8_t> f(tcp_server::FRAME_HEADER_SIZE + n);
+    tcp_server::encodeFrameInto(f.data(), type, p, n);
     return f;
 }
 
@@ -133,7 +133,7 @@ void run(int n) {
         if (k <= 0) break;
         in.insert(in.end(), buf, buf + k);
     }
-    const size_t frameSize = industrial::FRAME_HEADER_SIZE + payload.size();
+    const size_t frameSize = tcp_server::FRAME_HEADER_SIZE + payload.size();
     const long   echoes    = static_cast<long>(in.size() / frameSize);
 
     const auto& st = server.stats();

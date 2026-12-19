@@ -2,7 +2,7 @@
 //
 // Build (the policy must be selected before any include of tcp-server-mt.h):
 //   g++ -std=c++17 -Wall -Wextra -Wpedantic -Wshadow -pthread
-//       -Iinclude -Iverify/support -DTCP_SERVER_SYSCALL_POLICY=industrial::seam_policy
+//       -Iinclude -Iverify/support -DTCP_SERVER_SYSCALL_POLICY=tcp_server::seam_policy
 //       verify/suites/syscall_seam.cpp -o syscall_seam
 //
 // Each case arms one one-shot errno in the policy, drives the corresponding
@@ -10,7 +10,7 @@
 // a counter, an RST where FIN would otherwise appear, or the server surviving
 // a failure that used to need a lowered rlimit to reproduce.
 
-#define TCP_SERVER_SYSCALL_POLICY industrial::seam_policy
+#define TCP_SERVER_SYSCALL_POLICY tcp_server::seam_policy
 #include "syscall_seam_policy.h"
 #include "harness.h"
 
@@ -21,14 +21,14 @@
 #include <thread>
 #include <vector>
 
-using industrial::frame_type;
-using industrial::seam_policy;
-using industrial::server_stats;
+using tcp_server::frame_type;
+using tcp_server::seam_policy;
+using tcp_server::server_stats;
 
 namespace {
 
-industrial::multi_reactor_server::config base_config() {
-    industrial::multi_reactor_server::config cfg;
+tcp_server::multi_reactor_server::config base_config() {
+    tcp_server::multi_reactor_server::config cfg;
     cfg.port = 0;
     cfg.num_reactors = 2;
     return cfg;
@@ -80,7 +80,7 @@ batch_result queue_batch(harness::fixture& f, uint64_t id, uint8_t byte,
     const uint64_t before = counter(seam_policy::wake_writes);
     int accepted = 0;
     for (int i = 0; i < count; ++i) {
-        if (f.server().send_to(id, &byte, 1) == industrial::send_result::ok) {
+        if (f.server().send_to(id, &byte, 1) == tcp_server::send_result::ok) {
             ++accepted;
         }
     }
@@ -260,10 +260,10 @@ void case_epoll_ctl_mod_failure() {
     cfg.socket_send_buffer_bytes = 1024;
     cfg.wbuf_capacity = 2 << 20;
     cfg.max_pending_bytes = 2 << 20;
-    std::atomic<industrial::multi_reactor_server*> running{nullptr};
+    std::atomic<tcp_server::multi_reactor_server*> running{nullptr};
     harness::fixture f(cfg, [&](uint64_t id, const uint8_t*, size_t) {
         static const std::vector<uint8_t> big(65536, 0x5a);
-        industrial::multi_reactor_server* s =
+        tcp_server::multi_reactor_server* s =
             running.load(std::memory_order_acquire);
         if (s != nullptr) {
             // One frame fits the peer's receive buffer; the handler queues

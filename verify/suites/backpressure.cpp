@@ -43,8 +43,8 @@
 #include "harness.h"
 #include "tcp-server-mt.h"
 
-using industrial::multi_reactor_server;
-using industrial::send_result;
+using tcp_server::multi_reactor_server;
+using tcp_server::send_result;
 
 namespace {
 

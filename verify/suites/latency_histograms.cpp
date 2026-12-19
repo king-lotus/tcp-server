@@ -31,19 +31,19 @@ bool wait_for(int timeout_ms, const std::function<bool()>& pred) {
     return pred();
 }
 
-uint64_t samples(const industrial::latency_histogram& h) {
+uint64_t samples(const tcp_server::latency_histogram& h) {
     return h.samples();
 }
 
-uint64_t total(const industrial::latency_histogram& h) {
+uint64_t total(const tcp_server::latency_histogram& h) {
     uint64_t n = 0;
-    for (size_t i = 0; i < industrial::latency_histogram::k_buckets; ++i) {
+    for (size_t i = 0; i < tcp_server::latency_histogram::k_buckets; ++i) {
         n += h.bucket(i);
     }
     return n;
 }
 
-bool empty(const industrial::latency_histogram& h) {
+bool empty(const tcp_server::latency_histogram& h) {
     return samples(h) == 0 && total(h) == 0;
 }
 
@@ -62,7 +62,7 @@ void case_flag_off() {
     harness::expect(!!p.connect(f.port()), "peer connected");
     const uint8_t byte = 0x51;
     for (int i = 0; i < 8; ++i) {
-        harness::expect(!!p.send(industrial::frame_type::DATA, &byte, 1),
+        harness::expect(!!p.send(tcp_server::frame_type::DATA, &byte, 1),
                         "DATA frame sent");
     }
     harness::expect(wait_for(2000, [&] {
@@ -91,7 +91,7 @@ void case_handler_duration() {
     harness::peer p;
     harness::expect(!!p.connect(f.port()), "peer connected");
     const uint8_t byte = 0x51;
-    harness::expect(!!p.send(industrial::frame_type::DATA, &byte, 1),
+    harness::expect(!!p.send(tcp_server::frame_type::DATA, &byte, 1),
                     "DATA frame sent");
     harness::expect(wait_for(2000, [&] {
         return calls.load(std::memory_order_relaxed) == 1;
@@ -101,7 +101,7 @@ void case_handler_duration() {
     const auto& st = f.stats();
     harness::expect(samples(st.handler_duration_us) == 1,
                     "one handler duration recorded");
-    const size_t overflow = industrial::latency_histogram::k_buckets - 1;
+    const size_t overflow = tcp_server::latency_histogram::k_buckets - 1;
     harness::expect(st.handler_duration_us.bucket(overflow) == 1,
                     "the 2ms handler landed in the >=1024us bucket");
     harness::expect(total(st.handler_duration_us) == 1,
@@ -123,7 +123,7 @@ void case_throwing_handler() {
     harness::peer p;
     harness::expect(!!p.connect(f.port()), "peer connected");
     const uint8_t byte = 0x51;
-    harness::expect(!!p.send(industrial::frame_type::DATA, &byte, 1),
+    harness::expect(!!p.send(tcp_server::frame_type::DATA, &byte, 1),
                     "DATA frame sent");
     harness::expect(wait_for(2000, [&] {
         return calls.load(std::memory_order_relaxed) == 1;
@@ -175,7 +175,7 @@ void case_queue_wait_and_loop_lag() {
     harness::peer p;
     harness::expect(!!p.connect(f.port()), "peer connected");
     const uint8_t trigger = 'x';
-    harness::expect(!!p.send(industrial::frame_type::DATA, &trigger, 1),
+    harness::expect(!!p.send(tcp_server::frame_type::DATA, &trigger, 1),
                     "trigger frame sent");
     if (!gate.wait_entry(2000)) {
         gate.open();
@@ -190,7 +190,7 @@ void case_queue_wait_and_loop_lag() {
     for (int i = 0; i < kTasks; ++i) {
         if (f.server().send_to(gate.conn_id.load(std::memory_order_acquire),
                                &payload, 1) ==
-            industrial::send_result::ok) {
+            tcp_server::send_result::ok) {
             ++accepted;
         }
     }
@@ -225,7 +225,7 @@ void case_queue_wait_and_loop_lag() {
     harness::expect(samples(st.queue_wait_us) >=
                         static_cast<uint64_t>(kTasks),
                     "each queued task produced a queue-wait sample");
-    const size_t overflow = industrial::latency_histogram::k_buckets - 1;
+    const size_t overflow = tcp_server::latency_histogram::k_buckets - 1;
     harness::expect(st.queue_wait_us.bucket(overflow) >=
                         static_cast<uint64_t>(kTasks),
                     "the blocked tasks landed in the >=1024us bucket");

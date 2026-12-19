@@ -103,7 +103,7 @@ struct measuring_policy {
 #include <arpa/inet.h>
 #include <sys/epoll.h>
 
-using namespace industrial;
+using namespace tcp_server;
 using srv = multi_reactor_server;
 
 static std::vector<uint32_t> collect_and_clear() {

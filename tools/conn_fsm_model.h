@@ -19,11 +19,11 @@
 
 namespace model {
 
-using industrial::close_action;
-using industrial::close_round;
-using industrial::conn_phase;
-using industrial::read_mode;
-using industrial::read_resume;
+using tcp_server::close_action;
+using tcp_server::close_round;
+using tcp_server::conn_phase;
+using tcp_server::read_mode;
+using tcp_server::read_resume;
 
 // ------------------------------------------------------------------ axes
 struct Axes {
@@ -259,16 +259,16 @@ Axes axes_of(const S& s) {
     struct NAME {                                                                              \
         using state = STATE;                                                                   \
         static bool on_pause(state& s, int64_t n) { return NS::on_pause(s, n); }               \
-        static industrial::read_resume on_resume(state& s, int64_t n) { return NS::on_resume(s, n); }      \
+        static tcp_server::read_resume on_resume(state& s, int64_t n) { return NS::on_resume(s, n); }      \
         static void on_eof(state& s) { NS::on_eof(s); }                                        \
         static bool on_set_write(state& s, bool a) { return NS::on_set_write(s, a); }          \
-        static industrial::close_step on_graceful(state& s, int64_t n) { return NS::on_graceful(s, n); } \
-        static industrial::close_step on_request(state& s, const industrial::conn_facts& f, int64_t n) { return NS::on_request(s, f, n); } \
+        static tcp_server::close_step on_graceful(state& s, int64_t n) { return NS::on_graceful(s, n); } \
+        static tcp_server::close_step on_request(state& s, const tcp_server::conn_facts& f, int64_t n) { return NS::on_request(s, f, n); } \
         static void on_round_begin(state& s) { NS::on_round_begin(s); }                        \
         static void on_round_end(state& s) { NS::on_round_end(s); }                            \
-        static industrial::close_action on_input_drained(state& s, const industrial::conn_facts& f, int served, int64_t dealt) { return NS::on_input_drained(s, f, served, dealt); } \
-        static industrial::close_action on_input_defer_failed(state& s) { return NS::on_input_defer_failed(s); } \
-        static industrial::close_action on_peer_fin(state& s, const industrial::conn_facts& f) { return NS::on_peer_fin(s, f); } \
+        static tcp_server::close_action on_input_drained(state& s, const tcp_server::conn_facts& f, int served, int64_t dealt) { return NS::on_input_drained(s, f, served, dealt); } \
+        static tcp_server::close_action on_input_defer_failed(state& s) { return NS::on_input_defer_failed(s); } \
+        static tcp_server::close_action on_peer_fin(state& s, const tcp_server::conn_facts& f) { return NS::on_peer_fin(s, f); } \
         static void on_fin_sent(state& s) { NS::on_fin_sent(s); }                              \
         static bool on_closed(state& s) { return NS::on_closed(s); }                           \
         static bool valid(const state& s) { return NS::valid(s); }                             \
@@ -281,7 +281,7 @@ template <class Ops>
 Out run(const Axes& a, E e, const In& in) {
     using S = typename Ops::state;
     S s = make_state<S>(a, in.budget);
-    industrial::conn_facts f;
+    tcp_server::conn_facts f;
     f.wbuf_empty = in.wbuf_empty;
     f.rbuf_empty = in.rbuf_empty;
     f.rbuf_readable = static_cast<size_t>(in.rbuf_readable);

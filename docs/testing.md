@@ -163,12 +163,12 @@ int main() {
     harness::peer peer;
     harness::expect(static_cast<bool>(peer.connect(server.port())),
                     "client connected");
-    peer.send(industrial::frame_type::PING, nullptr, 0);
+    peer.send(tcp_server::frame_type::PING, nullptr, 0);
 
     harness::frame f;
     const harness::status st = peer.expect_frame(&f, 500);
     harness::expect(static_cast<bool>(st), "a frame came back", st.why);
-    harness::expect(f.type == industrial::frame_type::PONG, "and it is a PONG");
+    harness::expect(f.type == tcp_server::frame_type::PONG, "and it is a PONG");
 
     return harness::finish();
 }

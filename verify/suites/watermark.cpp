@@ -38,8 +38,8 @@
 #include "harness.h"
 #include "tcp-server-mt.h"
 
-using industrial::frame_type;
-using industrial::multi_reactor_server;
+using tcp_server::frame_type;
+using tcp_server::multi_reactor_server;
 
 namespace {
 
@@ -52,10 +52,10 @@ std::vector<uint8_t> reply_chunk() {
 
 harness::status send_requests(harness::peer& peer, size_t count) {
     std::vector<uint8_t> batch;
-    batch.reserve(count * (industrial::FRAME_HEADER_SIZE + 1));
+    batch.reserve(count * (tcp_server::FRAME_HEADER_SIZE + 1));
     for (size_t i = 0; i < count; ++i) {
-        uint8_t frame[industrial::FRAME_HEADER_SIZE + 1];
-        industrial::encode_frame_into(
+        uint8_t frame[tcp_server::FRAME_HEADER_SIZE + 1];
+        tcp_server::encode_frame_into(
             frame, frame_type::DATA, "R", 1);
         batch.insert(batch.end(), frame, frame + sizeof(frame));
     }
@@ -80,22 +80,22 @@ struct frame_stream {
         const auto deadline = std::chrono::steady_clock::now() +
                               std::chrono::milliseconds(timeout_ms);
         for (;;) {
-            if (pending.size() >= industrial::FRAME_HEADER_SIZE) {
+            if (pending.size() >= tcp_server::FRAME_HEADER_SIZE) {
                 const uint32_t len = (static_cast<uint32_t>(pending[4]) << 24)
                                    | (static_cast<uint32_t>(pending[5]) << 16)
                                    | (static_cast<uint32_t>(pending[6]) <<  8)
                                    |  static_cast<uint32_t>(pending[7]);
-                if (pending.size() >= industrial::FRAME_HEADER_SIZE + len) {
+                if (pending.size() >= tcp_server::FRAME_HEADER_SIZE + len) {
                     out.frame = true;
                     out.type = static_cast<frame_type>(
                         (static_cast<uint16_t>(pending[2]) << 8) |
                         pending[3]);
                     out.payload.assign(
-                        pending.begin() + industrial::FRAME_HEADER_SIZE,
-                        pending.begin() + industrial::FRAME_HEADER_SIZE + len);
+                        pending.begin() + tcp_server::FRAME_HEADER_SIZE,
+                        pending.begin() + tcp_server::FRAME_HEADER_SIZE + len);
                     pending.erase(
                         pending.begin(),
-                        pending.begin() + industrial::FRAME_HEADER_SIZE + len);
+                        pending.begin() + tcp_server::FRAME_HEADER_SIZE + len);
                     return out;
                 }
             }
@@ -142,7 +142,7 @@ multi_reactor_server::config watermark_config() {
     cfg.tick_ms        = 20;
     cfg.idle_timeout_ms = 60000;
     cfg.close_linger_ms = 2000;
-    cfg.rbuf_capacity  = industrial::MAX_FRAME_SIZE;
+    cfg.rbuf_capacity  = tcp_server::MAX_FRAME_SIZE;
     cfg.wbuf_capacity  = 128 * 1024;
     cfg.max_pending_bytes = 128 * 1024;
     // A 64 KiB reply (65,544 bytes on the wire) crosses the high mark on its
@@ -344,7 +344,7 @@ int main() {
             const uint64_t sent_at = ts.fixture_.stats().bytes_recv.load();
             (void)send_requests(peer, kBacklog);
             const size_t want_bytes =
-                sent_at + kBacklog * (industrial::FRAME_HEADER_SIZE + 1);
+                sent_at + kBacklog * (tcp_server::FRAME_HEADER_SIZE + 1);
             harness::expect(wait_for(2000, [&] {
                                 return ts.fixture_.stats().bytes_recv.load() >=
                                        want_bytes;
@@ -529,7 +529,7 @@ int main() {
             for (int i = 0; i < 4; ++i)
                 queued = queued && ts.fixture_.server().send_to(
                               id, chunk.data(), chunk.size()) ==
-                              industrial::send_result::ok;
+                              tcp_server::send_result::ok;
             harness::expect(queued, "four replies queued while idle");
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
 

@@ -92,10 +92,10 @@ Every frame is an 8-byte big-endian header followed by up to 64 KiB of payload.
 #include <cstdio>
 
 int main() {
-    industrial::multi_reactor_server::config cfg;
+    tcp_server::multi_reactor_server::config cfg;
     cfg.port = 9000;                 // 0 lets the kernel pick one
 
-    industrial::multi_reactor_server server(cfg);
+    tcp_server::multi_reactor_server server(cfg);
 
     // Echo. Runs on the reactor that owns the connection.
     server.set_message_handler(
@@ -514,7 +514,7 @@ The `reason` passed to `close_handler`, and why each one appears.
 ## Syscall policy seam
 
 Six calls — `recv`, `sendmsg`, `shutdown`, `epoll_ctl`, `accept4` and the
-reactor's eventfd `wake_write` — go through `industrial::syscall_policy` rather
+reactor's eventfd `wake_write` — go through `tcp_server::syscall_policy` rather
 than directly. In a normal build that alias names `default_syscall_policy`, six
 `static inline` forwarders — one direct call per site, no virtual dispatch, no
 state. `wake_write` exists so a test can count notifications, not to inject a
@@ -533,7 +533,7 @@ verify runner compiles the injecting suite as its own target.
 
 ## I/O backend seam
 
-Readiness polling and wakeups go through `industrial::io_backend`, a
+Readiness polling and wakeups go through `tcp_server::io_backend`, a
 compile-time policy whose default is `epoll_io_backend`. Each reactor and the
 accept thread own one instance; the instance owns the poller and wake eventfd
 and exposes `open`, `close`, `add`, `mod`, `del`, `wait`, `wake` and

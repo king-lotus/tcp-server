@@ -40,7 +40,7 @@ namespace legacy {
 #include <tuple>
 #include <vector>
 
-using namespace industrial;
+using namespace tcp_server;
 namespace L = legacy::industrial;
 namespace M = model;
 

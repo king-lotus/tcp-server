@@ -30,8 +30,8 @@
 
 #include "tcp-server-mt.h"
 
-using industrial::frame_type;
-using industrial::multi_reactor_server;
+using tcp_server::frame_type;
+using tcp_server::multi_reactor_server;
 
 namespace {
 
@@ -118,7 +118,7 @@ int main(int argc, char** argv) {
     // header and closes the connection on a magic mismatch.
     const std::vector<uint8_t> payload(56, 0x5a);
     std::vector<uint8_t> frame(64);
-    industrial::encode_frame_into(frame.data(), frame_type::DATA,
+    tcp_server::encode_frame_into(frame.data(), frame_type::DATA,
                                 payload.data(), payload.size());
     // BENCH_BATCH is how many frames one send() carries. 64 frames of 64 bytes
     // is 4KB, and 4KB is where the syscall count stops being free: the same

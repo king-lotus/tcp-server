@@ -41,7 +41,7 @@
 
 #include "tcp-server-mt.h"
 
-using industrial::MultiReactorServer;
+using tcp_server::MultiReactorServer;
 
 namespace {
 
@@ -100,8 +100,8 @@ int main() {
 
     // One request so the connection id is known to the producers.
     {
-        std::vector<uint8_t> f(industrial::FRAME_HEADER_SIZE + 4);
-        industrial::encodeFrameInto(f.data(), industrial::FrameType::DATA, "hi", 2);
+        std::vector<uint8_t> f(tcp_server::FRAME_HEADER_SIZE + 4);
+        tcp_server::encodeFrameInto(f.data(), tcp_server::FrameType::DATA, "hi", 2);
         (void)::send(fd, f.data(), f.size(), 0);
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
@@ -117,7 +117,7 @@ int main() {
             std::vector<uint8_t> payload(static_cast<size_t>(4 + t) * 1024, 'p');
             while (go.load()) {
                 auto r = server.sendTo(id, payload.data(), payload.size());
-                if (r == industrial::SendResult::Ok) ok.fetch_add(1);
+                if (r == tcp_server::SendResult::Ok) ok.fetch_add(1);
                 else refused.fetch_add(1);
                 std::this_thread::sleep_for(std::chrono::microseconds(200));
             }

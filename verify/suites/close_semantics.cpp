@@ -63,13 +63,13 @@
 #include "harness.h"
 #include "tcp-server-mt.h"
 
-using industrial::close_action;
-using industrial::conn_machine;
-using industrial::drain_outcome;
-using industrial::frame_type;
-using industrial::multi_reactor_server;
-using industrial::ring_buffer;
-using industrial::send_result;
+using tcp_server::close_action;
+using tcp_server::conn_machine;
+using tcp_server::drain_outcome;
+using tcp_server::frame_type;
+using tcp_server::multi_reactor_server;
+using tcp_server::ring_buffer;
+using tcp_server::send_result;
 
 namespace {
 
@@ -326,16 +326,16 @@ void run_conn_machine_unit_cases() {
                "on_input_defer_failed under peer_closed -> none");
     }
     {
-        expect(industrial::conn_sm::on_drain_result(
+        expect(tcp_server::conn_sm::on_drain_result(
                    drain_outcome::drained) == close_action::drain_complete,
                "on_drain_result(drained) -> drain_complete");
-        expect(industrial::conn_sm::on_drain_result(
+        expect(tcp_server::conn_sm::on_drain_result(
                    drain_outcome::stalled) == close_action::none,
                "on_drain_result(stalled) -> none");
-        expect(industrial::conn_sm::on_drain_result(
+        expect(tcp_server::conn_sm::on_drain_result(
                    drain_outcome::dead) == close_action::close_abort,
                "on_drain_result(dead) -> close_abort");
-        expect(industrial::conn_sm::on_drain_result(
+        expect(tcp_server::conn_sm::on_drain_result(
                    drain_outcome::error) == close_action::close_abort,
                "on_drain_result(error) -> close_abort");
     }
@@ -498,10 +498,10 @@ int main() {
         peer.close();
 
         expect(end != read_end::reset, "peer got FIN, not RST");
-        expect(got.size() == industrial::FRAME_HEADER_SIZE + payload.size(),
+        expect(got.size() == tcp_server::FRAME_HEADER_SIZE + payload.size(),
                "peer got exactly one framed reply");
-        if (got.size() >= industrial::FRAME_HEADER_SIZE) {
-            expect(std::memcmp(got.data() + industrial::FRAME_HEADER_SIZE,
+        if (got.size() >= tcp_server::FRAME_HEADER_SIZE) {
+            expect(std::memcmp(got.data() + tcp_server::FRAME_HEADER_SIZE,
                                payload.data(), payload.size()) == 0,
                    "reply payload intact");
         }
@@ -542,10 +542,10 @@ int main() {
             harness::peer peer;
             expect(static_cast<bool>(peer.connect(closing.port())),
                    "client connected");
-            uint8_t stream[2 * (industrial::FRAME_HEADER_SIZE + 3)];
-            industrial::encode_frame_into(stream, frame_type::DATA, "one", 3);
-            industrial::encode_frame_into(
-                stream + industrial::FRAME_HEADER_SIZE + 3,
+            uint8_t stream[2 * (tcp_server::FRAME_HEADER_SIZE + 3)];
+            tcp_server::encode_frame_into(stream, frame_type::DATA, "one", 3);
+            tcp_server::encode_frame_into(
+                stream + tcp_server::FRAME_HEADER_SIZE + 3,
                 frame_type::DATA, "two", 3);
             expect(static_cast<bool>(peer.send_raw(stream, sizeof(stream))),
                    "two frames sent together");
@@ -601,11 +601,11 @@ int main() {
             expect(static_cast<bool>(read_st) && end == harness::close_kind::fin,
                    "peer got FIN, not RST");
             expect(got.size() ==
-                       industrial::FRAME_HEADER_SIZE + payload.size(),
+                       tcp_server::FRAME_HEADER_SIZE + payload.size(),
                    "peer got exactly one framed reply");
-            if (got.size() >= industrial::FRAME_HEADER_SIZE) {
+            if (got.size() >= tcp_server::FRAME_HEADER_SIZE) {
                 expect(std::memcmp(got.data() +
-                                       industrial::FRAME_HEADER_SIZE,
+                                       tcp_server::FRAME_HEADER_SIZE,
                                    payload.data(), payload.size()) == 0,
                        "reply payload intact");
             }
@@ -669,7 +669,7 @@ int main() {
             expect(static_cast<bool>(read_st) && end == harness::close_kind::fin,
                    "peer got a prompt FIN");
             expect(got.size() ==
-                       industrial::FRAME_HEADER_SIZE + payload.size(),
+                       tcp_server::FRAME_HEADER_SIZE + payload.size(),
                    "queued reply survived the peer FIN");
             expect(wait_for(500, [&] {
                        return eof_fix.server().conn_count() == 0;
@@ -686,7 +686,7 @@ int main() {
     {
         std::printf("A3. wrapped payload reaches the handler intact\n");
         multi_reactor_server::config wrap_cfg = harness::quiet_config(1);
-        wrap_cfg.rbuf_capacity = industrial::MAX_FRAME_SIZE;
+        wrap_cfg.rbuf_capacity = tcp_server::MAX_FRAME_SIZE;
         const std::vector<uint8_t> filler(wrap_cfg.rbuf_capacity - 18, 0xA5);
         const std::vector<uint8_t> wrapped{
             0x00, 0x01, 0x7F, 0x80, 0xFE, 0xFF, 0x10, 0x20,
@@ -778,7 +778,7 @@ int main() {
         peer.send(frame_type::DATA, "two", 3);
         wait_for(2000, [&] {
             return server.stats().bytes_recv.load() >=
-                   sent_at + 2 * (industrial::FRAME_HEADER_SIZE + 3);
+                   sent_at + 2 * (tcp_server::FRAME_HEADER_SIZE + 3);
         });
         server.close_connection(id);
 
@@ -851,7 +851,7 @@ int main() {
         big_reply_frames.store(0);
 
         const size_t want_bytes =
-            250 * (industrial::FRAME_HEADER_SIZE + 32 * 1024);
+            250 * (tcp_server::FRAME_HEADER_SIZE + 32 * 1024);
 
         // The parked-drain window: nobody reads at this end for 250ms, so wbuf
         // stays non-empty the whole time. eof_reads counts how often the reactor
@@ -893,7 +893,7 @@ int main() {
         const int rounds = 20;
         // Two requests of three bytes, answered by an echo: exactly these bytes
         // every round, or an answer was produced and then refused.
-        const size_t want_round = 2 * (industrial::FRAME_HEADER_SIZE + 3);
+        const size_t want_round = 2 * (tcp_server::FRAME_HEADER_SIZE + 3);
         int lost = 0;
 
         for (int round = 0; round < rounds; ++round) {
@@ -913,7 +913,7 @@ int main() {
             const uint64_t sent_at = server.stats().bytes_recv.load();
             for (int i = 0; i < 2000; ++i) {
                 if (server.stats().bytes_recv.load() >=
-                    sent_at + 2 * (industrial::FRAME_HEADER_SIZE + 3)) break;
+                    sent_at + 2 * (tcp_server::FRAME_HEADER_SIZE + 3)) break;
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
             for (uint64_t id : server.conn_ids()) {
@@ -954,7 +954,7 @@ int main() {
         dump_stats(server, "F2.begin");
         const auto preexisting = server.conn_ids();
         const int rounds = 20;
-        const size_t want_round = 2 * (industrial::FRAME_HEADER_SIZE + 3);
+        const size_t want_round = 2 * (tcp_server::FRAME_HEADER_SIZE + 3);
         int lost = 0;
 
         for (int round = 0; round < rounds; ++round) {
@@ -1024,7 +1024,7 @@ int main() {
             // ~33MB of answer against a peer that will not read a byte: the
             // socket buffer takes what it takes, everything else waits in
             // wbuf for the linger deadline.
-            const std::string blob(industrial::MAX_FRAME_PAYLOAD, 'g');
+            const std::string blob(tcp_server::MAX_FRAME_PAYLOAD, 'g');
             for (int i = 0; i < 512; ++i)
                 if (gserver.send_to(id, blob.data(), blob.size()) != send_result::ok) break;
         });
@@ -1037,7 +1037,7 @@ int main() {
         std::this_thread::sleep_for(std::chrono::milliseconds(1500));
 
         const auto& gst = gserver.stats();
-        const uint64_t wire = industrial::MAX_FRAME_SIZE;
+        const uint64_t wire = tcp_server::MAX_FRAME_SIZE;
         const uint64_t fsent = gst.frames_sent.load();
         const uint64_t bsent = gst.bytes_sent.load();
         std::printf("      frames_sent=%llu bytes_sent=%llu bytes_dropped=%llu aborted=%llu\n",
@@ -1193,10 +1193,10 @@ int main() {
             if (!f.started() || !peer.connect(f.port())) {
                 expect(false, "J1 server/client");
             } else {
-                uint8_t hdr[industrial::FRAME_HEADER_SIZE];
-                industrial::write_frame_header(
+                uint8_t hdr[tcp_server::FRAME_HEADER_SIZE];
+                tcp_server::write_frame_header(
                     hdr, static_cast<frame_type>(kUnknown),
-                    industrial::MAX_FRAME_PAYLOAD);
+                    tcp_server::MAX_FRAME_PAYLOAD);
                 expect(static_cast<bool>(peer.send_raw(hdr, sizeof(hdr))),
                        "J1 header sent without its payload");
                 harness::close_kind end = harness::close_kind::any;
@@ -1219,10 +1219,10 @@ int main() {
             if (!f.started() || !peer.connect(f.port())) {
                 expect(false, "J2 server/client");
             } else {
-                uint8_t hdr[industrial::FRAME_HEADER_SIZE];
-                industrial::write_frame_header(
+                uint8_t hdr[tcp_server::FRAME_HEADER_SIZE];
+                tcp_server::write_frame_header(
                     hdr, static_cast<frame_type>(kUnknown),
-                    industrial::MAX_FRAME_PAYLOAD + 1);
+                    tcp_server::MAX_FRAME_PAYLOAD + 1);
                 expect(static_cast<bool>(peer.send_raw(hdr, sizeof(hdr))),
                        "J2 foreign header with an arbitrary length sent");
                 harness::close_kind end = harness::close_kind::any;

@@ -16,9 +16,9 @@
 #include <cstdio>
 #include <cstring>
 
-#define TCP_SERVER_IO_BACKEND industrial::recording_io_backend
+#define TCP_SERVER_IO_BACKEND tcp_server::recording_io_backend
 
-namespace industrial {
+namespace tcp_server {
 struct io_event;
 
 struct recording_io_backend {
@@ -49,16 +49,16 @@ struct recording_io_backend {
     int poll_fd_ = -1;
     int wake_fd_ = -1;
 };
-}  // namespace industrial
+}  // namespace tcp_server
 
 #include "harness.h"
 
 #include <chrono>
 #include <thread>
 
-using namespace industrial;
+using namespace tcp_server;
 
-namespace industrial {
+namespace tcp_server {
 static uint32_t to_epoll(uint32_t interest) noexcept {
     uint32_t out = 0;
     if (interest & io_read)  out |= EPOLLIN;
@@ -170,7 +170,7 @@ void recording_io_backend::drain_wake() noexcept {
     ssize_t r = ::read(wake_fd_, &v, sizeof(v));
     (void)r;
 }
-}  // namespace industrial
+}  // namespace tcp_server
 
 int main() {
     std::puts("io_backend policy replacement");

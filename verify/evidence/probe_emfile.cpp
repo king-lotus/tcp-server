@@ -32,7 +32,7 @@
 #include <thread>
 #include <vector>
 
-using industrial::multi_reactor_server;
+using tcp_server::multi_reactor_server;
 
 namespace {
 

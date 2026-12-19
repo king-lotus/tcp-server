@@ -34,7 +34,7 @@
 
 #include "harness.h"
 
-using industrial::frame_type;
+using tcp_server::frame_type;
 
 namespace {
 
@@ -72,7 +72,7 @@ void case_healthy() {
         bytes_sent  = server.stats().bytes_sent.load();
         if (frames_sent == static_cast<unsigned long long>(k_pings) &&
             bytes_sent == static_cast<unsigned long long>(k_pings) *
-                             industrial::FRAME_HEADER_SIZE) break;
+                             tcp_server::FRAME_HEADER_SIZE) break;
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     std::printf("      PONG %d of %d (malformed %d), frames_sent %llu bytes_sent %llu\n",
@@ -82,7 +82,7 @@ void case_healthy() {
     harness::expect(frames_sent == static_cast<unsigned long long>(k_pings),
                     "the PONGs are counted as frames");
     harness::expect(bytes_sent == static_cast<unsigned long long>(k_pings) *
-                                    industrial::FRAME_HEADER_SIZE,
+                                    tcp_server::FRAME_HEADER_SIZE,
                     "bytes_sent is exactly header-size per PONG, so the counters "
                     "reconcile");
 }

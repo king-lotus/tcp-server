@@ -77,8 +77,8 @@ int __wrap_close(int fd) {
 }
 }
 
-using industrial::FrameType;
-using industrial::MultiReactorServer;
+using tcp_server::FrameType;
+using tcp_server::MultiReactorServer;
 
 namespace {
 
@@ -155,8 +155,8 @@ int scenario() {
     int fd = connectTo(cfg.port);
     if (fd < 0) { std::printf("child: connect failed\n"); server.stop(); return 2; }
 
-    std::vector<uint8_t> f(industrial::FRAME_HEADER_SIZE + 2);
-    industrial::encodeFrameInto(f.data(), FrameType::DATA, "hi", 2);
+    std::vector<uint8_t> f(tcp_server::FRAME_HEADER_SIZE + 2);
+    tcp_server::encodeFrameInto(f.data(), FrameType::DATA, "hi", 2);
     (void)sendAll(fd, f.data(), f.size());
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
 
@@ -175,8 +175,8 @@ int scenario() {
     // which is how "absorbed" is told apart from "broken".
     int fd2 = connectTo(cfg.port);
     if (fd2 < 0) { std::printf("child: second connect failed\n"); server.stop(); return 2; }
-    std::vector<uint8_t> f2(industrial::FRAME_HEADER_SIZE + 2);
-    industrial::encodeFrameInto(f2.data(), FrameType::DATA, "hi", 2);
+    std::vector<uint8_t> f2(tcp_server::FRAME_HEADER_SIZE + 2);
+    tcp_server::encodeFrameInto(f2.data(), FrameType::DATA, "hi", 2);
     (void)sendAll(fd2, f2.data(), f2.size());
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
     server.closeConnection(id.load());

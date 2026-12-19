@@ -46,7 +46,7 @@
 
 #include "tcp-server-mt.h"
 
-using industrial::MultiReactorServer;
+using tcp_server::MultiReactorServer;
 
 namespace {
 
@@ -90,8 +90,8 @@ bool sendAll(int fd, const void* p, size_t n) {
 }
 
 std::vector<uint8_t> frame(const void* p, size_t n) {
-    std::vector<uint8_t> f(industrial::FRAME_HEADER_SIZE + n);
-    industrial::encodeFrameInto(f.data(), industrial::FrameType::DATA, p, n);
+    std::vector<uint8_t> f(tcp_server::FRAME_HEADER_SIZE + n);
+    tcp_server::encodeFrameInto(f.data(), tcp_server::FrameType::DATA, p, n);
     return f;
 }
 

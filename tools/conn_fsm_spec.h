@@ -25,14 +25,14 @@
 
 namespace conn_fsm_spec {
 
-using industrial::close_action;
-using industrial::close_round;
-using industrial::close_step;
-using industrial::conn_facts;
-using industrial::conn_phase;
-using industrial::drain_outcome;
-using industrial::read_mode;
-using industrial::read_resume;
+using tcp_server::close_action;
+using tcp_server::close_round;
+using tcp_server::close_step;
+using tcp_server::conn_facts;
+using tcp_server::conn_phase;
+using tcp_server::drain_outcome;
+using tcp_server::read_mode;
+using tcp_server::read_resume;
 
 struct state {
     conn_phase  phase = conn_phase::open;
