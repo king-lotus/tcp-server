@@ -907,7 +907,7 @@ struct server_stats {
     // iteration while traffic flows.
     alignas(64) std::atomic<uint64_t> frames_recv{0};
     // Counted when a frame's last byte reaches the kernel
-    // (drain_wbuf_to_socket), the same point as bytes_sent. Counted on entering
+    // (drain_wbuf), the same point as bytes_sent. Counted on entering
     // wbuf instead, frames an abort threw away would sit in the total forever
     // with nowhere to deduct them -- in one measured abort the counter claimed
     // 511 frames while 48 had actually reached the peer. Reactors batch it in a
@@ -3905,7 +3905,7 @@ class sub_reactor {
     void maybe_resume_read(connection* c) noexcept;
     void do_tick() noexcept;
     void do_tick_impl();
-    drain_outcome drain_wbuf_to_socket(connection* c) noexcept;
+    drain_outcome drain_wbuf(connection* c) noexcept;
     // Typed queue tasks. Sends and closes are inline (no std::function
     // allocation). New connections travel in their own value queue so a burst
     // can move in under one lock without growing this variant and its send
@@ -4363,7 +4363,7 @@ class multi_reactor_server {
         size_t      read_high_watermark_bytes = 0;
         size_t      read_low_watermark_bytes  = 0;
         // Most bytes one connection may hand to the kernel in a single drain
-        // before drain_wbuf_to_socket() returns and the reactor moves on, so
+        // before drain_wbuf() returns and the reactor moves on, so
         // one fast sender cannot monopolise the loop. Despite the name it is
         // not a per-iteration budget: every readable connection gets its own.
         // Must be > 0.
@@ -5469,7 +5469,7 @@ inline void sub_reactor::handle_task(send_task& task) noexcept {
     // whether to arm from it loses a real write interest when it races
     // disarm_write, stranding frames already sitting in wbuf. frames_sent is
     // not counted here either: a frame is counted as it leaves wbuf for the
-    // kernel (see drain_wbuf_to_socket), the same point as bytes_sent.
+    // kernel (see drain_wbuf), the same point as bytes_sent.
     arm_write(c);
 }
 
@@ -5718,7 +5718,7 @@ inline void sub_reactor::maybe_resume_read(connection* c) noexcept {
         resume_read(c);
 }
 
-inline drain_outcome sub_reactor::drain_wbuf_to_socket(connection* c) noexcept {
+inline drain_outcome sub_reactor::drain_wbuf(connection* c) noexcept {
     size_t budget = server_->cfg_.write_budget_bytes;
     while (!c->wbuf.empty()) {
         if (!budget) return drain_outcome::stalled;
@@ -5971,7 +5971,7 @@ inline void sub_reactor::handle_write(connection* c) noexcept {
         if (c->sm.peer_closed()) finish_peer_closed(c);
         return;
     }
-    const drain_outcome r = drain_wbuf_to_socket(c);
+    const drain_outcome r = drain_wbuf(c);
     const close_action a = conn_sm::on_drain_result(r);
     if (a == close_action::close_abort) {
         // Nothing more will ever leave this socket, so there is nothing for the
@@ -6423,7 +6423,7 @@ inline void sub_reactor::discard_rejected_conn(connection* c) noexcept {
 }
 
 // pending_bytes is reserved when a frame is admitted and released wherever that
-// frame stops being owed: written to the kernel (drain_wbuf_to_socket), dropped
+// frame stops being owed: written to the kernel (drain_wbuf), dropped
 // whole (capacity reject, closing connection, refused PONG), or rolled back
 // because the submission failed. The bytes still sitting in wbuf are the case
 // handled here: the connection is going away, so they will never be sent, and
@@ -6509,7 +6509,7 @@ inline void sub_reactor::park_close(connection* c,
     if (c->sm.closed()) return;
     // Hand over what is already queued; whatever does not fit in the socket
     // buffer stays in wbuf and is finished by handle_write (io_write armed).
-    const drain_outcome r = drain_wbuf_to_socket(c);
+    const drain_outcome r = drain_wbuf(c);
     switch (conn_sm::on_drain_result(r)) {
       case close_action::close_abort:
         // Once the socket refuses writes for good there is no graceful close

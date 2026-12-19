@@ -46,7 +46,7 @@ flowchart TB
 
 - **`include/tcp-server-mt.h`** — everything: `sub_reactor::loop` (event loop),
   `handle_read` / `parse_frames` (ingest), `handle_write` /
-  `drain_wbuf_to_socket` (egress), `do_tick` (timers), `close_conn` /
+  `drain_wbuf` (egress), `do_tick` (timers), `close_conn` /
   `park_close` / `teardown_closed` (lifetime), `process_pending` (task queue).
 - **`verify/suites/close_semantics.cpp`** — the suite that pins the close machinery.
 - **`verify/suites/backpressure.cpp`** — queue fan-out and the refusal paths.

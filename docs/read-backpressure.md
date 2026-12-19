@@ -157,7 +157,7 @@ close-path or teardown, where pause is already off. The only site that can
 matter for a live connection is the drain, so the resume check goes there:
 
 ```cpp
-const drain_outcome r = drain_wbuf_to_socket(c);
+const drain_outcome r = drain_wbuf(c);
 if (r != drain_outcome::error && r != drain_outcome::dead)
     maybe_resume(c);        // pending <= low && read_paused -> resume_read()
 ```

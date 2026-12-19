@@ -269,7 +269,7 @@ reactor 线程（队列路径）
   ├─ process_pending() 取出任务
   ├─ wbuf.write(frame)
   ├─ arm_write(c)（按需打开 io_write）
-  └─ handle_write → drain_wbuf_to_socket
+  └─ handle_write → drain_wbuf
        每次最多写 write_budget_bytes
        帧的最后一个字节到达内核 → frames_sent++、bytes_sent += n
 ```
