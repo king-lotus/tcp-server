@@ -4424,12 +4424,12 @@ class multi_reactor_server {
         // Buffer bytes one connection reserves, and the global ceiling they
         // are admitted against. The product saturates instead of wrapping: a
         // wrapped budget would be a small number that rejects everything.
-        size_t per_connection_buffer_bytes() const noexcept {
+        size_t conn_buffer_bytes() const noexcept {
             return rbuf_capacity + wbuf_capacity;
         }
         size_t resolved_max_total_buffer_bytes() const noexcept {
             if (max_total_buffer_bytes > 0) return max_total_buffer_bytes;
-            const size_t per = per_connection_buffer_bytes();
+            const size_t per = conn_buffer_bytes();
             if (per == 0) return 0;
             const size_t cap = static_cast<size_t>(max_connections);
             if (cap > static_cast<size_t>(-1) / per)
@@ -4855,8 +4855,8 @@ class multi_reactor_server {
     bool        drain_accept_events(const io_event* events,
                                     int n) noexcept;
     accept_batch_outcome accept_round() noexcept;
-    bool        open_accept_descriptors() noexcept;
-    void        close_accept_descriptors() noexcept;
+    bool        open_accept_fds() noexcept;
+    void        close_accept_fds() noexcept;
     enum class accept_salvage { progress, backoff, stop };
     accept_salvage salvage_fd_exhaustion(int accept_errno) noexcept;
     // A drained accept round is dispatched in reactor bursts of this many
@@ -4877,7 +4877,7 @@ class multi_reactor_server {
     void flush_accept_batch(accept_pending* batch, int count) noexcept;
     struct accept_cleanup {
         multi_reactor_server* server;
-        ~accept_cleanup() { server->close_accept_descriptors(); }
+        ~accept_cleanup() { server->close_accept_fds(); }
     };
     sub_reactor* pick_reactor() noexcept;
     // Called by a reactor whose loop is leaving through a failure. Marks the
@@ -4920,7 +4920,7 @@ class multi_reactor_server {
     io_backend accept_io_;
     // One descriptor held in reserve so that EMFILE can be answered instead of
     // waited out (see salvage_fd_exhaustion). Created by
-    // open_accept_descriptors() under accept_fd_mutex_, accept-thread-owned
+    // open_accept_fds() under accept_fd_mutex_, accept-thread-owned
     // after that, and closed with the other two on the way out.
     int spare_fd_  = -1;
     // Rate limit for the out-of-descriptors warning: a storm would otherwise
@@ -4989,7 +4989,7 @@ class multi_reactor_server {
     // Queued accepted sockets + live connections, owned by admission tickets.
     std::atomic<size_t> admitted_{0};
     // Admission hardening, resolved by start() from the configuration.
-    size_t                       per_conn_buffer_bytes_ = 0;
+    size_t                       conn_buffer_bytes_ = 0;
     size_t                       max_buffer_bytes_ = 0;
     std::shared_ptr<ip_admission> ip_table_;
 
@@ -7302,27 +7302,27 @@ inline bool multi_reactor_server::validate_start_config() noexcept {
             "[error] rbuf_capacity + wbuf_capacity overflows size_t\n");
         return false;
     }
-    per_conn_buffer_bytes_ = cfg_.per_connection_buffer_bytes();
+    conn_buffer_bytes_ = cfg_.conn_buffer_bytes();
     max_buffer_bytes_ = cfg_.resolved_max_total_buffer_bytes();
-    if (per_conn_buffer_bytes_ == 0 ||
-        max_buffer_bytes_ < per_conn_buffer_bytes_ ||
+    if (conn_buffer_bytes_ == 0 ||
+        max_buffer_bytes_ < conn_buffer_bytes_ ||
         cfg_.max_connections_per_ip < 0) {
         std::fprintf(stderr,
                      "[error] admission config invalid: per-connection buffers="
                      "%zu, max_total_buffer_bytes=%zu, "
                      "max_connections_per_ip=%d\n",
-                     per_conn_buffer_bytes_, max_buffer_bytes_,
+                     conn_buffer_bytes_, max_buffer_bytes_,
                      cfg_.max_connections_per_ip);
         return false;
     }
-    if (max_buffer_bytes_ / per_conn_buffer_bytes_ <
+    if (max_buffer_bytes_ / conn_buffer_bytes_ <
         static_cast<size_t>(cfg_.max_connections)) {
-        const size_t admittable = max_buffer_bytes_ / per_conn_buffer_bytes_;
+        const size_t admittable = max_buffer_bytes_ / conn_buffer_bytes_;
         std::fprintf(stderr,
                      "[warn] max_total_buffer_bytes=%zu admits about %zu of "
                      "max_connections=%d (each reserves %zu bytes)\n",
                      max_buffer_bytes_, admittable, cfg_.max_connections,
-                     per_conn_buffer_bytes_);
+                     conn_buffer_bytes_);
     }
     if (cfg_.max_connections_per_ip > 0 && !ip_table_) {
         try {
@@ -7477,7 +7477,7 @@ inline void multi_reactor_server::rollback_start() noexcept {
     if (accept_thread_.joinable()) accept_thread_.join();
     for (auto& r : reactors_) r->stop();
     reactors_.clear();
-    close_accept_descriptors();
+    close_accept_fds();
     // Keep the allocated slots published: their traffic counters are
     // cumulative and must stay reconcilable with stats(). Mark them retired
     // instead, and clear the per-run fields so a failed start leaves no
@@ -7605,7 +7605,7 @@ inline void multi_reactor_server::stop() noexcept {
     // wake_accept_loop() holds. Reactors are still running here: one that
     // fails during shutdown calls wake_accept_loop(), and closing these
     // descriptor numbers around that write would be a race on a recycled fd.
-    close_accept_descriptors();
+    close_accept_fds();
 
     // Stop every reactor; is_running() already refuses new send_to /
     // close_connection
@@ -8101,7 +8101,7 @@ inline int multi_reactor_server::accept_wait_ms() const noexcept {
 // Opens everything the accept thread owns. The caller's accept_cleanup closes
 // whatever was opened before a failure, so this may return early without
 // unwinding by hand.
-inline bool multi_reactor_server::open_accept_descriptors() noexcept {
+inline bool multi_reactor_server::open_accept_fds() noexcept {
     std::lock_guard<std::mutex> descriptors(accept_fd_mutex_);
     try {
         accept_conn_batch_.reserve(k_conn_burst);
@@ -8120,7 +8120,7 @@ inline bool multi_reactor_server::open_accept_descriptors() noexcept {
     return accept_io_.add(listen_fd_, io_read, ACCEPT_LISTEN_TAG) == 0;
 }
 
-inline void multi_reactor_server::close_accept_descriptors() noexcept {
+inline void multi_reactor_server::close_accept_fds() noexcept {
     // The same mutex protects stop's wake write, so a descriptor number cannot
     // be recycled between its check and that write.
     std::lock_guard<std::mutex> descriptors(accept_fd_mutex_);
@@ -8217,7 +8217,7 @@ inline bool multi_reactor_server::prepare_accept(
     const size_t committed =
         stats_.buffer_bytes.load(std::memory_order_relaxed);
     over_budget = committed > max_buffer_bytes_ ||
-                  per_conn_buffer_bytes_ > max_buffer_bytes_ - committed;
+                  conn_buffer_bytes_ > max_buffer_bytes_ - committed;
     if (over_budget) reject = true;
     if (reject) {
         stats_.rejected.fetch_add(1, std::memory_order_relaxed);
@@ -8266,7 +8266,7 @@ inline bool multi_reactor_server::prepare_accept(
         // a task that fails during registration counts as rejected only.
         if (key_ptr) {
             admission_ticket ticket(
-                admitted_, stats_.buffer_bytes, per_conn_buffer_bytes_,
+                admitted_, stats_.buffer_bytes, conn_buffer_bytes_,
                 ip_table_, std::move(*key_ptr));
             if (!ticket.acquire_ip(cfg_.max_connections_per_ip)) {
                 // The ticket's destructor gives back the global count and
@@ -8278,7 +8278,7 @@ inline bool multi_reactor_server::prepare_accept(
             out.admission = std::move(ticket);
         } else {
             out.admission = admission_ticket(
-                admitted_, stats_.buffer_bytes, per_conn_buffer_bytes_);
+                admitted_, stats_.buffer_bytes, conn_buffer_bytes_);
         }
         out.accepted_ms = entry.accepted_ms;
         out.id = id;
@@ -8415,7 +8415,7 @@ inline void multi_reactor_server::accept_loop(
     // return that used to leak spare_fd_.
     accept_cleanup cleanup{this};
     try {
-    const bool ok = open_accept_descriptors();
+    const bool ok = open_accept_fds();
     try {
         ready.set_value(ok);
     } catch (...) {}

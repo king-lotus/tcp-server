@@ -162,7 +162,7 @@ int main() {
         std::printf("C. the buffer budget refuses past its byte ceiling\n");
         multi_reactor_server::config cfg = base_config();
         cfg.max_connections = 10;
-        const size_t per_conn = cfg.per_connection_buffer_bytes();
+        const size_t per_conn = cfg.conn_buffer_bytes();
         cfg.max_total_buffer_bytes = 2 * per_conn;
         std::atomic<int> closed{0};
         harness::fixture f(

@@ -154,7 +154,7 @@ validated by `start()`; nothing is checked at construction.
 Helpers resolve the "0 means decide for me" fields for callers that need the
 same numbers the server used: `resolved_reactor_count()`,
 `resolved_frame_assembly_timeout_ms()`, `resolved_max_total_buffer_bytes()`,
-`per_connection_buffer_bytes()`, and
+`conn_buffer_bytes()`, and
 `resolved_read_high_watermark_bytes()` / `resolved_read_low_watermark_bytes()`.
 The last two are resolved after `start()` clamps `max_pending_bytes`, so they
 are the values the reactors actually use.

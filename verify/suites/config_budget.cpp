@@ -112,7 +112,7 @@ int main() {
 
     // The default budget is the bill max_connections already implies; the
     // per-IP cap and SO_REUSEPORT are opt-in.
-    const size_t per_conn = cfg.per_connection_buffer_bytes();
+    const size_t per_conn = cfg.conn_buffer_bytes();
     std::snprintf(detail, sizeof detail, "budget=%zu per_conn=%zu",
                   cfg.resolved_max_total_buffer_bytes(), per_conn);
     harness::expect(cfg.resolved_max_total_buffer_bytes() ==
