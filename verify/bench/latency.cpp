@@ -104,7 +104,7 @@ struct measuring_policy {
 #include <sys/epoll.h>
 
 using namespace tcp_server;
-using srv = multi_reactor_server;
+using srv = server;
 
 static std::vector<uint32_t> collect_and_clear() {
     std::vector<uint32_t> all;

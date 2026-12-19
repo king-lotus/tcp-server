@@ -18,7 +18,7 @@
 
 ```cpp
 #include "tcp-server-mt.h"   // -I<repo>/include -std=c++17 -pthread
-tcp_server::multi_reactor_server server(cfg);
+tcp_server::server server(cfg);
 ```
 
 ---
@@ -34,13 +34,13 @@ tcp_server::multi_reactor_server server(cfg);
               │ 查 shared_ptr<connection>，再把任务投递到连接所属 reactor
               ▼
 ┌─────────────────────────────────────────────────────────────┐
-│ multi_reactor_server                                        │
+│ server                                        │
 │   cfg_ / stats_ / conns_（全局视图，shared_mutex 保护）      │
 └───────────────┬─────────────────────────────┬───────────────┘
                 │ round-robin (pick_reactor)   │
                 ▼                             ▼
       ┌──────────────────┐          ┌──────────────────┐
-      │ sub_reactor 0    │   ...    │ sub_reactor N-1  │
+      │ reactor 0    │   ...    │ reactor N-1  │
       │ 自己的线程        │          │ 自己的线程        │
       │ epoll fd         │          │ epoll fd         │
       │ eventfd 唤醒      │          │ eventfd 唤醒      │
@@ -384,7 +384,7 @@ cleanup 完成。
   中止。
 - **从回调里调用 `stop()` 只发出停止请求**，不会 join 自己所在线程；控制线程
   必须随后再调用一次 `stop()`（或销毁 server）来完成 join。
-- **不要在回调里销毁 `multi_reactor_server`**：析构时 `stop()` 无法 join 当前
+- **不要在回调里销毁 `server`**：析构时 `stop()` 无法 join 当前
   线程，`std::thread` 析构会 `std::terminate()`。最后一个外部 owner 必须在控制
   线程的 `stop()` 返回之后再释放。
 - `stop_gracefully(timeout_ms)` 是整机排空版本：先停止 accept（join 后监听套接字
@@ -421,7 +421,7 @@ cleanup 完成。
 
 ## 8. 配置
 
-`multi_reactor_server::config`：
+`server::config`：
 
 | 字段 | 默认值 | 说明 |
 |---|---|---|
@@ -557,13 +557,13 @@ g++ -std=c++17 -O2 -pthread -I<repo>/include your_server.cpp -o your_server
 #include <string>
 
 int main() {
-    tcp_server::multi_reactor_server::config cfg;
+    tcp_server::server::config cfg;
     cfg.bind_addr       = "0.0.0.0";
     cfg.port           = 9000;   // 0 = 内核选端口，启动后读 server.port()
     cfg.num_reactors    = 0;      // 0 = hardware_concurrency()
     cfg.max_connections = 10000;
 
-    tcp_server::multi_reactor_server server(cfg);
+    tcp_server::server server(cfg);
 
     // 连接建立/关闭。false 回调是延迟执行的，可以安全地调用 stop()。
     server.set_conn_state_handler(

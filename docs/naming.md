@@ -17,14 +17,14 @@ Use the terms in [`GLOSSARY.md`](../GLOSSARY.md) and do not invent synonyms:
 - **connection** (type) / `conn_` (identifier prefix, e.g. `conn_table`,  
   `close_conn`). Not `session`, `client`, `peer_obj`.
 - **reactor** for the object that runs one event loop and owns its connections.  
-  Not `worker`, `loop`, `sub_reactor`.
+  Not `worker`, `loop`, `reactor`.
 - **accept thread** for the thread that accepts and hands off. Not `acceptor`.
 - **deadline sweep** for the periodic pass, cut into **slices**. Not `timer`,  
   `scan`, `tick` (tick is the period only).
 - **wbuf** / **rbuf** for a connection's write and read ring buffers; in prose,  
   "write buffer" and "read buffer".
 - **server** for the object that owns reactors, the accept thread and config.  
-  Not `multi_reactor_server`, `manager`.
+  Not `server`, `manager`.
 
 ## Case rules
 
@@ -109,8 +109,6 @@ Targets for the rename work. Each row can land as its own mechanical commit.
 | Current                                  | Target                                        |
 | ---------------------------------------- | --------------------------------------------- |
 | `include/tcp-server-mt.h`                | `include/tcp_server.h`                        |
-| `multi_reactor_server`                   | `server`                                      |
-| `sub_reactor`                            | `reactor`                                     |
 | `conn_machine sm;` in `connection`       | `connection_fsm fsm;`                         |
 | `st_` (machine working state)            | `state_`                                      |
 | `pub_` (published phase)                 | `published_`                                  |

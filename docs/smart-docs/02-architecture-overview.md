@@ -80,7 +80,7 @@ the atomic counters.
 
 ```mermaid
 classDiagram
-    class multi_reactor_server {
+    class server {
         +start() bool
         +stop() void
         +stop_gracefully(ms) bool
@@ -90,7 +90,7 @@ classDiagram
         +stats() server_stats
     }
 
-    class sub_reactor {
+    class reactor {
         +loop() void
         +handle_read(c) void
         +handle_task(task) void
@@ -126,12 +126,12 @@ classDiagram
         +count
     }
 
-    multi_reactor_server "1" *-- "1..64" sub_reactor : owns
-    multi_reactor_server "1" *-- "0..64" handler_worker : optional pool
-    sub_reactor "1" o-- "0..*" connection : shared_ptr
+    server "1" *-- "1..64" reactor : owns
+    server "1" *-- "0..64" handler_worker : optional pool
+    reactor "1" o-- "0..*" connection : shared_ptr
     connection *-- "2" ring_buffer : rbuf and wbuf
-    sub_reactor ..> server_stats : publishes
-    multi_reactor_server ..> admission_ticket : one per admitted socket
+    reactor ..> server_stats : publishes
+    server ..> admission_ticket : one per admitted socket
 ```
 
 `admission_ticket` and `fd_guard` are the two RAII types that make accounting
@@ -197,8 +197,8 @@ slowloris case is bounded by progress, not by silence.
 | RAII primitives | `fd_guard`, `admission_ticket` | Exception-safe descriptor and slot accounting | — |
 | Buffers | `ring_buffer`, `spans_view` | Fixed-capacity byte ring with wrap-free `sendmsg` spans | — |
 | Connection | `connection` | Per-connection state, both buffers, close flags, timestamps | buffers, protocol |
-| Reactor | `sub_reactor` | Event loop, framing, write drain, timers, task queue | connection, stats |
-| Control plane | `multi_reactor_server` | Lifecycle, acceptance, submission, offload, introspection | reactors, shards, pool |
+| Reactor | `reactor` | Event loop, framing, write drain, timers, task queue | connection, stats |
+| Control plane | `server` | Lifecycle, acceptance, submission, offload, introspection | reactors, shards, pool |
 | Observability | `server_stats` | counters, each tied to a branch | — |
 
 The public contract of the control plane is documented separately in

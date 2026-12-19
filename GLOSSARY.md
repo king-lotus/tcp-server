@@ -11,7 +11,7 @@ ADRs, and commit messages instead of drifting to "component", "service", or
   expired, frame assembly stalled, read backpressure resumable.
 - **sweep cursor** — where the deadline sweep is in its current cycle, and when
   its next slice is due.
-- **reactor** — one `sub_reactor`: a thread that owns a set of connections and drives
+- **reactor** — one `reactor`: a thread that owns a set of connections and drives
   their epoll I/O, parsing, and lifecycle.
 - **close protocol** — the staged shutdown (serve buffered input → drain output →
   send FIN → wait peer FIN → teardown) behind `close_connection` / `stop_gracefully`.

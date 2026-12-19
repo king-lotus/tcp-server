@@ -31,7 +31,7 @@
 #include "tcp-server-mt.h"
 
 using tcp_server::frame_type;
-using tcp_server::multi_reactor_server;
+using tcp_server::server;
 
 namespace {
 
@@ -91,7 +91,7 @@ int main(int argc, char** argv) {
     const int threads  = argc > 2 ? std::atoi(argv[2]) : 1;
     const int seconds  = argc > 3 ? std::atoi(argv[3]) : 3;
 
-    multi_reactor_server::config cfg;
+    server::config cfg;
     cfg.bind_addr      = "127.0.0.1";
     cfg.port          = 0;
     cfg.num_reactors   = reactors;
@@ -107,14 +107,14 @@ int main(int argc, char** argv) {
     }
     const size_t wbuf_kb = cfg.wbuf_capacity / 1024;
 
-    multi_reactor_server server(cfg);
-    server.set_message_handler([](uint64_t, const uint8_t*, size_t) {});
-    if (!server.start()) return 2;
-    const uint16_t port = server.port();
+    server srv(cfg);
+    srv.set_message_handler([](uint64_t, const uint8_t*, size_t) {});
+    if (!srv.start()) return 2;
+    const uint16_t port = srv.port();
 
     // The payload has to be as long as the length in the header says it is.
     // Encoding a 56-byte length out of a 2-byte string literal is a read past
-    // the end of it -- and the server then parses the slack as the next frame's
+    // the end of it -- and the srv then parses the slack as the next frame's
     // header and closes the connection on a magic mismatch.
     const std::vector<uint8_t> payload(56, 0x5a);
     std::vector<uint8_t> frame(64);
@@ -123,7 +123,7 @@ int main(int argc, char** argv) {
     // BENCH_BATCH is how many frames one send() carries. 64 frames of 64 bytes
     // is 4KB, and 4KB is where the syscall count stops being free: the same
     // machine's bare-wire floor goes from 1.8GB/s at 4KB to 6.6GB/s at 256KB.
-    // A server that does not follow that curve is byte-bound, not syscall-bound.
+    // A srv that does not follow that curve is byte-bound, not syscall-bound.
     const char* batch_env = std::getenv("BENCH_BATCH");
     const int batch_frames = batch_env ? std::atoi(batch_env) : 64;
     std::vector<uint8_t> batch;
@@ -131,9 +131,9 @@ int main(int argc, char** argv) {
     for (int i = 0; i < batch_frames; ++i) batch.insert(batch.end(), frame.begin(), frame.end());
 
     // Two ways to generate the load, and the difference decides what the number
-    // means. In the same process the generator competes with the server for
+    // means. In the same process the generator competes with the srv for
     // cores, so the figure is a floor for both halves combined. With
-    // BENCH_CLIENT_FORK=1 the clients live in a child process and the server
+    // BENCH_CLIENT_FORK=1 the clients live in a child process and the srv
     // gets the machine to itself -- the only way to tell a reactor limit from a
     // generator limit.
     const char* fork_env = std::getenv("BENCH_CLIENT_FORK");
@@ -221,11 +221,11 @@ int main(int argc, char** argv) {
     // Let the connections register before the clock starts, or the first batch
     // measures accept rather than ingest.
     const size_t want = static_cast<size_t>(threads);
-    for (int i = 0; i < 400 && server.conn_count() < want; ++i) {
+    for (int i = 0; i < 400 && srv.conn_count() < want; ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
 
-    const uint64_t before = server.stats().bytes_recv.load(
+    const uint64_t before = srv.stats().bytes_recv.load(
         std::memory_order_relaxed);
     if (forked) {
         // The parent starts and stops the child; the child has no timer of its
@@ -252,8 +252,8 @@ int main(int argc, char** argv) {
     // iteration. The numerator therefore covers the window's offered load,
     // including bytes still in the kernel at the cutoff.
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
-    server.stop();
-    const uint64_t after = server.stats().bytes_recv.load(
+    srv.stop();
+    const uint64_t after = srv.stats().bytes_recv.load(
         std::memory_order_relaxed);
 
     const double mbps = static_cast<double>(after - before) / (1024.0 * 1024.0) /

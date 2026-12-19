@@ -42,11 +42,11 @@
 
 using tcp_server::frame_type;
 using tcp_server::FRAME_HEADER_SIZE;
-using tcp_server::multi_reactor_server;
+using tcp_server::server;
 
 namespace {
 
-std::atomic<multi_reactor_server*> g_server{nullptr};
+std::atomic<server*> g_server{nullptr};
 std::atomic<int> g_payload{56};
 
 int connect_to(uint16_t port) {
@@ -145,7 +145,7 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    multi_reactor_server::config cfg;
+    server::config cfg;
     cfg.bind_addr      = "127.0.0.1";
     cfg.port          = 0;
     cfg.num_reactors   = reactors;
@@ -162,15 +162,15 @@ int main(int argc, char** argv) {
         }
     }
 
-    multi_reactor_server server(cfg);
-    g_server.store(&server);
+    server srv(cfg);
+    g_server.store(&srv);
 
     // Echo: the point is to pay for a reply, not to compute one.
-    server.set_message_handler([](uint64_t id, const uint8_t* p, size_t n) {
-        multi_reactor_server* s = g_server.load();
+    srv.set_message_handler([](uint64_t id, const uint8_t* p, size_t n) {
+        server* s = g_server.load();
         if (s) (void)s->send_to(id, p, n);
     });
-    if (!server.start()) return 2;
+    if (!srv.start()) return 2;
 
     const std::vector<uint8_t> payload(static_cast<size_t>(g_payload.load()),
                                        0x5a);
@@ -182,7 +182,7 @@ int main(int argc, char** argv) {
     threads.reserve(static_cast<size_t>(clients));
     for (int i = 0; i < clients; ++i) {
         threads.emplace_back(run_client, messages, std::cref(payload),
-                             server.port(), &ready, &go, &results[i]);
+                             srv.port(), &ready, &go, &results[i]);
     }
     while (ready.load(std::memory_order_acquire) < clients)
         std::this_thread::yield();
@@ -191,7 +191,7 @@ int main(int argc, char** argv) {
     for (auto& t : threads) t.join();
     const auto wall1 = std::chrono::steady_clock::now();
 
-    server.stop();
+    srv.stop();
 
     std::vector<uint64_t> ns;
     for (const auto& r : results) {

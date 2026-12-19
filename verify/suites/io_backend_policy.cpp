@@ -174,15 +174,15 @@ void recording_io_backend::drain_wake() noexcept {
 
 int main() {
     std::puts("io_backend policy replacement");
-    std::atomic<multi_reactor_server*> running{nullptr};
-    multi_reactor_server::config cfg;
+    std::atomic<server*> running{nullptr};
+    server::config cfg;
     cfg.port = 0;
     cfg.num_reactors = 1;
     // A tiny socket send buffer forces a large echo to park with write
     // interest armed, so interest changes go through mod().
     cfg.socket_send_buffer_bytes = 1024;
     harness::fixture f(cfg, [&](uint64_t id, const uint8_t* p, size_t n) {
-        multi_reactor_server* s = running.load(std::memory_order_acquire);
+        server* s = running.load(std::memory_order_acquire);
         if (s != nullptr) (void)s->send_to(id, p, n);
     });
     running.store(&f.server(), std::memory_order_release);

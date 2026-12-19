@@ -55,15 +55,15 @@
 #include "tcp-server-mt.h"
 
 using tcp_server::frame_type;
-using tcp_server::multi_reactor_server;
+using tcp_server::server;
 
 namespace {
 
 // 600ms idle, checked every 50ms: a transfer that keeps sending crosses the
 // deadline twice over the ~1.6s each case runs, so "the deadline did not fire"
 // cannot be explained by the tick simply not having come around yet.
-multi_reactor_server::config idle_config() {
-    multi_reactor_server::config cfg;
+server::config idle_config() {
+    server::config cfg;
     cfg.bind_addr      = "127.0.0.1";
     cfg.port          = 0;   // kernel picks; the fixture reports it
     cfg.num_reactors   = 1;
@@ -273,8 +273,8 @@ void case_half_frame_then_silent() {
 // completes a frame is not silent, so it needs its own deadline: this case
 // makes that deadline the short one and confirms the close is counted as a
 // frame-assembly timeout, not an idle one.
-multi_reactor_server::config stuck_frame_config() {
-    multi_reactor_server::config cfg = idle_config();
+server::config stuck_frame_config() {
+    server::config cfg = idle_config();
     cfg.idle_timeout_ms = 5000;             // the frame deadline must win
     cfg.frame_assembly_timeout_ms = 300;     // not the 5 x idle default
     return cfg;

@@ -92,10 +92,10 @@ Every frame is an 8-byte big-endian header followed by up to 64 KiB of payload.
 #include <cstdio>
 
 int main() {
-    tcp_server::multi_reactor_server::config cfg;
+    tcp_server::server::config cfg;
     cfg.port = 9000;                 // 0 lets the kernel pick one
 
-    tcp_server::multi_reactor_server server(cfg);
+    tcp_server::server server(cfg);
 
     // Echo. Runs on the reactor that owns the connection.
     server.set_message_handler(
@@ -159,13 +159,13 @@ same numbers the server used: `resolved_reactor_count()`,
 The last two are resolved after `start()` clamps `max_pending_bytes`, so they
 are the values the reactors actually use.
 
-## `multi_reactor_server`
+## `server`
 
 ### Construction and destruction
 
 ```cpp
-explicit multi_reactor_server(config cfg) noexcept;
-~multi_reactor_server() noexcept;
+explicit server(config cfg) noexcept;
+~server() noexcept;
 ```
 
 Non-copyable. The destructor calls `stop()`, so destroying a running server is

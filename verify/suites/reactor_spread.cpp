@@ -69,7 +69,7 @@ int main() {
 
     std::printf("== %d connections over %d reactor(s) ==\n", k_connections, reactors);
 
-    tcp_server::multi_reactor_server::config cfg;
+    tcp_server::server::config cfg;
     cfg.bind_addr      = "127.0.0.1";
     cfg.port          = 0;        // let the kernel choose; port() reports it
     cfg.num_reactors   = reactors;

@@ -6,7 +6,7 @@
 //
 // Each round connects <batch> clients, waits for the reactor registry, then
 // closes them with SO_LINGER 0 so the peer's TIME_WAIT does not cap the run.
-// The server-side RSTs are expected; what this checks is that pool_free_* stays
+// The srv-side RSTs are expected; what this checks is that pool_free_* stays
 // at or below the per-reactor keep limit (256 x reactors) and that RSS does not
 // climb round after round.
 
@@ -23,7 +23,7 @@
 
 #include "tcp-server-mt.h"
 
-using tcp_server::multi_reactor_server;
+using tcp_server::server;
 
 namespace {
 
@@ -69,8 +69,8 @@ void reset_and_close(int fd) {
     ::close(fd);
 }
 
-void wait_for(multi_reactor_server& server, size_t want) {
-    for (int i = 0; i < 4000 && server.conn_count() != want; ++i) {
+void wait_for(server& srv, size_t want) {
+    for (int i = 0; i < 4000 && srv.conn_count() != want; ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
 }
@@ -81,7 +81,7 @@ int main(int argc, char** argv) {
     const int batch  = argc > 1 ? std::atoi(argv[1]) : 20000;
     const int rounds = argc > 2 ? std::atoi(argv[2]) : 20;
 
-    multi_reactor_server::config cfg;
+    server::config cfg;
     cfg.bind_addr      = "127.0.0.1";
     cfg.port           = 0;
     cfg.num_reactors   = 8;
@@ -90,9 +90,9 @@ int main(int argc, char** argv) {
     cfg.idle_timeout_ms = 600000;
     cfg.socket_send_buffer_bytes = 4096;
 
-    multi_reactor_server server(cfg);
-    if (!server.start()) return 2;
-    const uint16_t port = server.port();
+    server srv(cfg);
+    if (!srv.start()) return 2;
+    const uint16_t port = srv.port();
     const long start_rss = rss_kb();
 
     size_t max_free_r = 0, max_free_w = 0, max_rss_growth = 0;
@@ -104,15 +104,15 @@ int main(int argc, char** argv) {
             if (fd < 0) break;
             fds.push_back(fd);
         }
-        wait_for(server, fds.size());
-        const bool all_connected = server.conn_count() == fds.size();
+        wait_for(srv, fds.size());
+        const bool all_connected = srv.conn_count() == fds.size();
 
         for (int fd : fds) reset_and_close(fd);
-        wait_for(server, 0);
+        wait_for(srv, 0);
 
         // Sample after teardown: that is when buffers are back in the pool.
         size_t free_r = 0, free_w = 0;
-        for (const auto& rv : server.reactor_stats()) {
+        for (const auto& rv : srv.reactor_stats()) {
             free_r += rv.pool_free_rbuf;
             free_w += rv.pool_free_wbuf;
         }
@@ -130,7 +130,7 @@ int main(int argc, char** argv) {
         std::fflush(stdout);
     }
 
-    const auto& st = server.stats();
+    const auto& st = srv.stats();
     std::printf("churn done max_free_r=%zu max_free_w=%zu max_rss_growth_kb=%zu "
                 "accepted=%llu closed=%llu aborted=%llu rejected=%llu\n",
                 max_free_r, max_free_w, max_rss_growth,
@@ -138,6 +138,6 @@ int main(int argc, char** argv) {
                 (unsigned long long)st.closed.load(),
                 (unsigned long long)st.aborted.load(),
                 (unsigned long long)st.rejected.load());
-    server.stop();
+    srv.stop();
     return 0;
 }

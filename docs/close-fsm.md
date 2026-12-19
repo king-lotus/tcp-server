@@ -10,7 +10,7 @@ record of why the close protocol was extracted in the first place.
 The close protocol is the single most fragile part of `include/tcp-server-mt.h`. Nine
 rounds of review, a reproduced use-after-free, and a bad_alloc-on-close all trace to
 this path. Its state is ten fields of `connection` (377–536) and its transitions are
-nine methods of `sub_reactor` (close_conn 2282, park_close 2310, drain_input_then_close
+nine methods of `reactor` (close_conn 2282, park_close 2310, drain_input_then_close
 2373, finish_peer_closed 1968, try_begin_write_shutdown 1926, teardown_closed 2470,
 discard_pending_output 2249, finish_close 2536, flush_close_callbacks 2543). There is
 no single interface: to reason about one close you must hold the whole struct and the

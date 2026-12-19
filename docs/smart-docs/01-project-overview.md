@@ -4,7 +4,7 @@
 
 `tcp-server` is a TCP server library for Linux shipped as a **single C++17
 header**. An application includes `include/tcp-server-mt.h`, constructs one
-`multi_reactor_server`, installs a message handler, and calls `start()`. There
+`server`, installs a message handler, and calls `start()`. There
 is no `.cpp` to compile, nothing to link, and no third-party dependency — the
 header is the deliverable, and copying it into a project is the installation
 step.

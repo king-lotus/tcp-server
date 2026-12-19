@@ -2,7 +2,7 @@
 
 ## Overview
 
-`sub_reactor` is where the library actually runs. One instance per reactor
+`reactor` is where the library actually runs. One instance per reactor
 thread, each owning an `epoll` set, an `eventfd` for cross-thread wakeups, a map
 from `conn_id` to `shared_ptr<connection>`, a 64 KiB scratch buffer, and a task
 queue guarded by one mutex. Events carry the connection id in
@@ -44,7 +44,7 @@ flowchart TB
 
 ## Key files
 
-- **`include/tcp-server-mt.h`** — everything: `sub_reactor::loop` (event loop),
+- **`include/tcp-server-mt.h`** — everything: `reactor::loop` (event loop),
   `handle_read` / `parse_frames` (ingest), `handle_write` /
   `drain_wbuf` (egress), `do_tick` (timers), `close_conn` /
   `park_close` / `teardown_closed` (lifetime), `process_pending` (task queue).
@@ -163,7 +163,7 @@ suppress the other notification.
 
 ## Dependencies
 
-- **Internal**: `connection`, `ring_buffer`, `server_stats`, `multi_reactor_server`.
+- **Internal**: `connection`, `ring_buffer`, `server_stats`, `server`.
 - **External**: `epoll`, `eventfd`, `accept4`, `recv`, `sendmsg`, `shutdown`,
   `setsockopt`, `clock_gettime` via `steady_clock`.
 

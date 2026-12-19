@@ -298,7 +298,7 @@ inline void write_frame_header(uint8_t* out, frame_type type,
 // The eight header bytes are the only part of a frame whose meaning has to be
 // decided before the payload arrives. Decoding them is a pure function: same
 // bytes and same policy flag, same answer, no I/O, no counters, no allocation.
-// sub_reactor::parse_frames maps the result onto stats and close reasons; a
+// reactor::parse_frames maps the result onto stats and close reasons; a
 // fuzz target can call this directly on arbitrary bytes without a socket, a
 // reactor, or a live connection.
 //
@@ -1069,8 +1069,8 @@ enum class send_result : int {
     invalid_argument,  // len > 0 with a null data
 };
 
-class multi_reactor_server;
-class sub_reactor;
+class server;
+class reactor;
 
 // Live connection count per numeric peer address. The accept thread is the
 // only acquirer, but release runs wherever teardown does, so the count is
@@ -3248,7 +3248,7 @@ struct connection {
     uint64_t    id    = 0;
     int         fd    = -1;
     std::string peer;
-    sub_reactor* owner = nullptr;
+    reactor* owner = nullptr;
 
     // Owned by the reactor thread; nothing below here is touched from
     // elsewhere.
@@ -3771,16 +3771,16 @@ inline sweep_action classify_sweep(const connection& c,
 
 }  // namespace detail
 
-// ==================== sub_reactor ====================
-class sub_reactor {
-    friend class multi_reactor_server;
+// ==================== reactor ====================
+class reactor {
+    friend class server;
  public:
-    sub_reactor(int idx, multi_reactor_server* server, int tick_ms) noexcept
-        : idx_(idx), server_(server), sweep_(conns_, tick_ms) {}
-    ~sub_reactor() noexcept { stop(); }
+    reactor(int idx, server* owner, int tick_ms) noexcept
+        : idx_(idx), server_(owner), sweep_(conns_, tick_ms) {}
+    ~reactor() noexcept { stop(); }
 
-    sub_reactor(const sub_reactor&) = delete;
-    sub_reactor& operator=(const sub_reactor&) = delete;
+    reactor(const reactor&) = delete;
+    reactor& operator=(const reactor&) = delete;
 
     bool start() noexcept;
     void stop()  noexcept;
@@ -3799,7 +3799,7 @@ class sub_reactor {
 
     // The reactor thread this call is running on, if any. send_to() uses it for
     // the owner-thread fast path; application and accept threads see null.
-    static sub_reactor* current() noexcept { return current_; }
+    static reactor* current() noexcept { return current_; }
     // Try to write a DATA frame straight into the connection's wbuf. Only valid
     // on the owning reactor thread. expected is the server send_to() was called
     // on: two servers in one process share reactor threads and connection ids,
@@ -3807,7 +3807,7 @@ class sub_reactor {
     // Returns false when the id is not in this reactor's map, or when wbuf has
     // no room right now (the caller then takes the queued path, which owns the
     // backpressure accounting).
-    bool try_send_local(multi_reactor_server* expected, uint64_t id,
+    bool try_send_local(server* expected, uint64_t id,
                       const void* data, size_t len,
                       send_result* out) noexcept;
 
@@ -3819,7 +3819,7 @@ class sub_reactor {
     void release_wbuf(uint8_t* p) noexcept { wbuf_pool_.release(p); }
 
  private:
-    inline static thread_local sub_reactor* current_ = nullptr;
+    inline static thread_local reactor* current_ = nullptr;
     void loop() noexcept;
     void wakeup() noexcept;
     void drain_wakeup() noexcept;
@@ -3956,11 +3956,11 @@ class sub_reactor {
     void handle_task(finish_peer_closed_task& task) noexcept;
     void handle_task(drain_input_task& task) noexcept;
     void handle_task(park_close_task& task) noexcept;
-    using task_dispatch = void (*)(sub_reactor*, queue_task&) noexcept;
+    using task_dispatch = void (*)(reactor*, queue_task&) noexcept;
     using dispatch_table =
         std::array<task_dispatch, std::variant_size_v<queue_task>>;
     template <size_t I>
-    static void dispatch_task(sub_reactor* self, queue_task& task) noexcept {
+    static void dispatch_task(reactor* self, queue_task& task) noexcept {
         self->handle_task(std::get<I>(task));
     }
     // Built from queue_task's alternative list rather than written out by hand:
@@ -4017,7 +4017,7 @@ class sub_reactor {
     alignas(64) uint64_t bytes_sent_local_ = 0;
 
     alignas(64) int      idx_;
-    multi_reactor_server*  server_;
+    server*  server_;
 
     io_backend        io_;
     // Worker-owned: false means this reactor accepts no more submissions.
@@ -4095,9 +4095,9 @@ inline void detail::release_buffers(connection* c) noexcept {
 // Defined after the class: GCC will not instantiate a member-function template
 // from an in-class initializer. Inline so every translation unit that includes
 // the header shares one definition.
-inline constexpr sub_reactor::dispatch_table sub_reactor::k_task_dispatch = (
-    sub_reactor::make_task_dispatch(std::make_index_sequence<
-        std::variant_size_v<sub_reactor::queue_task>>{}));
+inline constexpr reactor::dispatch_table reactor::k_task_dispatch = (
+    reactor::make_task_dispatch(std::make_index_sequence<
+        std::variant_size_v<reactor::queue_task>>{}));
 
 // Accepted sockets inherit these options from the listening socket on Linux.
 // Setting them once on the listener removes five setsockopts from the accept
@@ -4201,8 +4201,8 @@ inline void format_peer(const struct sockaddr_storage& ss,
     }
 }
 
-// ==================== multi_reactor_server ====================
-class multi_reactor_server {
+// ==================== server ====================
+class server {
  public:
     // Install handlers before start; never replace them while running. The
     // installers now enforce that: each returns false and leaves the handler
@@ -4227,7 +4227,7 @@ class multi_reactor_server {
     // callback still runs on a thread this server owns, and destroying it there
     // leaves that thread joinable, which terminates the process. The last
     // external owner may only be released after the controlling thread's stop()
-    // has returned; ~multi_reactor_server names the violation if it happens.
+    // has returned; ~server names the violation if it happens.
     using message_handler = std::function<void(uint64_t, const uint8_t*,
                                                size_t)>;
     using conn_state_handler =
@@ -4452,7 +4452,7 @@ class multi_reactor_server {
         }
     };
 
-    explicit multi_reactor_server(config cfg) noexcept : cfg_(std::move(cfg)) {}
+    explicit server(config cfg) noexcept : cfg_(std::move(cfg)) {}
     // Destroying from inside a callback cannot work, and it must not be quiet
     // about it. stop() below declines to join the calling thread, since a
     // thread cannot join itself, so accept_thread_ is still joinable when this
@@ -4463,7 +4463,7 @@ class multi_reactor_server {
     // fix is for the last owner to be released after the controlling thread's
     // stop() has joined, which is what the contract above asks for.
     static constexpr const char* k_fatal_error =
-        "[fatal] multi_reactor_server destroyed from inside its own "
+        "[fatal] server destroyed from inside its own "
         "callback.\n"
         "  stop() cannot join the calling thread, so the accept/worker "
         "threads\n"
@@ -4472,7 +4472,7 @@ class multi_reactor_server {
         "  Call stop() from the controlling thread, and release the last "
         "owner\n"
         "  only after it has returned.\n";
-    ~multi_reactor_server() noexcept {
+    ~server() noexcept {
         if (callback_server_ == this) {
             std::fprintf(stderr, k_fatal_error);
             std::fflush(stderr);
@@ -4481,8 +4481,8 @@ class multi_reactor_server {
         stop();
     }
 
-    multi_reactor_server(const multi_reactor_server&) = delete;
-    multi_reactor_server& operator=(const multi_reactor_server&) = delete;
+    server(const server&) = delete;
+    server& operator=(const server&) = delete;
 
     // One call per DATA frame, in arrival order per connection. A throw is
     // caught and dropped (see the contract above). False means the server was
@@ -4657,9 +4657,9 @@ class multi_reactor_server {
     }
 
  private:
-    friend class sub_reactor;
+    friend class reactor;
 
-    // sub_reactor internal interface
+    // reactor internal interface
     bool   on_connection_opened(uint64_t id,
                                 std::shared_ptr<connection> c) noexcept;
     void   on_connection_closed(uint64_t id) noexcept;
@@ -4793,7 +4793,7 @@ class multi_reactor_server {
             // epoll_wait for up to tick_ms before it sees the state and leaves.
             // Waking them means touching reactors_ from here, and this runs on
             // three different threads: a caller's, the accept loop's, and a
-            // callback's (sub_reactor::stop() routes a stop from inside a
+            // callback's (reactor::stop() routes a stop from inside a
             // callback through here). reactors_ is only mutated by stop(),
             // under lifecycle_mutex_ -- which cannot be taken here, because
             // that same callback path already holds it. So the choice is a lock
@@ -4826,15 +4826,15 @@ class multi_reactor_server {
     bool start_threads() noexcept;
     void rollback_start() noexcept;
     struct start_rollback {
-        explicit start_rollback(multi_reactor_server* s) noexcept
-            : server(s) {}
+        explicit start_rollback(server* s) noexcept
+            : owner(s) {}
         start_rollback(const start_rollback&) = delete;
         start_rollback& operator=(const start_rollback&) = delete;
         start_rollback(start_rollback&&) = delete;
         start_rollback& operator=(start_rollback&&) = delete;
-        ~start_rollback() { if (armed) server->rollback_start(); }
+        ~start_rollback() { if (armed) owner->rollback_start(); }
         void dismiss() noexcept { armed = false; }
-        multi_reactor_server* server;
+        server* owner;
         bool armed = true;
     };
 
@@ -4872,20 +4872,20 @@ class multi_reactor_server {
         // the idle timeout must start at accept, not at reactor registration.
         int64_t   accepted_ms = 0;
     };
-    bool prepare_accept(accept_pending& entry, sub_reactor*& target,
-                        sub_reactor::new_conn_task& out) noexcept;
+    bool prepare_accept(accept_pending& entry, reactor*& target,
+                        reactor::new_conn_task& out) noexcept;
     void flush_accept_batch(accept_pending* batch, int count) noexcept;
     struct accept_cleanup {
-        multi_reactor_server* server;
-        ~accept_cleanup() { server->close_accept_fds(); }
+        server* owner;
+        ~accept_cleanup() { owner->close_accept_fds(); }
     };
-    sub_reactor* pick_reactor() noexcept;
+    reactor* pick_reactor() noexcept;
     // Called by a reactor whose loop is leaving through a failure. Marks the
     // reactor quarantined, counts it, and stops the server only when it was the
     // last live one. The accept thread is woken so it reaps the dead reactor
     // promptly. Exactly one call per failed reactor: the loop has one catch and
     // one non-EINTR epoll_wait exit, and both break out.
-    void on_reactor_failed(sub_reactor* r) noexcept;
+    void on_reactor_failed(reactor* r) noexcept;
     // Accept-thread-only reaper: joins each dead reactor once, closing its
     // epoll fd and eventfd. reactors_ is stable while the accept thread runs,
     // and stop()/stop_gracefully() join that thread before touching the vector,
@@ -4932,7 +4932,7 @@ class multi_reactor_server {
     bool accept_options_inherited_ = false;
     // Accept-thread scratch for one reactor burst, reserved at accept setup so
     // a burst handoff never allocates per connection.
-    std::vector<sub_reactor::new_conn_task> accept_conn_batch_;
+    std::vector<reactor::new_conn_task> accept_conn_batch_;
     // Resolved from the bound socket, never from cfg_. The obvious alternative
     // -- writing it back into cfg_.port after bind() -- makes the next start()
     // after a stop() bind last run's throwaway number instead of asking for a
@@ -4961,11 +4961,11 @@ class multi_reactor_server {
     std::mutex lifecycle_mutex_;
     // Covers publication, wake writes, and fd teardown.
     std::mutex accept_fd_mutex_;
-    inline static thread_local multi_reactor_server* callback_server_ = nullptr;
+    inline static thread_local server* callback_server_ = nullptr;
     struct callback_scope {
-        multi_reactor_server* previous;
-        explicit callback_scope(multi_reactor_server* server) noexcept
-            : previous(callback_server_) { callback_server_ = server; }
+        server* previous;
+        explicit callback_scope(server* owner) noexcept
+            : previous(callback_server_) { callback_server_ = owner; }
         ~callback_scope() { callback_server_ = previous; }
     };
     // The non-owner send/close path used to serialize on one submission lock
@@ -4993,7 +4993,7 @@ class multi_reactor_server {
     size_t                       max_buffer_bytes_ = 0;
     std::shared_ptr<ip_admission> ip_table_;
 
-    std::vector<std::unique_ptr<sub_reactor>> reactors_;
+    std::vector<std::unique_ptr<reactor>> reactors_;
     std::thread                              accept_thread_;
 
     std::vector<std::thread> handler_threads_;
@@ -5019,10 +5019,10 @@ class multi_reactor_server {
 };
 
 // ====================================================================
-//                         sub_reactor implementation
+//                         reactor implementation
 // ====================================================================
 
-inline bool sub_reactor::start() noexcept {
+inline bool reactor::start() noexcept {
     if (server_->fail_reactor_start_after_for_test_.load(
             std::memory_order_relaxed) >= 0) {
         if (server_->fail_reactor_start_after_for_test_.fetch_sub(
@@ -5089,7 +5089,7 @@ inline bool sub_reactor::start() noexcept {
     return true;
 }
 
-inline void sub_reactor::stop() noexcept {
+inline void reactor::stop() noexcept {
     if (server_->callback_server_ == server_) {
         server_->request_stop(); return;
     }
@@ -5104,8 +5104,8 @@ inline void sub_reactor::stop() noexcept {
     io_.close();
 }
 
-inline void sub_reactor::cleanup(const char* reason) noexcept {
-    multi_reactor_server::callback_scope callbacks(server_);
+inline void reactor::cleanup(const char* reason) noexcept {
+    server::callback_scope callbacks(server_);
     // Discard waiting tasks. A new_conn_task's fd_guard closes an unclaimed
     // socket and its admission ticket releases the reservation; a send_task's
     // frame vector is freed with the task.
@@ -5143,11 +5143,11 @@ inline void sub_reactor::cleanup(const char* reason) noexcept {
     if (slot_) slot_->connections.store(0, std::memory_order_relaxed);
 }
 
-inline void sub_reactor::wakeup() noexcept {
+inline void reactor::wakeup() noexcept {
     io_.wake();
 }
 
-inline void sub_reactor::drain_wakeup() noexcept {
+inline void reactor::drain_wakeup() noexcept {
     io_.drain_wake();
 }
 
@@ -5160,7 +5160,7 @@ inline void sub_reactor::drain_wakeup() noexcept {
 // for the next loop iteration. One batch is delivered per flush; a callback
 // that closes yet another connection defers that new notification to the next
 // pass, rather than looping inside this one.
-inline void sub_reactor::process_pending() noexcept {
+inline void reactor::process_pending() noexcept {
     {
         std::lock_guard<std::mutex> lk(pending_mutex_);
         if (!pending_tasks_.empty())
@@ -5204,7 +5204,7 @@ inline void sub_reactor::process_pending() noexcept {
     flush_close_callbacks();
 }
 
-inline bool sub_reactor::enqueue(queue_task task) noexcept {
+inline bool reactor::enqueue(queue_task task) noexcept {
     // A reply flood stops at data_task_cap_; close/drain/park and
     // new-connection tasks may use the reserved slots up to the full cap.
     // Submission order within the task queue (answer, then close) is unchanged.
@@ -5242,7 +5242,7 @@ inline bool sub_reactor::enqueue(queue_task task) noexcept {
     return true;
 }
 
-inline size_t sub_reactor::submit_new_connections(
+inline size_t reactor::submit_new_connections(
         new_conn_task* tasks, size_t count) noexcept {
     if (count == 0) return 0;
     std::lock_guard<std::mutex> lk(pending_mutex_);
@@ -5293,7 +5293,7 @@ inline size_t sub_reactor::submit_new_connections(
     return queued;
 }
 
-inline void sub_reactor::handle_task(new_conn_task& t) noexcept {
+inline void reactor::handle_task(new_conn_task& t) noexcept {
     try {
         auto c = std::make_shared<connection>();
         c->id = t.id;
@@ -5382,12 +5382,12 @@ inline void sub_reactor::handle_task(new_conn_task& t) noexcept {
     }
 }
 
-inline bool sub_reactor::submit_send(uint64_t id,
+inline bool reactor::submit_send(uint64_t id,
                                    std::vector<uint8_t> frame) noexcept {
     return enqueue(queue_task{send_task{id, std::move(frame)}});
 }
 
-inline void sub_reactor::handle_task(send_task& task) noexcept {
+inline void reactor::handle_task(send_task& task) noexcept {
     const uint64_t id = task.id;
     std::vector<uint8_t>& f = task.frame;
     auto it = conns_.find(id);
@@ -5478,7 +5478,7 @@ inline void sub_reactor::handle_task(send_task& task) noexcept {
 // global submission/connection locks, the task queue, its eventfd wakeup, or
 // the frame vector the queued path allocates. The queue is still the only path
 // for application threads and for connections owned by another reactor.
-inline bool sub_reactor::try_send_local(multi_reactor_server* expected,
+inline bool reactor::try_send_local(server* expected,
                                      uint64_t id, const void* data, size_t len,
                                      send_result* out) noexcept {
     if (server_ != expected) return false;   // another server owns this thread
@@ -5541,7 +5541,7 @@ inline bool sub_reactor::try_send_local(multi_reactor_server* expected,
     return true;
 }
 
-inline bool sub_reactor::submit_close(uint64_t id) noexcept {
+inline bool reactor::submit_close(uint64_t id) noexcept {
     if (server_->fail_close_enqueue_for_test_.load(std::memory_order_relaxed)) {
         server_->fail_close_enqueue_for_test_.store(
             false, std::memory_order_relaxed);
@@ -5550,7 +5550,7 @@ inline bool sub_reactor::submit_close(uint64_t id) noexcept {
     return enqueue(queue_task{close_task{id}});
 }
 
-inline void sub_reactor::handle_task(close_task& task) noexcept {
+inline void reactor::handle_task(close_task& task) noexcept {
     const uint64_t id = task.id;
     auto it = conns_.find(id);
     if (it != conns_.end()) {
@@ -5573,7 +5573,7 @@ inline void sub_reactor::handle_task(close_task& task) noexcept {
     }
 }
 
-inline void sub_reactor::handle_task(finish_peer_closed_task& task) noexcept {
+inline void reactor::handle_task(finish_peer_closed_task& task) noexcept {
     auto it = conns_.find(task.id);
     if (it == conns_.end()) return;
     // Same hold as close_task: finish_peer_closed() can reach
@@ -5586,7 +5586,7 @@ inline void sub_reactor::handle_task(finish_peer_closed_task& task) noexcept {
     finish_peer_closed(keep.get());
 }
 
-inline void sub_reactor::handle_task(drain_input_task& task) noexcept {
+inline void reactor::handle_task(drain_input_task& task) noexcept {
     auto it = conns_.find(task.id);
     if (it == conns_.end()) return;
     // Same reason as close_task above: the drain can reach teardown_closed(),
@@ -5596,7 +5596,7 @@ inline void sub_reactor::handle_task(drain_input_task& task) noexcept {
     drain_input_then_close(keep.get());
 }
 
-inline void sub_reactor::handle_task(park_close_task& task) noexcept {
+inline void reactor::handle_task(park_close_task& task) noexcept {
     auto it = conns_.find(task.id);
     if (it == conns_.end()) return;
     // Same hold as close_task: park_close() can reach teardown_closed(), whose
@@ -5613,7 +5613,7 @@ inline void sub_reactor::handle_task(park_close_task& task) noexcept {
 // undone: arm_write used to set io_read unconditionally, and resume_read on a
 // peer-FIN'd parked socket would restore the busy-poll the park is there to
 // avoid. fail_reason names the caller for the epoll_ctl_errors close.
-inline void sub_reactor::apply_interest(connection* c,
+inline void reactor::apply_interest(connection* c,
                                         const char* fail_reason) noexcept {
     if (c->fd < 0) return;
     // The kernel already holds exactly this set: nothing to tell it. This is
@@ -5638,7 +5638,7 @@ inline void sub_reactor::apply_interest(connection* c,
     close_conn(c, fail_reason, false);
 }
 
-inline void sub_reactor::arm_write(connection* c) noexcept {
+inline void reactor::arm_write(connection* c) noexcept {
     state_guard guard(c);
     // Nothing asked for can ever leave a dead write side, and asking for it
     // each time bytes arrive would spin this reactor on level-triggered
@@ -5651,7 +5651,7 @@ inline void sub_reactor::arm_write(connection* c) noexcept {
     apply_interest(c, "epoll write registration failed");
 }
 
-inline void sub_reactor::disarm_write(connection* c) noexcept {
+inline void reactor::disarm_write(connection* c) noexcept {
     state_guard guard(c);
     // Target state, not a toggle: the machine's write flag says what the
     // io_write bit should be, so the transition is skipped when the bit is
@@ -5675,7 +5675,7 @@ inline void sub_reactor::disarm_write(connection* c) noexcept {
 // Stop reading from the kernel: the peer has more requests than we are willing
 // to have in flight. Dropping io_read is what applies TCP backpressure; the
 // read side resumes from the drain or from the tick fallback.
-inline void sub_reactor::pause_read(connection* c) noexcept {
+inline void reactor::pause_read(connection* c) noexcept {
     state_guard guard(c);
     // The machine refuses when a pause may not happen: already paused, peer
     // FIN seen, parked or closed, or inside a close's serving round.
@@ -5687,7 +5687,7 @@ inline void sub_reactor::pause_read(connection* c) noexcept {
     apply_interest(c, "epoll pause registration failed");
 }
 
-inline void sub_reactor::resume_read(connection* c) noexcept {
+inline void reactor::resume_read(connection* c) noexcept {
     state_guard guard(c);
     apply_resume(c, c->sm.on_resume(now_ms()));
 }
@@ -5695,7 +5695,7 @@ inline void sub_reactor::resume_read(connection* c) noexcept {
 // The reactor's half of a resume, for both the explicit one above and the one a
 // close implies (the machine resumes a paused connection as it enters closing
 // or draining, because the combination is not a state).
-inline void sub_reactor::apply_resume(connection* c,
+inline void reactor::apply_resume(connection* c,
                                       const read_resume& r) noexcept {
     if (!r.resumed) return;
     // The assembly deadline measures peer dribbling, so the paused interval is
@@ -5711,14 +5711,14 @@ inline void sub_reactor::apply_resume(connection* c,
     if (c->rbuf.readable() > 0) schedule_read(c);
 }
 
-inline void sub_reactor::maybe_resume_read(connection* c) noexcept {
+inline void reactor::maybe_resume_read(connection* c) noexcept {
     if (!c->sm.read_paused()) return;
     if (c->pending_bytes.load(std::memory_order_relaxed) <=
         server_->cfg_.resolved_read_low_watermark())
         resume_read(c);
 }
 
-inline drain_outcome sub_reactor::drain_wbuf(connection* c) noexcept {
+inline drain_outcome reactor::drain_wbuf(connection* c) noexcept {
     size_t budget = server_->cfg_.write_budget_bytes;
     while (!c->wbuf.empty()) {
         if (!budget) return drain_outcome::stalled;
@@ -5795,7 +5795,7 @@ inline drain_outcome sub_reactor::drain_wbuf(connection* c) noexcept {
 // Reads and parsing interleave under a per-call budget: no single client can
 // own this reactor, and a full rbuf that still holds whole frames is never
 // mistaken for a peer that has gone quiet.
-inline int sub_reactor::handle_read(connection* c) noexcept {
+inline int reactor::handle_read(connection* c) noexcept {
     state_guard guard(c);
     unschedule_read(c);
     // A paused connection may still be invoked: an event already in the batch,
@@ -5941,7 +5941,7 @@ inline int sub_reactor::handle_read(connection* c) noexcept {
 // defers the backend registration (defer_interest_), and apply_interest() skips
 // a MOD that changes nothing, so a reply that left in one sendmsg costs no
 // epoll_ctl at all.
-inline void sub_reactor::serve_readable(connection* c) noexcept {
+inline void reactor::serve_readable(connection* c) noexcept {
     defer_interest_ = c;
     handle_read(c);
     // A peer FIN can have parked the close and deferred the
@@ -5962,7 +5962,7 @@ inline void sub_reactor::serve_readable(connection* c) noexcept {
            c->registered_events == c->sm.interest());
 }
 
-inline void sub_reactor::handle_write(connection* c) noexcept {
+inline void reactor::handle_write(connection* c) noexcept {
     state_guard guard(c);
     // Past our FIN there is nothing left to write, and the io_write bit is kept
     // clear, so an event arriving here is stale: just make sure it is off.
@@ -6048,7 +6048,7 @@ inline void sub_reactor::handle_write(connection* c) noexcept {
 
 // Sends FIN and records it. Reads stay armed: the connection is now waiting for
 // the peer's own FIN (or close_linger_ms, enforced by do_tick).
-inline bool sub_reactor::try_begin_write_shutdown(connection* c) noexcept {
+inline bool reactor::try_begin_write_shutdown(connection* c) noexcept {
     state_guard guard(c);
     if (c->sm.fin_sent() || c->fd < 0) return c->sm.fin_sent();
     // Never FIN over bytes still in wbuf: they would be lost, and the peer
@@ -6094,7 +6094,7 @@ inline bool sub_reactor::try_begin_write_shutdown(connection* c) noexcept {
 // in conns_ until do_tick's linger deadline reached it -- which aborts,
 // because a deadline is all it can be sure of. Every half-close initiated by
 // the peer paid for that with an RST it never earned (P0-5).
-inline void sub_reactor::finish_peer_closed(connection* c) noexcept {
+inline void reactor::finish_peer_closed(connection* c) noexcept {
     state_guard guard(c);
     if (c->sm.closed()) return;
     if (!c->sm.wbuf_empty()) {
@@ -6147,7 +6147,7 @@ inline void sub_reactor::finish_peer_closed(connection* c) noexcept {
     teardown_closed(c, "peer closed", true);
 }
 
-inline void sub_reactor::parse_frames(connection* c,
+inline void reactor::parse_frames(connection* c,
                                       int& frames_left) noexcept {
     uint8_t hdr[FRAME_HEADER_SIZE];
     // Closed is checked in the loop, not only by the callers. A message
@@ -6371,7 +6371,7 @@ inline void sub_reactor::parse_frames(connection* c,
 // graceful decides one thing only: whether the close asks for an RST. An
 // orderly close relies on the FIN that the caller already sent via
 // shutdown(SHUT_WR).
-inline void sub_reactor::unregister_conn(connection* c,
+inline void reactor::unregister_conn(connection* c,
                                          bool graceful) noexcept {
     state_guard guard(c);
     if (c->fd < 0) return;
@@ -6410,7 +6410,7 @@ inline void sub_reactor::unregister_conn(connection* c,
 // was never accepted, so counting it here would put accepted and closed out of
 // step for good. It is the same single-exit reasoning, though -- one function,
 // so the two rollback paths cannot drift apart the way they did.
-inline void sub_reactor::discard_rejected_conn(connection* c) noexcept {
+inline void reactor::discard_rejected_conn(connection* c) noexcept {
     state_guard guard(c);
     unregister_conn(c);
     conns_.erase(c->id);
@@ -6433,7 +6433,7 @@ inline void sub_reactor::discard_rejected_conn(connection* c) noexcept {
 // Bytes still reserved by queued-but-unwritten send tasks are NOT handled here:
 // the send task itself releases them when it runs against a closed connection,
 // so this function must never try to guess at them (it would double-count).
-inline void sub_reactor::discard_pending_output(connection* c) noexcept {
+inline void reactor::discard_pending_output(connection* c) noexcept {
     const size_t remaining = c->wbuf.readable();
     if (remaining == 0) return;
     c->wbuf.clear();
@@ -6453,7 +6453,7 @@ inline void sub_reactor::discard_pending_output(connection* c) noexcept {
 //
 // USER CALLBACKS ARE DEFERRED. conn_state_handler(false) / close_handler may
 // call stop() (allowed) or release the last external owner of
-// multi_reactor_server; if they ran here, the stack frame would resume on a
+// server; if they ran here, the stack frame would resume on a
 // destructed object -- this reactor in particular, since cleanup()/stop()
 // continue running from close_conn.
 // flush_close_callbacks() drains them from a frame that owns no reference to
@@ -6466,7 +6466,7 @@ inline void sub_reactor::discard_pending_output(connection* c) noexcept {
 //   close_conn(..., graceful=false) -- abort. Pending output is dropped and
 //       SO_LINGER{on,0} asks the kernel for an RST, so the peer cannot
 //       mistake a half-processed stream for a complete one.
-inline void sub_reactor::close_conn(connection* c, const char* reason,
+inline void reactor::close_conn(connection* c, const char* reason,
                                   bool graceful) noexcept {
     // A graceful close of a live connection is parked; one that has already
     // sent its FIN (or is aborted) is torn down right here.
@@ -6494,7 +6494,7 @@ inline void sub_reactor::close_conn(connection* c, const char* reason,
 //
 // Idempotent: a second close request (or an idle-timeout sweep firing while the
 // first FIN is still in flight) must not restart the drain or skip it.
-inline void sub_reactor::park_close(connection* c,
+inline void reactor::park_close(connection* c,
                                     const char* reason) noexcept {
     state_guard guard(c);
     const close_step step = c->sm.on_graceful(now_ms());
@@ -6596,7 +6596,7 @@ inline void sub_reactor::park_close(connection* c,
 // peer controls, with close_linger_ms as the only deadline left. Either turns a
 // local decision ("we are done with this peer") into a remote one, which is the
 // behaviour the budget exists to prevent.
-inline void sub_reactor::drain_input_then_close(connection* c) noexcept {
+inline void reactor::drain_input_then_close(connection* c) noexcept {
     state_guard guard(c);
     const close_step step = c->sm.on_request(now_ms());
     if (step.action == close_action::none) return;
@@ -6690,7 +6690,7 @@ inline void sub_reactor::drain_input_then_close(connection* c) noexcept {
 // `graceful=false` closes with SO_LINGER{on,0}: an explicit RST instead of the
 // FIN default, so a peer is never handed a truncated stream that looks
 // complete.
-inline void sub_reactor::teardown_closed(connection* c, const char* reason,
+inline void reactor::teardown_closed(connection* c, const char* reason,
                                        bool graceful) noexcept {
     state_guard guard(c);
     if (!c->sm.on_closed()) return;
@@ -6748,14 +6748,14 @@ inline void sub_reactor::teardown_closed(connection* c, const char* reason,
 // expects.
 // Takes a mutable reference on purpose: reset() cannot be called through const,
 // and the caller's slot must be emptied rather than merely read.
-inline void sub_reactor::finish_close(std::shared_ptr<connection>& c) noexcept {
+inline void reactor::finish_close(std::shared_ptr<connection>& c) noexcept {
     c.reset();
 }
 
 // Runs the deferred conn_state_handler(false) / close_handler pairs. The batch
 // is swapped out first, so a callback that closes more connections (or enqueues
 // work) lands in a fresh batch instead of invalidating this loop.
-inline void sub_reactor::flush_close_callbacks() noexcept {
+inline void reactor::flush_close_callbacks() noexcept {
     if (pending_closes_.empty()) return;
     close_batch_.clear();
     close_batch_.swap(pending_closes_);
@@ -6788,7 +6788,7 @@ inline void sub_reactor::flush_close_callbacks() noexcept {
     close_batch_.clear();
 }
 
-inline void sub_reactor::schedule_read(connection* c) noexcept {
+inline void reactor::schedule_read(connection* c) noexcept {
     // A paused connection must not enter the continuation list: the loop runs
     // continuations with a zero epoll timeout, so a paused entry would turn
     // every iteration into a spin that handle_read immediately declines.
@@ -6800,7 +6800,7 @@ inline void sub_reactor::schedule_read(connection* c) noexcept {
     read_tail_ = c;
 }
 
-inline void sub_reactor::unschedule_read(connection* c) noexcept {
+inline void reactor::unschedule_read(connection* c) noexcept {
     if (!c->read_pending) return;
     if (c->read_prev) c->read_prev->read_next = c->read_next;
     else read_head_ = c->read_next;
@@ -6843,7 +6843,7 @@ inline void sub_reactor::unschedule_read(connection* c) noexcept {
 // A rehash would renumber the buckets under a cycle in progress; the map is
 // reserved at start so that does not happen in practice, and if it does the
 // cycle simply begins again.
-inline void sub_reactor::do_tick() noexcept {
+inline void reactor::do_tick() noexcept {
     try {
         do_tick_impl();
     } catch (...) {
@@ -6853,7 +6853,7 @@ inline void sub_reactor::do_tick() noexcept {
     }
 }
 
-inline void sub_reactor::do_tick_impl() {
+inline void reactor::do_tick_impl() {
     const int64_t now = now_ms();
 
     detail::sweep_ctx ctx{};
@@ -6919,7 +6919,7 @@ inline void sub_reactor::do_tick_impl() {
         close_conn(c.get(), "frame assembly timeout", false);
 }
 
-inline void sub_reactor::publish_stats() noexcept {
+inline void reactor::publish_stats() noexcept {
     server_stats& stats = server_->stats_ref();
     if (frames_recv_local_ != 0) {
         stats.frames_recv.fetch_add(
@@ -6962,9 +6962,9 @@ inline void sub_reactor::publish_stats() noexcept {
     }
 }
 
-inline void sub_reactor::loop() noexcept {
+inline void reactor::loop() noexcept {
     current_ = this;
-    multi_reactor_server::callback_scope callbacks(server_);
+    server::callback_scope callbacks(server_);
     try {
         std::array<io_event, 1024> events{};
         const int tick_ms = server_->tick_ms();
@@ -7154,10 +7154,10 @@ inline void sub_reactor::loop() noexcept {
 }
 
 // ====================================================================
-//                     multi_reactor_server implementation
+//                     server implementation
 // ====================================================================
 
-inline bool multi_reactor_server::init_listen_socket() noexcept {
+inline bool server::init_listen_socket() noexcept {
     struct addrinfo hints{};
     hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_STREAM;
     hints.ai_flags = AI_PASSIVE;
@@ -7224,7 +7224,7 @@ inline bool multi_reactor_server::init_listen_socket() noexcept {
     return listen_fd_ >= 0;
 }
 
-inline void multi_reactor_server::close_listen_socket() noexcept {
+inline void server::close_listen_socket() noexcept {
     if (listen_fd_ >= 0) {
         ::close(listen_fd_); listen_fd_ = -1;
     }
@@ -7234,7 +7234,7 @@ inline void multi_reactor_server::close_listen_socket() noexcept {
 // Checks and resolves everything start() needs before it acquires a resource.
 // Refusal is just false: start()'s rollback guard owns the lifecycle reset and
 // every cleanup, so no branch here can forget one.
-inline bool multi_reactor_server::validate_start_config() noexcept {
+inline bool server::validate_start_config() noexcept {
     if (!reactors_.empty() || accept_thread_.joinable() ||
         cfg_.rbuf_capacity < MAX_FRAME_SIZE ||
         cfg_.wbuf_capacity < FRAME_HEADER_SIZE ||
@@ -7341,7 +7341,7 @@ inline bool multi_reactor_server::validate_start_config() noexcept {
 // coarser than the deadline silently stretches it by up to a full tick. Warn
 // rather than refuse -- a coarse tick with long deadlines is a legitimate
 // choice; a coarse tick with a 200ms promise is a surprise.
-inline void multi_reactor_server::warn_deadline_granularity() noexcept {
+inline void server::warn_deadline_granularity() noexcept {
     if (cfg_.tick_ms > cfg_.close_linger_ms ||
         cfg_.tick_ms > cfg_.idle_timeout_ms ||
         static_cast<int64_t>(cfg_.tick_ms) >
@@ -7363,7 +7363,7 @@ inline void multi_reactor_server::warn_deadline_granularity() noexcept {
 // worse than refusing to boot: it looks healthy until it isn't. Raising the
 // soft limit is the one action here that cannot make things worse -- the hard
 // ceiling stays where the environment put it -- so try it before reporting.
-inline void multi_reactor_server::warn_fd_ceiling() noexcept {
+inline void server::warn_fd_ceiling() noexcept {
     struct rlimit rl{};
     if (getrlimit(RLIMIT_NOFILE, &rl) == 0) {
         // Descriptors the server needs besides one per connection: the accept
@@ -7417,12 +7417,12 @@ inline void multi_reactor_server::warn_fd_ceiling() noexcept {
 // pick_reactor() scans reactors_, and neither takes a lock; growing the vector
 // while they run would be a data race. After this function returns, the vector
 // is immutable until stop() has joined the accept thread.
-inline bool multi_reactor_server::start_reactors(int n_reactors) noexcept {
+inline bool server::start_reactors(int n_reactors) noexcept {
     try {
         reactors_.reserve(static_cast<size_t>(n_reactors));
         for (int i = 0; i < n_reactors; ++i)
             reactors_.push_back(
-                std::make_unique<sub_reactor>(i, this, tick_ms()));
+                std::make_unique<reactor>(i, this, tick_ms()));
     } catch (...) {
         return false;   // rollback_start() stops and clears the partial set
     }
@@ -7447,7 +7447,7 @@ inline bool multi_reactor_server::start_reactors(int n_reactors) noexcept {
 // up", not "the lifecycle counter is still false". A component that died
 // during bring-up raises failed_ instead of rewriting the lifecycle state, so
 // the verdict returned here cannot be flipped out from under the caller.
-inline bool multi_reactor_server::start_threads() noexcept {
+inline bool server::start_threads() noexcept {
     accepting_.store(true, std::memory_order_release);
     try {
         auto ready = std::make_shared<std::promise<bool>>();
@@ -7469,7 +7469,7 @@ inline bool multi_reactor_server::start_threads() noexcept {
 // empty. The wake makes a parked accept thread leave epoll_wait(...,500)
 // immediately; the join still happens before any descriptor is touched, and
 // its own guard has normally closed them already.
-inline void multi_reactor_server::rollback_start() noexcept {
+inline void server::rollback_start() noexcept {
     accepting_.store(false, std::memory_order_release);
     wake_accept_loop();
     life_.store(life::stopping, std::memory_order_release);
@@ -7502,7 +7502,7 @@ inline void multi_reactor_server::rollback_start() noexcept {
     life_.store(life::stopped, std::memory_order_release);
 }
 
-inline bool multi_reactor_server::start() noexcept {
+inline bool server::start() noexcept {
     if (callback_server_ == this) return false;
     std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
     if (life_.load(std::memory_order_acquire) != life::stopped) return false;
@@ -7578,7 +7578,7 @@ inline bool multi_reactor_server::start() noexcept {
     return true;
 }
 
-inline void multi_reactor_server::stop() noexcept {
+inline void server::stop() noexcept {
     if (callback_server_ == this) {
         request_stop(); return;
     }
@@ -7624,7 +7624,7 @@ inline void multi_reactor_server::stop() noexcept {
     life_.store(life::stopped, std::memory_order_release);
 }
 
-inline bool multi_reactor_server::stop_gracefully(int timeout_ms) noexcept {
+inline bool server::stop_gracefully(int timeout_ms) noexcept {
     if (callback_server_ == this) {
         // A reactor thread cannot join itself; request the normal stop and let
         // the controlling thread do the drain.
@@ -7679,18 +7679,18 @@ inline bool multi_reactor_server::stop_gracefully(int timeout_ms) noexcept {
     return drained;
 }
 
-inline void multi_reactor_server::wait() noexcept {
+inline void server::wait() noexcept {
     while (is_running())
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
 }
 
-inline void multi_reactor_server::stop_accepting() noexcept {
+inline void server::stop_accepting() noexcept {
     accepting_.store(false, std::memory_order_release);
     wake_accept_loop();
     if (accept_thread_.joinable()) accept_thread_.join();
 }
 
-inline void multi_reactor_server::wake_accept_loop() noexcept {
+inline void server::wake_accept_loop() noexcept {
     // Only touches descriptors that the accept thread itself owns and closes
     // under accept_fd_mutex_, so a stop racing with accept-loop teardown can
     // never write into a recycled fd number.
@@ -7698,7 +7698,7 @@ inline void multi_reactor_server::wake_accept_loop() noexcept {
     accept_io_.wake();
 }
 
-inline bool multi_reactor_server::start_handler_pool() noexcept {
+inline bool server::start_handler_pool() noexcept {
     // Checked before the no-pool return, so arming the failpoint always refuses
     // and is always consumed, whatever handler_threads is.
     if (fail_handler_pool_for_test_.load(std::memory_order_relaxed)) {
@@ -7720,7 +7720,7 @@ inline bool multi_reactor_server::start_handler_pool() noexcept {
     }
 }
 
-inline void multi_reactor_server::stop_handler_pool() noexcept {
+inline void server::stop_handler_pool() noexcept {
     {
         std::lock_guard<std::mutex> lk(handler_mutex_);
         const bool was = handler_running_.exchange(
@@ -7741,7 +7741,7 @@ inline void multi_reactor_server::stop_handler_pool() noexcept {
     }
 }
 
-inline void multi_reactor_server::handler_worker() noexcept {
+inline void server::handler_worker() noexcept {
     for (;;) {
         std::function<void()> task;
         uint64_t conn_id = 0;
@@ -7800,7 +7800,7 @@ inline void multi_reactor_server::handler_worker() noexcept {
     }
 }
 
-inline bool multi_reactor_server::offload(uint64_t conn_id,
+inline bool server::offload(uint64_t conn_id,
                                         std::function<void()> fn) noexcept {
     if (!handler_running_.load(std::memory_order_acquire)) return false;
     bool inserted = false;
@@ -7839,8 +7839,8 @@ inline bool multi_reactor_server::offload(uint64_t conn_id,
     }
 }
 
-inline void multi_reactor_server::on_reactor_failed(
-        sub_reactor* r) noexcept {
+inline void server::on_reactor_failed(
+        reactor* r) noexcept {
     // Order matters: publish the quarantine flag, then count the failure, then
     // decide whether this was the last live reactor. The decrement's return
     // value is the whole decision -- resetting a flag and scanning the others
@@ -7871,11 +7871,11 @@ inline void multi_reactor_server::on_reactor_failed(
     wake_accept_loop();
 }
 
-inline void multi_reactor_server::fail_reactor_for_test_(int index) noexcept {
+inline void server::fail_reactor_for_test_(int index) noexcept {
     if (index < 0) return;
     const size_t i = static_cast<size_t>(index);
     if (i >= reactors_.size()) return;
-    sub_reactor* r = reactors_[i].get();
+    reactor* r = reactors_[i].get();
     // The real loop can fail concurrently in a test only if the test made it
     // do so; the check keeps a second notification from double-decrementing
     // live_reactors_.
@@ -7883,7 +7883,7 @@ inline void multi_reactor_server::fail_reactor_for_test_(int index) noexcept {
     on_reactor_failed(r);
 }
 
-inline void multi_reactor_server::reap_dead_reactors() noexcept {
+inline void server::reap_dead_reactors() noexcept {
     for (auto& r : reactors_) {
         if (!r->dead_.load(std::memory_order_acquire)) continue;
         // The CAS is the claim on the join. stop() runs the teardown and
@@ -7895,7 +7895,7 @@ inline void multi_reactor_server::reap_dead_reactors() noexcept {
     }
 }
 
-inline sub_reactor* multi_reactor_server::pick_reactor() noexcept {
+inline reactor* server::pick_reactor() noexcept {
     const size_t n = reactors_.size();
     if (n == 0) return nullptr;
     // Step past quarantined reactors. A dead reactor keeps its slot in the
@@ -7915,12 +7915,12 @@ inline sub_reactor* multi_reactor_server::pick_reactor() noexcept {
     // stalled reactor is exactly what a server under a long inline handler
     // looks like. `skips` therefore counts rerouted connections only, and
     // stays put in that fallback.
-    sub_reactor* fallback = nullptr;
+    reactor* fallback = nullptr;
     bool skipped = false;
     for (size_t tries = 0; tries < n; ++tries) {
         const size_t i =
             next_reactor_.fetch_add(1, std::memory_order_relaxed) % n;
-        sub_reactor* r = reactors_[i].get();
+        reactor* r = reactors_[i].get();
         if (r->dead_.load(std::memory_order_acquire)) continue;
         // Relaxed: this flag publishes nothing but itself, and a stale read
         // costs one connection routed to a stalled reactor -- the situation
@@ -7940,7 +7940,7 @@ inline sub_reactor* multi_reactor_server::pick_reactor() noexcept {
     return fallback;
 }
 
-inline bool multi_reactor_server::ensure_reactor_slots(size_t n) noexcept {
+inline bool server::ensure_reactor_slots(size_t n) noexcept {
     // Allocate once at the maximum count: hardware_concurrency() can change
     // between restarts, and a later run must not index past the array.
     const size_t capacity = static_cast<size_t>(config::k_max_reactors);
@@ -7978,8 +7978,8 @@ inline bool multi_reactor_server::ensure_reactor_slots(size_t n) noexcept {
     return true;
 }
 
-inline std::vector<multi_reactor_server::reactor_stats_view>
-multi_reactor_server::reactor_stats() const {
+inline std::vector<server::reactor_stats_view>
+server::reactor_stats() const {
     std::vector<reactor_stats_view> out;
     const reactor_slot* slots =
         published_slots_.load(std::memory_order_acquire);
@@ -8008,7 +8008,7 @@ multi_reactor_server::reactor_stats() const {
     return out;
 }
 
-inline void multi_reactor_server::check_reactor_stalls() noexcept {
+inline void server::check_reactor_stalls() noexcept {
     // Only a running server has live reactors. During failure teardown the
     // survivors leave through the normal is_running() check without a final
     // stamp; evaluating their stale timestamps would report healthy reactors
@@ -8090,7 +8090,7 @@ inline void multi_reactor_server::check_reactor_stalls() noexcept {
     stall_check_finished_for_test_.fetch_add(1, std::memory_order_relaxed);
 }
 
-inline int multi_reactor_server::accept_wait_ms() const noexcept {
+inline int server::accept_wait_ms() const noexcept {
     const int timeout = cfg_.stall_timeout_ms;
     if (timeout <= 0) return 500;
     // Validation guarantees timeout >= 100, so half is at least 50 ms. The
@@ -8101,7 +8101,7 @@ inline int multi_reactor_server::accept_wait_ms() const noexcept {
 // Opens everything the accept thread owns. The caller's accept_cleanup closes
 // whatever was opened before a failure, so this may return early without
 // unwinding by hand.
-inline bool multi_reactor_server::open_accept_fds() noexcept {
+inline bool server::open_accept_fds() noexcept {
     std::lock_guard<std::mutex> descriptors(accept_fd_mutex_);
     try {
         accept_conn_batch_.reserve(k_conn_burst);
@@ -8120,7 +8120,7 @@ inline bool multi_reactor_server::open_accept_fds() noexcept {
     return accept_io_.add(listen_fd_, io_read, ACCEPT_LISTEN_TAG) == 0;
 }
 
-inline void multi_reactor_server::close_accept_fds() noexcept {
+inline void server::close_accept_fds() noexcept {
     // The same mutex protects stop's wake write, so a descriptor number cannot
     // be recycled between its check and that write.
     std::lock_guard<std::mutex> descriptors(accept_fd_mutex_);
@@ -8143,8 +8143,8 @@ inline bool accept_salvage_retries(int victim_errno) noexcept {
 // means a client was turned away or the round can retry immediately; backoff
 // means the table is full and nothing local can change that; stop means the
 // wake was stale and the caller should return to epoll_wait.
-inline multi_reactor_server::accept_salvage
-multi_reactor_server::salvage_fd_exhaustion(
+inline server::accept_salvage
+server::salvage_fd_exhaustion(
         int accept_errno) noexcept {
     stats_.accept_errors.fetch_add(1, std::memory_order_relaxed);
     // ENFILE is the system-wide table. Closing our own fd cannot free a slot
@@ -8203,9 +8203,9 @@ multi_reactor_server::salvage_fd_exhaustion(
 // Admission, options, peer keys and ticket for one accepted socket. The
 // entry's fd_guard owns the socket until it is moved into out; every failure
 // path leaves it to close and releases any ticket through its destructor.
-inline bool multi_reactor_server::prepare_accept(
-        accept_pending& entry, sub_reactor*& target,
-        sub_reactor::new_conn_task& out) noexcept {
+inline bool server::prepare_accept(
+        accept_pending& entry, reactor*& target,
+        reactor::new_conn_task& out) noexcept {
     fd_guard fd = std::move(entry.fd);
     bool reject = false;
     bool over_budget = false;
@@ -8296,14 +8296,14 @@ inline bool multi_reactor_server::prepare_accept(
 // one reactor through the batch enqueue, so a burst costs one mutex and one
 // wake per chunk; rounds shorter than a burst keep per-connection round-robin
 // so light load still spreads across reactors.
-inline void multi_reactor_server::flush_accept_batch(
+inline void server::flush_accept_batch(
         accept_pending* batch, int count) noexcept {
     if (count <= 0) return;
     const bool chunked = static_cast<size_t>(count) >= k_conn_burst;
     const size_t step = chunked ? k_conn_burst : 1;
     for (size_t base = 0; base < static_cast<size_t>(count);) {
         const size_t chunk = std::min(step, static_cast<size_t>(count) - base);
-        sub_reactor* target = nullptr;
+        reactor* target = nullptr;
         accept_conn_batch_.clear();
         for (size_t i = 0; i < chunk; ++i) {
             accept_conn_batch_.emplace_back();
@@ -8327,8 +8327,8 @@ inline void multi_reactor_server::flush_accept_batch(
     }
 }
 
-inline multi_reactor_server::accept_wait_outcome
-multi_reactor_server::wait_for_accept_events(
+inline server::accept_wait_outcome
+server::wait_for_accept_events(
         io_event* events, int capacity, int& n) noexcept {
     n = accept_io_.wait(events, capacity, accept_wait_ms());
     if (n >= 0) return accept_wait_outcome::events;
@@ -8342,7 +8342,7 @@ multi_reactor_server::wait_for_accept_events(
     return accept_wait_outcome::fatal;
 }
 
-inline bool multi_reactor_server::drain_accept_events(
+inline bool server::drain_accept_events(
         const io_event* events, int n) noexcept {
     bool listen_ready = false;
     for (int i = 0; i < n; ++i) {
@@ -8355,8 +8355,8 @@ inline bool multi_reactor_server::drain_accept_events(
     return listen_ready;
 }
 
-inline multi_reactor_server::accept_batch_outcome
-multi_reactor_server::accept_round() noexcept {
+inline server::accept_batch_outcome
+server::accept_round() noexcept {
     // Bounded, so a flood of new connections cannot starve the other fds.
     // Sockets are buffered for the whole round, then dispatched in bursts;
     // errors still flush what was already accepted before they stop or salvage.
@@ -8407,7 +8407,7 @@ multi_reactor_server::accept_round() noexcept {
     return accept_batch_outcome::round_done;
 }
 
-inline void multi_reactor_server::accept_loop(
+inline void server::accept_loop(
         std::promise<bool>& ready) noexcept {
     // One owner for every descriptor this thread opens. Constructed first, so
     // a failed setup, an exception from the accept path, and the normal loop
@@ -8465,7 +8465,7 @@ inline void multi_reactor_server::accept_loop(
     }
 }
 
-inline bool multi_reactor_server::on_connection_opened(
+inline bool server::on_connection_opened(
     uint64_t id, std::shared_ptr<connection> c) noexcept {
     try {
         conn_shard& shard = conn_shards_[conn_shard_for(id)];
@@ -8481,13 +8481,13 @@ inline bool multi_reactor_server::on_connection_opened(
     }
 }
 
-inline void multi_reactor_server::on_connection_closed(uint64_t id) noexcept {
+inline void server::on_connection_closed(uint64_t id) noexcept {
     conn_shard& shard = conn_shards_[conn_shard_for(id)];
     std::unique_lock<std::shared_mutex> lk(shard.mutex);
     shard.map.erase(id);
 }
 
-inline send_result multi_reactor_server::send_to(uint64_t conn_id,
+inline send_result server::send_to(uint64_t conn_id,
                                                  const void* data,
                                                  size_t len) noexcept {
     if (len > MAX_FRAME_PAYLOAD) return send_result::too_large;
@@ -8500,7 +8500,7 @@ inline send_result multi_reactor_server::send_to(uint64_t conn_id,
     // the queued path's frame copy. It does not race stop(): this thread is the
     // reactor stop() has to join.
 #ifndef TCP_SERVER_TCP_NO_SEND_FASTPATH
-    if (sub_reactor* local = sub_reactor::current()) {
+    if (reactor* local = reactor::current()) {
         send_result fast = send_result::ok;
         if (local->try_send_local(this, conn_id, data, len, &fast)) return fast;
     }
@@ -8551,7 +8551,7 @@ inline send_result multi_reactor_server::send_to(uint64_t conn_id,
                 std::memory_order_relaxed)) break;
     }
 
-    sub_reactor* owner = c->owner;
+    reactor* owner = c->owner;
     if (!owner || !owner->submit_send(conn_id, std::move(frame))) {
         c->pending_bytes.fetch_sub(
             FRAME_HEADER_SIZE + len, std::memory_order_relaxed);
@@ -8560,7 +8560,7 @@ inline send_result multi_reactor_server::send_to(uint64_t conn_id,
     return send_result::ok;
 }
 
-inline bool multi_reactor_server::close_connection(uint64_t conn_id) noexcept {
+inline bool server::close_connection(uint64_t conn_id) noexcept {
     if (!is_running()) return false;
     const size_t shard = conn_shard_for(conn_id);
     std::shared_lock<std::shared_mutex> submissions(
@@ -8624,11 +8624,11 @@ inline bool multi_reactor_server::close_connection(uint64_t conn_id) noexcept {
     return true;
 }
 
-inline uint16_t multi_reactor_server::port() const noexcept {
+inline uint16_t server::port() const noexcept {
     return bound_port_.load(std::memory_order_acquire);
 }
 
-inline size_t multi_reactor_server::conn_count() const noexcept {
+inline size_t server::conn_count() const noexcept {
     size_t n = 0;
     for (const auto& shard : conn_shards_) {
         std::shared_lock<std::shared_mutex> lk(shard.mutex);
@@ -8637,7 +8637,7 @@ inline size_t multi_reactor_server::conn_count() const noexcept {
     return n;
 }
 
-inline std::vector<uint64_t> multi_reactor_server::conn_ids() const {
+inline std::vector<uint64_t> server::conn_ids() const {
     std::vector<uint64_t> out;
     for (const auto& shard : conn_shards_) {
         std::shared_lock<std::shared_mutex> lk(shard.mutex);

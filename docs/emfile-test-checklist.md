@@ -21,7 +21,7 @@ by the library and the exhaustion never happens.
 
 ```c
 struct rlimit rl{64, 64};
-setrlimit(RLIMIT_NOFILE, &rl);   // both halves; before multi_reactor_server
+setrlimit(RLIMIT_NOFILE, &rl);   // both halves; before server
 ```
 
 ## A. Preconditions

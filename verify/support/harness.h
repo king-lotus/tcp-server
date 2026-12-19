@@ -45,7 +45,7 @@
 
 namespace tcp_server {
 
-// The fault-injection switches in multi_reactor_server are private members,
+// The fault-injection switches in server are private members,
 // present in every build so that the class definition cannot vary between
 // translation units. This struct is the only way in: the server declares it a
 // friend, and the suites are the only code that names it.
@@ -60,37 +60,37 @@ namespace tcp_server {
 // it with a load-then-exchange, so a test cannot leave a switch armed for the
 // next case by accident.
 struct test_access {
-    static void fail_worker_once(multi_reactor_server& s) noexcept {
+    static void fail_worker_once(server& s) noexcept {
         s.fail_worker_for_test_.store(true, std::memory_order_relaxed);
     }
-    static void fail_accept_once(multi_reactor_server& s) noexcept {
+    static void fail_accept_once(server& s) noexcept {
         s.fail_accept_for_test_.store(true, std::memory_order_relaxed);
     }
-    static void fail_worker_reactor_once(multi_reactor_server& s,
+    static void fail_worker_reactor_once(server& s,
                                          int index) noexcept {
         s.fail_worker_reactor_for_test_.store(index,
                                              std::memory_order_relaxed);
     }
-    static void fail_epoll_add_once(multi_reactor_server& s) noexcept {
+    static void fail_epoll_add_once(server& s) noexcept {
         s.fail_epoll_add_for_test_.store(true, std::memory_order_relaxed);
     }
-    static void fail_handler_pool_once(multi_reactor_server& s) noexcept {
+    static void fail_handler_pool_once(server& s) noexcept {
         s.fail_handler_pool_for_test_.store(true, std::memory_order_relaxed);
     }
-    static void fail_reactor_start_after(multi_reactor_server& s,
+    static void fail_reactor_start_after(server& s,
                                          int index) noexcept {
         s.fail_reactor_start_after_for_test_.store(
             index, std::memory_order_relaxed);
     }
-    static void fail_close_enqueue_once(multi_reactor_server& s) noexcept {
+    static void fail_close_enqueue_once(server& s) noexcept {
         s.fail_close_enqueue_for_test_.store(true, std::memory_order_relaxed);
     }
-    static void force_reactor_count(multi_reactor_server& s,
+    static void force_reactor_count(server& s,
                                     int count) noexcept {
         s.resolved_reactor_count_for_test_.store(
             count, std::memory_order_relaxed);
     }
-    static void pause_stall_check(multi_reactor_server& s,
+    static void pause_stall_check(server& s,
                                   int index) noexcept {
         s.stall_check_entered_for_test_.store(
             false, std::memory_order_relaxed);
@@ -98,16 +98,16 @@ struct test_access {
             index, std::memory_order_relaxed);
     }
     static bool stall_check_entered(
-            const multi_reactor_server& s) noexcept {
+            const server& s) noexcept {
         return s.stall_check_entered_for_test_.load(
             std::memory_order_acquire);
     }
     static uint64_t stall_check_finished(
-            const multi_reactor_server& s) noexcept {
+            const server& s) noexcept {
         return s.stall_check_finished_for_test_.load(
             std::memory_order_acquire);
     }
-    static void fail_reactor_now(multi_reactor_server& s,
+    static void fail_reactor_now(server& s,
                                  int index) noexcept {
         s.fail_reactor_for_test_(index);
     }
@@ -182,7 +182,7 @@ public:
     using close_handler = std::function<void(uint64_t, const std::string&, const char*)>;
     using conn_state_handler = std::function<void(uint64_t, const std::string&, bool)>;
 
-    explicit fixture(tcp_server::multi_reactor_server::config cfg,
+    explicit fixture(tcp_server::server::config cfg,
                      message_handler handler = message_handler(),
                      close_handler close_cb = close_handler(),
                      conn_state_handler conn_state = conn_state_handler())
@@ -213,12 +213,12 @@ public:
     // reading it back is the only way to learn what it picked.
     uint16_t port() const noexcept { return server_.port(); }
 
-    tcp_server::multi_reactor_server&       server() noexcept { return server_; }
+    tcp_server::server&       server() noexcept { return server_; }
     const tcp_server::server_stats&        stats() const noexcept { return server_.stats(); }
 
 private:
-    tcp_server::multi_reactor_server::config cfg_;
-    tcp_server::multi_reactor_server         server_;
+    tcp_server::server::config cfg_;
+    tcp_server::server         server_;
     bool                                   started_ = false;
     bool                                   stopped_ = false;
 };
@@ -504,8 +504,8 @@ inline uint16_t free_port() {
     return port;
 }
 
-inline tcp_server::multi_reactor_server::config quiet_config(int reactors = 1) {
-    tcp_server::multi_reactor_server::config cfg;
+inline tcp_server::server::config quiet_config(int reactors = 1) {
+    tcp_server::server::config cfg;
     cfg.bind_addr      = "127.0.0.1";
     cfg.port          = 0;
     cfg.num_reactors   = reactors;

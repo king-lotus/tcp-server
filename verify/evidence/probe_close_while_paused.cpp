@@ -16,7 +16,7 @@
 //      watermark and the reactor drops EPOLLIN. rbuf is empty -- the pause is
 //      applied at a frame boundary, after parsing -- so the close budget will
 //      be 0.
-//   2. the peer then writes kRequests small requests. The server is not
+//   2. the peer then writes kRequests small requests. The srv is not
 //      reading, so they sit in the kernel receive buffer.
 //   3. close_connection(id), then the peer drains everything and counts the
 //      answers before the FIN.
@@ -49,7 +49,7 @@
 #include "tcp-server-mt.h"
 
 using tcp_server::frame_type;
-using tcp_server::multi_reactor_server;
+using tcp_server::server;
 
 namespace {
 
@@ -167,7 +167,7 @@ std::vector<uint8_t> one_request(char tag, size_t count) {
 int main() {
     setvbuf(stdout, nullptr, _IONBF, 0);
 
-    multi_reactor_server::config cfg;
+    server::config cfg;
     cfg.bind_addr       = "127.0.0.1";
     cfg.port            = 0;
     cfg.num_reactors    = 1;
@@ -187,18 +187,18 @@ int main() {
 
     std::vector<uint8_t> big(kReplyBytes, 0x5A);
     std::vector<uint8_t> small_one{'q'};
-    multi_reactor_server server(cfg);
-    server.set_message_handler([&](uint64_t id, const uint8_t* p, size_t n) {
+    server srv(cfg);
+    srv.set_message_handler([&](uint64_t id, const uint8_t* p, size_t n) {
         if (n != 1) return;
-        if (p[0] == 'P') (void)server.send_to(id, big.data(), big.size());
-        else             (void)server.send_to(id, small_one.data(), 1);
+        if (p[0] == 'P') (void)srv.send_to(id, big.data(), big.size());
+        else             (void)srv.send_to(id, small_one.data(), 1);
     });
-    if (!server.start()) {
+    if (!srv.start()) {
         std::printf("start() failed\n");
         return 2;
     }
 
-    const int fd = connect_to(server.port());
+    const int fd = connect_to(srv.port());
     if (fd < 0) {
         std::printf("connect failed\n");
         return 2;
@@ -210,17 +210,17 @@ int main() {
         return 2;
     }
     const bool paused = wait_for(3000, [&] {
-        return server.stats().read_pauses.load() >= 1;
+        return srv.stats().read_pauses.load() >= 1;
     });
-    const auto ids = server.conn_ids();
+    const auto ids = srv.conn_ids();
     const uint64_t id = ids.empty() ? 0 : ids.front();
     std::printf("paused=%d id=%llu frames_recv=%llu\n", paused ? 1 : 0,
                 static_cast<unsigned long long>(id),
-                static_cast<unsigned long long>(server.stats().frames_recv.load()));
+                static_cast<unsigned long long>(srv.stats().frames_recv.load()));
     if (!paused || id == 0) {
         std::printf("the connection never paused; nothing to measure\n");
         ::close(fd);
-        server.stop();
+        srv.stop();
         return 2;
     }
 
@@ -228,11 +228,11 @@ int main() {
     if (!send_all(fd, one_request('Q', kRequests))) {
         std::printf("send Q batch failed\n");
         ::close(fd);
-        server.stop();
+        srv.stop();
         return 2;
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
-    const uint64_t recv_before_close = server.stats().frames_recv.load();
+    const uint64_t recv_before_close = srv.stats().frames_recv.load();
 
     // 3. Close, and let the reactor spend its close round while the peer is
     // still not reading. `draining_input` exempts that round from the output
@@ -242,9 +242,9 @@ int main() {
     // watermark no longer applies: the remaining input is parsed and handed to
     // the handler (its replies are refused) until the peer's FIN or
     // close_linger_ms.
-    (void)server.close_connection(id);
+    (void)srv.close_connection(id);
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
-    const uint64_t recv_after_park = server.stats().frames_recv.load();
+    const uint64_t recv_after_park = srv.stats().frames_recv.load();
 
     // 4. Now read: that drains wbuf, which lets the parked close finish.
     frame_stream in;
@@ -262,7 +262,7 @@ int main() {
         else ++other;
     }
 
-    const auto& st = server.stats();
+    const auto& st = srv.stats();
     std::printf(
         "sent=%zu answers=%zu big=%zu other=%zu fin=%d rst=%d\n"
         "frames_recv: before close=%llu after the close round=%llu "
@@ -294,6 +294,6 @@ int main() {
                                                 recv_before_close),
                 answered);
     ::close(fd);
-    server.stop();
+    srv.stop();
     return bounded && fin && !rst ? 0 : 1;
 }

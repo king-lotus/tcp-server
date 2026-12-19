@@ -41,7 +41,7 @@ struct stamping_policy {
 #include <thread>
 #include <vector>
 using namespace tcp_server;
-using srv = multi_reactor_server;
+using srv = server;
 static int fails = 0;
 #define CHECK(c) do { if (!(c)) { std::printf("  FAIL line %d: %s\n", __LINE__, #c); ++fails; } } while (0)
 static int dial(uint16_t port) {

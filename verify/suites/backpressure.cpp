@@ -43,7 +43,7 @@
 #include "harness.h"
 #include "tcp-server-mt.h"
 
-using tcp_server::multi_reactor_server;
+using tcp_server::server;
 using tcp_server::send_result;
 
 namespace {
@@ -69,7 +69,7 @@ int main() {
 
     // ---- A: one round of replies has to fit in one reactor's queue ----------
     {
-    multi_reactor_server::config cfg;
+    server::config cfg;
     cfg.bind_addr = "127.0.0.1";
     // One worker, so every submission lands on the same queue and nothing gets
     // averaged away across reactors.
@@ -143,7 +143,7 @@ int main() {
     {
         std::printf("B. a reply flood still leaves room for the close\n");
 
-        multi_reactor_server::config bcfg;
+        server::config bcfg;
         bcfg.bind_addr = "127.0.0.1";
         bcfg.num_reactors = 1;
         // Same reasoning as case A: neither per-connection limit may be the

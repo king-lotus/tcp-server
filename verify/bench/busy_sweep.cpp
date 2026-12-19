@@ -73,7 +73,7 @@ struct stamping_policy {
 #define TCP_SERVER_SYSCALL_POLICY stamping_policy
 #include "tcp-server-mt.h"
 
-using srv = tcp_server::multi_reactor_server;
+using srv = tcp_server::server;
 
 static int dial(uint16_t port) {
     const int fd = ::socket(AF_INET, SOCK_STREAM, 0);

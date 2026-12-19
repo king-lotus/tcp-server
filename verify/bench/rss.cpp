@@ -1,6 +1,6 @@
 // verify/bench/rss.cpp -- resident memory per idle connection.
 //
-// The question a server's config answers for you: "max_connections = 10000" is
+// The question a srv's config answers for you: "max_connections = 10000" is
 // a promise about descriptors, and this says what else it costs. Buffers are
 // reserved from per-reactor slab chunks when a connection is accepted, but slot
 // pages are committed only when traffic writes them, so an idle run measures
@@ -10,7 +10,7 @@
 //
 // Prints one line: connections, RSS before and after, and the per-connection
 // delta. The baseline is taken after start() and before any client connects, so
-// the fixed cost of the server itself is not attributed to connections.
+// the fixed cost of the srv itself is not attributed to connections.
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -25,7 +25,7 @@
 
 #include "tcp-server-mt.h"
 
-using tcp_server::multi_reactor_server;
+using tcp_server::server;
 
 namespace {
 
@@ -70,7 +70,7 @@ int connect_to(uint16_t port, int index) {
 int main(int argc, char** argv) {
     const int n = argc > 1 ? std::atoi(argv[1]) : 1000;
 
-    multi_reactor_server::config cfg;
+    server::config cfg;
     if (cfg.max_connections < n) cfg.max_connections = n;
     cfg.bind_addr      = "127.0.0.1";
     cfg.port          = 0;
@@ -96,11 +96,11 @@ int main(int argc, char** argv) {
         }
     }
 
-    multi_reactor_server server(cfg);
-    server.set_message_handler([](uint64_t, const uint8_t*, size_t) {});
-    if (!server.start()) return 2;
+    server srv(cfg);
+    srv.set_message_handler([](uint64_t, const uint8_t*, size_t) {});
+    if (!srv.start()) return 2;
 
-    const uint16_t port = server.port();
+    const uint16_t port = srv.port();
     const long before   = rss_kb();
 
     std::vector<int> fds;
@@ -113,15 +113,15 @@ int main(int argc, char** argv) {
     // The accept loop hands connections to reactors asynchronously; the buffers
     // are allocated on the reactor side, so wait for the registry to catch up
     // before reading RSS. A fixed sleep would be either flaky or slow.
-    for (int i = 0; i < 4000 && server.conn_count() < fds.size(); ++i) {
+    for (int i = 0; i < 4000 && srv.conn_count() < fds.size(); ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
 
     const long after = rss_kb();
-    const auto& st = server.stats();
+    const auto& st = srv.stats();
     size_t pool_free_r = 0, pool_free_w = 0;
-    for (const auto& rv : server.reactor_stats()) {
+    for (const auto& rv : srv.reactor_stats()) {
         pool_free_r += rv.pool_free_rbuf;
         pool_free_w += rv.pool_free_wbuf;
     }
@@ -130,7 +130,7 @@ int main(int argc, char** argv) {
                 "sweep_slices=%llu sweep_slice_max=%llu "
                 "pool_free_r=%zu pool_free_w=%zu "
                 "delta_kb=%ld per_conn_kb=%.1f wbuf=%zu\n",
-                server.conn_count(), fds.size(),
+                srv.conn_count(), fds.size(),
                 (unsigned long long)st.accepted.load(),
                 (unsigned long long)st.rejected.load(),
                 (unsigned long long)st.aborted.load(),
@@ -152,7 +152,7 @@ int main(int argc, char** argv) {
                 (unsigned long long)st.queue_drops.load(),
                 (unsigned long long)st.buffer_budget_rejections.load());
 
-    server.stop();
+    srv.stop();
     for (int fd : fds) ::close(fd);
     return 0;
 }

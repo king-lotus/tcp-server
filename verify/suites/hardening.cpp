@@ -4,13 +4,13 @@
 //   A. connection ids are never reused, and the id-keyed event dispatch never
 //      acts on a stale event (churn: connect/serve/close/reconnect);
 //   B. a throwing close callback is contained and counted instead of taking
-//      the process down, and the server keeps serving;
+//      the process down, and the srv keeps serving;
 //   C. the global buffer budget refuses an admission beyond its byte ceiling
 //      and gives the reservation back when a connection closes;
 //   D. the per-IP cap refuses a second connection from one address and admits
 //      it again after the first is gone;
 //   E. SO_REUSEPORT is opt-in: a duplicate bind fails by default and succeeds
-//      only when the second server asks for it.
+//      only when the second srv asks for it.
 //   G. the listener's socket options reach an accepted socket (inherited or
 //      applied by the fallback), and IPv4 peer strings keep the exact format.
 //
@@ -34,7 +34,7 @@
 #include "tcp-server-mt.h"
 
 using tcp_server::frame_type;
-using tcp_server::multi_reactor_server;
+using tcp_server::server;
 
 namespace {
 
@@ -46,8 +46,8 @@ bool wait_for(int ms, const std::function<bool()>& pred) {
     return pred();
 }
 
-multi_reactor_server::config base_config() {
-    multi_reactor_server::config cfg;
+server::config base_config() {
+    server::config cfg;
     cfg.bind_addr      = "127.0.0.1";
     cfg.port           = 0;
     cfg.num_reactors   = 1;
@@ -66,7 +66,7 @@ int main() {
     {
         std::printf("A. id churn: connect, serve, close, reconnect\n");
         std::vector<uint64_t> seen;
-        std::atomic<multi_reactor_server*> srv{nullptr};
+        std::atomic<server*> srv{nullptr};
         harness::fixture f(
             base_config(),
             [&](uint64_t cid, const uint8_t* p, size_t n) {
@@ -121,7 +121,7 @@ int main() {
 
     // ---- B: a throwing close callback is contained -------------------------
     {
-        std::printf("B. a throwing close callback does not kill the server\n");
+        std::printf("B. a throwing close callback does not kill the srv\n");
         std::atomic<int> closed{0};
         harness::fixture f(
             base_config(),
@@ -142,7 +142,7 @@ int main() {
             harness::expect(wait_for(2000, [&] { return closed.load() >= 1; }),
                             "the close callback ran");
             harness::expect(f.server().is_running(),
-                            "the server survived the throw");
+                            "the srv survived the throw");
             harness::expect(wait_for(2000, [&] {
                                 return f.stats().callback_exceptions.load() >= 1;
                             }), "callback_exceptions counted it");
@@ -153,14 +153,14 @@ int main() {
             (void)again.send(frame_type::DATA, "y", 1);
             harness::frame echo;
             harness::expect(static_cast<bool>(again.expect_frame(&echo, 2000)),
-                            "and the server still answers");
+                            "and the srv still answers");
         }
     }
 
     // ---- C: the global buffer budget ---------------------------------------
     {
         std::printf("C. the buffer budget refuses past its byte ceiling\n");
-        multi_reactor_server::config cfg = base_config();
+        server::config cfg = base_config();
         cfg.max_connections = 10;
         const size_t per_conn = cfg.conn_buffer_bytes();
         cfg.max_total_buffer_bytes = 2 * per_conn;
@@ -207,7 +207,7 @@ int main() {
     // ---- D: the per-IP cap -------------------------------------------------
     {
         std::printf("D. the per-IP cap refuses and later re-admits\n");
-        multi_reactor_server::config cfg = base_config();
+        server::config cfg = base_config();
         cfg.max_connections_per_ip = 1;
         std::atomic<int> closed{0};
         harness::fixture f(
@@ -250,13 +250,13 @@ int main() {
     // ---- E: SO_REUSEPORT is opt-in -----------------------------------------
     {
         std::printf("E. SO_REUSEPORT is off unless asked for\n");
-        multi_reactor_server::config cfg = base_config();
+        server::config cfg = base_config();
         cfg.port = harness::free_port();
         cfg.reuse_port = false;
-        multi_reactor_server first(cfg);
-        harness::expect(first.start(), "the first server starts");
+        server first(cfg);
+        harness::expect(first.start(), "the first srv starts");
         if (first.is_running()) {
-            multi_reactor_server second(cfg);
+            server second(cfg);
             harness::expect(!second.start(),
                             "a duplicate bind is refused by default");
             if (second.is_running()) second.stop();
@@ -265,16 +265,16 @@ int main() {
 
         cfg.port = harness::free_port();
         cfg.reuse_port = true;
-        multi_reactor_server shared_a(cfg);
-        multi_reactor_server shared_b(cfg);
-        harness::expect(shared_a.start(), "the first reuse_port server starts");
+        server shared_a(cfg);
+        server shared_b(cfg);
+        harness::expect(shared_a.start(), "the first reuse_port srv starts");
         harness::expect(shared_b.start(),
-                        "a second server may share the port when it opts in");
+                        "a second srv may share the port when it opts in");
         if (shared_a.is_running()) shared_a.stop();
         if (shared_b.is_running()) shared_b.stop();
     }
 
-    // ---- F: handlers cannot be installed while the server runs -------------
+    // ---- F: handlers cannot be installed while the srv runs -------------
     //
     // Installing one is a store into a std::function that every reactor reads
     // without synchronization. The setters used to accept the call anyway, so
@@ -283,31 +283,31 @@ int main() {
     // visible twice: the return value, and handler_installs_refused.
     {
         std::printf("F. handler installers are refused while running\n");
-        multi_reactor_server server(base_config());
+        server srv(base_config());
         std::atomic<int> which{0};
-        harness::expect(server.set_message_handler(
+        harness::expect(srv.set_message_handler(
                             [&](uint64_t cid, const uint8_t*, size_t) {
                                 which.store(1, std::memory_order_relaxed);
-                                (void)server.send_to(cid, "1", 1);
+                                (void)srv.send_to(cid, "1", 1);
                             }), "the first install is accepted before start()");
-        harness::expect(server.start(), "start() ok");
+        harness::expect(srv.start(), "start() ok");
 
-        harness::expect(!server.set_message_handler(
+        harness::expect(!srv.set_message_handler(
                             [&](uint64_t cid, const uint8_t*, size_t) {
                                 which.store(2, std::memory_order_relaxed);
-                                (void)server.send_to(cid, "2", 1);
+                                (void)srv.send_to(cid, "2", 1);
                             }), "an install while running is refused");
-        harness::expect(!server.set_close_handler(
+        harness::expect(!srv.set_close_handler(
                             [](uint64_t, const std::string&, const char*) {}),
                         "the close handler is refused the same way");
-        harness::expect(!server.set_conn_state_handler(
+        harness::expect(!srv.set_conn_state_handler(
                             [](uint64_t, const std::string&, bool) {}),
                         "the state handler is refused the same way");
-        harness::expect(server.stats().handler_installs_refused.load() == 3,
+        harness::expect(srv.stats().handler_installs_refused.load() == 3,
                         "every refusal is counted");
 
         harness::peer peer;
-        harness::expect(static_cast<bool>(peer.connect(server.port())),
+        harness::expect(static_cast<bool>(peer.connect(srv.port())),
                         "client connected");
         (void)peer.send(frame_type::DATA, "q", 1);
         harness::frame reply;
@@ -319,26 +319,26 @@ int main() {
                         "and the reply is the one the original handler wrote");
         peer.close();
 
-        server.stop();
-        harness::expect(server.set_message_handler(
+        srv.stop();
+        harness::expect(srv.set_message_handler(
                             [&](uint64_t cid, const uint8_t*, size_t) {
-                                (void)server.send_to(cid, "3", 1);
-                            }), "a stopped server accepts a new handler");
-        harness::expect(server.start(), "the restart starts");
+                                (void)srv.send_to(cid, "3", 1);
+                            }), "a stopped srv accepts a new handler");
+        harness::expect(srv.start(), "the restart starts");
         {
             harness::peer again;
-            harness::expect(static_cast<bool>(again.connect(server.port())),
-                            "the restarted server accepts a client");
+            harness::expect(static_cast<bool>(again.connect(srv.port())),
+                            "the restarted srv accepts a client");
             (void)again.send(frame_type::DATA, "q", 1);
             harness::frame answer;
             const harness::status again_st = again.expect_frame(&answer, 2000);
             harness::expect(static_cast<bool>(again_st),
-                            "the restarted server answers", again_st.why);
+                            "the restarted srv answers", again_st.why);
             harness::expect(answer.payload.size() == 1 &&
                                 answer.payload[0] == '3',
                             "the handler installed after stop() is the one running");
         }
-        server.stop();
+        srv.stop();
     }
 
     // ---- G: listener options and the IPv4 peer-string fast path ------------

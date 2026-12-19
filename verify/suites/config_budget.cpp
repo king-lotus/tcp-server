@@ -33,7 +33,7 @@
 
 #include "harness.h"
 
-using tcp_server::multi_reactor_server;
+using tcp_server::server;
 
 namespace {
 
@@ -52,7 +52,7 @@ long rss_kb() {
 }  // namespace
 
 int main() {
-    multi_reactor_server::config cfg;
+    server::config cfg;
     char detail[192];
 
     const size_t frame_ceiling = tcp_server::MAX_FRAME_SIZE;
@@ -96,7 +96,7 @@ int main() {
     // start() clamps max_pending_bytes to wbuf_capacity; the helper must
     // resolve against that same effective ceiling, not the raw field.
     {
-        multi_reactor_server::config clamped = cfg;
+        server::config clamped = cfg;
         clamped.wbuf_capacity = 4096;
         clamped.max_pending_bytes = 262144;
         const size_t clamped_high =
@@ -128,17 +128,17 @@ int main() {
     // diagnostics from those refusals; the assertions are the !start() checks.
     std::printf("  (the next two [error] lines are expected refusals)\n");
     {
-        multi_reactor_server::config bad = cfg;
+        server::config bad = cfg;
         bad.port = 0;
         bad.max_total_buffer_bytes = 1;
-        multi_reactor_server s(bad);
+        server s(bad);
         harness::expect(!s.start(), "a budget below one connection is refused");
     }
     {
-        multi_reactor_server::config bad = cfg;
+        server::config bad = cfg;
         bad.port = 0;
         bad.max_connections_per_ip = -1;
-        multi_reactor_server s(bad);
+        server s(bad);
         harness::expect(!s.start(), "a negative per-IP cap is refused");
     }
 

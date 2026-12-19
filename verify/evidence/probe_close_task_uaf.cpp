@@ -70,7 +70,7 @@ void* __wrap__Znwm(size_t n) {
 }
 
 using tcp_server::frame_type;
-using tcp_server::multi_reactor_server;
+using tcp_server::server;
 
 namespace {
 
@@ -117,7 +117,7 @@ int main() {
     std::printf("R9-1: bad_alloc while the close notification is queued, "
                 "teardown reached from inside drain_input_then_close().\n");
 
-    multi_reactor_server::config cfg;
+    server::config cfg;
     cfg.bind_addr       = "127.0.0.1";
     cfg.port            = 0;
     cfg.num_reactors    = 1;
@@ -125,11 +125,11 @@ int main() {
     cfg.idle_timeout_ms = 60000;
     cfg.close_linger_ms = 5000;
 
-    multi_reactor_server server(cfg);
+    server srv(cfg);
     std::atomic<uint64_t> last_id{0};
     std::atomic<int>      frames{0};
     std::atomic<int>      close_calls{0};
-    server.set_message_handler(
+    srv.set_message_handler(
         [&](uint64_t cid, const uint8_t*, size_t) {
             last_id.store(cid);
             const int n = frames.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -137,24 +137,24 @@ int main() {
                 // Queue the close while the parse budget still has frames to
                 // spend, then arm the injection for the teardown that the
                 // bad frame will reach from inside the drain.
-                server.close_connection(cid);
+                srv.close_connection(cid);
                 g_arm.store(1);
             }
         });
-    server.set_close_handler(
+    srv.set_close_handler(
         [&](uint64_t, const std::string&, const char*) {
             close_calls.fetch_add(1, std::memory_order_relaxed);
         });
 
-    if (!server.start()) {
+    if (!srv.start()) {
         std::printf("[FAIL] start()\n");
         return 1;
     }
 
-    int fd = connect_to(server.port());
+    int fd = connect_to(srv.port());
     if (fd < 0) {
         std::printf("[FAIL] connect()\n");
-        server.stop();
+        srv.stop();
         return 1;
     }
 
@@ -174,26 +174,26 @@ int main() {
     if (!send_all(fd, burst.data(), burst.size())) {
         std::printf("[FAIL] send()\n");
         ::close(fd);
-        server.stop();
+        srv.stop();
         return 1;
     }
 
     // The dropped notification is the proof that the injected allocation
     // failure reached teardown_closed()'s queueing block.
     const bool reached = wait_for(5000, [&] {
-        return server.stats().close_callbacks_dropped.load() >= 1 ||
-               !server.is_running();
+        return srv.stats().close_callbacks_dropped.load() >= 1 ||
+               !srv.is_running();
     });
     const uint64_t dropped =
-        server.stats().close_callbacks_dropped.load(std::memory_order_relaxed);
-    const uint64_t closed = server.stats().closed.load(
+        srv.stats().close_callbacks_dropped.load(std::memory_order_relaxed);
+    const uint64_t closed = srv.stats().closed.load(
         std::memory_order_relaxed);
     std::printf("frames dispatched %d, injected failures %d, closed %llu, "
                 "close_callbacks_dropped %llu, close handler calls %d, "
                 "running %d\n",
                 frames.load(), g_new_failures.load(),
                 (unsigned long long)closed, (unsigned long long)dropped,
-                close_calls.load(), server.is_running() ? 1 : 0);
+                close_calls.load(), srv.is_running() ? 1 : 0);
 
     int failures = 0;
     if (!reached || dropped < 1) {
@@ -201,8 +201,8 @@ int main() {
                     "notification queue\n");
         ++failures;
     }
-    if (!server.is_running()) {
-        std::printf("[FAIL] the server stopped\n");
+    if (!srv.is_running()) {
+        std::printf("[FAIL] the srv stopped\n");
         ++failures;
     }
     if (failures == 0) {
@@ -211,6 +211,6 @@ int main() {
     }
 
     ::close(fd);
-    server.stop();
+    srv.stop();
     return failures == 0 ? 0 : 1;
 }

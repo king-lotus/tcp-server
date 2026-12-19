@@ -39,7 +39,7 @@
 #include "tcp-server-mt.h"
 
 using tcp_server::frame_type;
-using tcp_server::multi_reactor_server;
+using tcp_server::server;
 
 namespace {
 
@@ -134,8 +134,8 @@ void shrink_receive_buffer(harness::peer& peer) {
     setsockopt(peer.fd(), SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
 }
 
-multi_reactor_server::config watermark_config() {
-    multi_reactor_server::config cfg;
+server::config watermark_config() {
+    server::config cfg;
     cfg.bind_addr      = "127.0.0.1";
     cfg.port           = 0;
     cfg.num_reactors   = 1;
@@ -160,19 +160,19 @@ multi_reactor_server::config watermark_config() {
 // fixture owns the server.
 struct test_server {
     std::atomic<uint64_t> id{0};
-    std::atomic<multi_reactor_server*> server{nullptr};
+    std::atomic<server*> srv{nullptr};
     std::vector<uint8_t> chunk = reply_chunk();
     harness::fixture fixture_;
 
-    explicit test_server(const multi_reactor_server::config& cfg)
+    explicit test_server(const server::config& cfg)
         : fixture_(cfg, [this](uint64_t cid, const uint8_t* p, size_t n) {
               id.store(cid);
               if (n == 1 && p[0] == 'R') {
-                  if (auto* s = server.load())
+                  if (auto* s = srv.load())
                       (void)s->send_to(cid, chunk.data(), chunk.size());
               }
           }) {
-        server.store(&fixture_.server());
+        srv.store(&fixture_.server());
     }
 };
 
@@ -323,7 +323,7 @@ int main() {
     // output capacity.
     {
         std::printf("B2. close while paused answers the whole backlog\n");
-        multi_reactor_server::config cfg = watermark_config();
+        server::config cfg = watermark_config();
         cfg.wbuf_capacity     = 512 * 1024;
         cfg.max_pending_bytes = 512 * 1024;
         // Four 64 KiB replies at the throttled drain rate this case
@@ -395,7 +395,7 @@ int main() {
     // ---- C: a partial frame survives the pause -----------------------------
     {
         std::printf("C. frame assembly does not fire while reads are paused\n");
-        multi_reactor_server::config cfg = watermark_config();
+        server::config cfg = watermark_config();
         cfg.frame_assembly_timeout_ms = 100;
         // Two replies are queued before the pause, so the drain's local
         // buffering leaves more than the low mark in wbuf and the pause
@@ -465,7 +465,7 @@ int main() {
     // intervals leaves only the remainder.
     {
         std::printf("C2. a pause adds to the assembly budget, not a fresh one\n");
-        multi_reactor_server::config cfg = watermark_config();
+        server::config cfg = watermark_config();
         constexpr int kAssemblyMs  = 2000;
         constexpr int kNonPausedMs = 1200;
         cfg.frame_assembly_timeout_ms = kAssemblyMs;
@@ -621,7 +621,7 @@ int main() {
     // ---- E: idle reclaim while paused --------------------------------------
     {
         std::printf("E. paused idle: still reclaimed, but not while draining\n");
-        multi_reactor_server::config cfg = watermark_config();
+        server::config cfg = watermark_config();
         cfg.idle_timeout_ms = 500;
         cfg.close_linger_ms = 300;
 
