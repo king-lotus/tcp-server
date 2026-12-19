@@ -54,7 +54,7 @@
 // Build (Linux only), one line, so nothing here can be copied wrong:
 //   g++ -std=c++17 -Wall -Wextra -pthread verify/suites/fault_injection.cpp -o fault_injection
 //
-// No -D any more. The switches used to live behind INDUSTRIAL_TCP_TESTING,
+// No -D any more. The switches used to live behind TCP_SERVER_TCP_TESTING,
 // which made the class definition depend on a build flag -- an ODR hazard, and
 // the reason they became unconditional members. They are now private members
 // reachable only through tcp_server::test_access (verify/support/harness.h), so there

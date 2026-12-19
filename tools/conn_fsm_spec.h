@@ -18,7 +18,7 @@
 // generated region of the header exists. A different header can be named with
 // -DCONN_FSM_HEADER.
 #ifndef CONN_FSM_HEADER
-#define INDUSTRIAL_CONN_FSM_VOCABULARY_ONLY
+#define TCP_SERVER_CONN_FSM_VOCABULARY_ONLY
 #define CONN_FSM_HEADER "../include/tcp-server-mt.h"
 #endif
 #include CONN_FSM_HEADER

@@ -1312,7 +1312,7 @@ struct close_step {
     read_resume  resume;
 };
 
-#ifdef INDUSTRIAL_CONN_FSM_VOCABULARY_ONLY
+#ifdef TCP_SERVER_CONN_FSM_VOCABULARY_ONLY
 // Defined only by tools/: the generator needs the vocabulary above (the enums
 // and the small structs the table is stated in) to build, and it must be able
 // to build before the generated region below exists -- it is what writes it.
@@ -8499,7 +8499,7 @@ inline send_result multi_reactor_server::send_to(uint64_t conn_id,
     // submission/connection locks, the task queue and its eventfd wakeup, and
     // the queued path's frame copy. It does not race stop(): this thread is the
     // reactor stop() has to join.
-#ifndef INDUSTRIAL_TCP_NO_SEND_FASTPATH
+#ifndef TCP_SERVER_TCP_NO_SEND_FASTPATH
     if (sub_reactor* local = sub_reactor::current()) {
         send_result fast = send_result::ok;
         if (local->try_send_local(this, conn_id, data, len, &fast)) return fast;
@@ -8648,4 +8648,4 @@ inline std::vector<uint64_t> multi_reactor_server::conn_ids() const {
 }
 
 }  // namespace tcp_server
-#endif  // INDUSTRIAL_CONN_FSM_VOCABULARY_ONLY
+#endif  // TCP_SERVER_CONN_FSM_VOCABULARY_ONLY
