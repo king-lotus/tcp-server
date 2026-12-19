@@ -79,8 +79,8 @@ static void test_lost_wakeup() {
     srv s(c);
     CHECK(s.start());
     int fd = dial(s.port());
-    for (int i = 0; i < 400 && s.connection_count() == 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    const auto ids = s.connection_ids(); CHECK(ids.size() == 1);
+    for (int i = 0; i < 400 && s.conn_count() == 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    const auto ids = s.conn_ids(); CHECK(ids.size() == 1);
     const uint64_t id = ids.at(0);
     std::atomic<bool> go{true}; std::atomic<long> sent{0};
     std::vector<std::thread> prod;

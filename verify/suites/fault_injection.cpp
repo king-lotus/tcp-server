@@ -463,7 +463,7 @@ int main() {
         harness::expect(f.stats().close_requests_dropped.load() >
                             dropped_before,
                         "the refusal is counted");
-        harness::expect(f.server().connection_ids().size() == 1,
+        harness::expect(f.server().conn_ids().size() == 1,
                         "the refused request did not close inline");
 
         harness::expect(static_cast<bool>(
@@ -473,7 +473,7 @@ int main() {
         harness::expect(wait_for(2000, [&] { return closed.load() >= 1; }),
                         "the close reached the callback");
         harness::expect(wait_for(2000, [&] {
-                            return f.server().connection_count() == 0;
+                            return f.server().conn_count() == 0;
                         }),
                         "the connection is gone");
     }
@@ -776,7 +776,7 @@ int main() {
                             "per-reactor bytes_recv sums to the aggregate");
             harness::expect(bsent == st.bytes_sent.load(),
                             "per-reactor bytes_sent sums to the aggregate");
-            harness::expect(conns == server.connection_count(),
+            harness::expect(conns == server.conn_count(),
                             "per-reactor connections sum to the count");
             harness::expect(progress,
                             "reactors publish a progress timestamp");
@@ -793,7 +793,7 @@ int main() {
                 recv += r.frames_recv;
                 conns += r.connections;
             }
-            harness::expect(conns == 0 && server.connection_count() == 0,
+            harness::expect(conns == 0 && server.conn_count() == 0,
                             "connections are zero after stop");
             harness::expect(recv == server.stats().frames_recv.load(),
                             "traffic counters remain cumulative across stop");
@@ -982,7 +982,7 @@ int main() {
                                 "the shrunken sums still match bytes_recv");
                 harness::expect(bsent == st.bytes_sent.load(),
                                 "the shrunken sums still match bytes_sent");
-                harness::expect(conns == shrinking.connection_count(),
+                harness::expect(conns == shrinking.conn_count(),
                                 "the shrunken sums still match connections");
             }
             harness::expect(within(3000, "stop()",

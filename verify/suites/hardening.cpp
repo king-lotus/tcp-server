@@ -90,7 +90,7 @@ int main() {
                     harness::expect(false, "echo arrived");
                     break;
                 }
-                const std::vector<uint64_t> ids = f.server().connection_ids();
+                const std::vector<uint64_t> ids = f.server().conn_ids();
                 if (ids.size() == 1) {
                     if (!seen.empty() && ids[0] <= seen.back())
                         ids_increasing = false;
@@ -98,7 +98,7 @@ int main() {
                 }
                 p.close();
                 if (!wait_for(2000, [&] {
-                        return f.server().connection_count() == 0;
+                        return f.server().conn_count() == 0;
                     })) {
                     harness::expect(false, "connection closed before the next round");
                     break;
@@ -181,7 +181,7 @@ int main() {
             (void)b.connect(f.port());
             (void)c.connect(f.port());
             harness::expect(wait_for(3000, [&] {
-                                return f.server().connection_count() == 2;
+                                return f.server().conn_count() == 2;
                             }), "two connections fit the budget");
             harness::expect(wait_for(3000, [&] {
                                 return f.stats().buffer_budget_rejections.load() >= 1;
@@ -199,7 +199,7 @@ int main() {
             harness::expect(static_cast<bool>(d.connect(f.port())),
                             "the freed slot admits a new connection");
             harness::expect(wait_for(2000, [&] {
-                                return f.server().connection_count() == 2;
+                                return f.server().conn_count() == 2;
                             }), "the new connection is live");
         }
     }
@@ -224,13 +224,13 @@ int main() {
             harness::peer a, b;
             (void)a.connect(f.port());
             harness::expect(wait_for(2000, [&] {
-                                return f.server().connection_count() == 1;
+                                return f.server().conn_count() == 1;
                             }), "the first connection is admitted");
             (void)b.connect(f.port());
             harness::expect(wait_for(3000, [&] {
                                 return f.stats().ip_rejections.load() >= 1;
                             }), "the second connection from the same IP is refused");
-            harness::expect(f.server().connection_count() == 1,
+            harness::expect(f.server().conn_count() == 1,
                             "only one connection from the address is live");
             b.close();
 
@@ -242,7 +242,7 @@ int main() {
             harness::peer c;
             (void)c.connect(f.port());
             harness::expect(wait_for(2000, [&] {
-                                return f.server().connection_count() == 1;
+                                return f.server().conn_count() == 1;
                             }), "the slot is available again");
         }
     }

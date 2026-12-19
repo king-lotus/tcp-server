@@ -17,7 +17,7 @@
 //   C. A protocol violation (bad magic) is still an explicit abort -> RST, so the
 //      peer cannot mistake a truncated stream for a complete one.
 //   D. Every connection ends up accounted for: accepted == closed when idle, and
-//      the reservation for dropped output does not leak into connection_count.
+//      the reservation for dropped output does not leak into conn_count.
 //   E. A peer that half-closes (request, then shutdown(SHUT_WR)) is still owed
 //      the answer: every reply the handler queued must reach it, ahead of the
 //      FIN. And while that answer drains, the reactor must not busy-poll --
@@ -218,7 +218,7 @@ void dump_stats(multi_reactor_server& server, const char* phase) {
                 "perr=%llu qdrop=%llu ctl=%llu rfail=%llu tasks=%llu depth=%llu "
                 "frecv=%llu fsent=%llu eof=%llu\n",
                 phase,
-                server.connection_count(), (int)server.is_running(),
+                server.conn_count(), (int)server.is_running(),
                 (unsigned long long)st.accepted.load(),
                 (unsigned long long)st.rejected.load(),
                 (unsigned long long)st.closed.load(),
@@ -505,7 +505,7 @@ int main() {
                                payload.data(), payload.size()) == 0,
                    "reply payload intact");
         }
-        expect(wait_for(2000, [&] { return server.connection_count() == size_t(0); }),
+        expect(wait_for(2000, [&] { return server.conn_count() == size_t(0); }),
                "connection torn down after the FIN exchange");
         expect(server.stats().aborted.load() == aborted_before,
                "the peer's FIN after our own is an orderly close, not an abort");
@@ -559,7 +559,7 @@ int main() {
             expect(static_cast<bool>(st) && end == harness::close_kind::fin,
                    "the handler-requested close ended with FIN");
             expect(wait_for(2000, [&] {
-                       return closing.server().connection_count() == 0;
+                       return closing.server().conn_count() == 0;
                    }), "the closed connection was reclaimed");
             expect(closing.stats().aborted.load() == 0,
                    "the handler-requested close did not abort");
@@ -579,9 +579,9 @@ int main() {
             expect(static_cast<bool>(peer.connect(repeated.port())),
                    "client connected");
             expect(wait_for(2000, [&] {
-                       return repeated.server().connection_count() == 1;
+                       return repeated.server().conn_count() == 1;
                    }), "connection registered before close");
-            const auto ids = repeated.server().connection_ids();
+            const auto ids = repeated.server().conn_ids();
             const uint64_t id = ids.empty() ? 0 : ids[0];
             const std::string payload = "ANSWER-REPEAT";
             expect(ids.size() == 1, "exactly one connection id");
@@ -610,7 +610,7 @@ int main() {
                        "reply payload intact");
             }
             expect(wait_for(2000, [&] {
-                       return repeated.server().connection_count() == 0;
+                       return repeated.server().conn_count() == 0;
                    }), "connection torn down after repeated close");
         }
     }
@@ -648,9 +648,9 @@ int main() {
             expect(static_cast<bool>(peer.connect(eof_fix.port())),
                    "client connected");
             expect(wait_for(2000, [&] {
-                       return eof_fix.server().connection_count() == 1;
+                       return eof_fix.server().conn_count() == 1;
                    }), "connection registered");
-            const auto ids = eof_fix.server().connection_ids();
+            const auto ids = eof_fix.server().conn_ids();
             const uint64_t id = ids.empty() ? 0 : ids[0];
             const std::string payload = "PEER-EOF-REPLY";
             expect(!!peer.send(frame_type::DATA, payload.data(),
@@ -672,7 +672,7 @@ int main() {
                        industrial::FRAME_HEADER_SIZE + payload.size(),
                    "queued reply survived the peer FIN");
             expect(wait_for(500, [&] {
-                       return eof_fix.server().connection_count() == 0;
+                       return eof_fix.server().conn_count() == 0;
                    }), "connection released before close_linger");
             expect(eof_fix.stats().aborted.load() == 0,
                    "peer-EOF park did not abort");
@@ -750,13 +750,13 @@ int main() {
         // hand back a stale connection left behind by an earlier case, and each
         // assertion then passed against the wrong socket while the one under test
         // was quietly never closed.
-        const auto preexisting = server.connection_ids();
+        const auto preexisting = server.conn_ids();
         harness::peer peer;
         expect(static_cast<bool>(peer.connect(port)), "client connected");
         const int fd = peer.fd();
         uint64_t id = 0;
         expect(wait_for(2000, [&] {
-                   for (uint64_t seen : server.connection_ids()) {
+                   for (uint64_t seen : server.conn_ids()) {
                        bool stale = false;
                        for (uint64_t old : preexisting) if (old == seen) stale = true;
                        if (!stale) { id = seen; return true; }
@@ -889,7 +889,7 @@ int main() {
     {
         std::printf("F. 20 rounds of close racing the reply\n");
         dump_stats(server, "F.begin");
-        const auto preexisting = server.connection_ids();
+        const auto preexisting = server.conn_ids();
         const int rounds = 20;
         // Two requests of three bytes, answered by an echo: exactly these bytes
         // every round, or an answer was produced and then refused.
@@ -916,7 +916,7 @@ int main() {
                     sent_at + 2 * (industrial::FRAME_HEADER_SIZE + 3)) break;
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
-            for (uint64_t id : server.connection_ids()) {
+            for (uint64_t id : server.conn_ids()) {
                 bool stale = false;
                 for (uint64_t old : preexisting) if (old == id) stale = true;
                 if (!stale) server.close_connection(id);
@@ -952,7 +952,7 @@ int main() {
     {
         std::printf("F2. 20 rounds of close racing the peer's FIN\n");
         dump_stats(server, "F2.begin");
-        const auto preexisting = server.connection_ids();
+        const auto preexisting = server.conn_ids();
         const int rounds = 20;
         const size_t want_round = 2 * (industrial::FRAME_HEADER_SIZE + 3);
         int lost = 0;
@@ -970,7 +970,7 @@ int main() {
             // round serves them and defers the park with the replies queued.
             uint64_t id = 0;
             wait_for(2000, [&] {
-                for (uint64_t seen : server.connection_ids()) {
+                for (uint64_t seen : server.conn_ids()) {
                     bool stale = false;
                     for (uint64_t old : preexisting) if (old == seen) stale = true;
                     if (!stale) { id = seen; return true; }
@@ -1110,7 +1110,7 @@ int main() {
                 peer.close();
                 stopper.join();
                 expect(drained, "stop_gracefully drained every connection");
-                expect(hfix.server().connection_count() == 0,
+                expect(hfix.server().conn_count() == 0,
                        "no connections left after the drain");
             }
         }
@@ -1150,7 +1150,7 @@ int main() {
                 // answers the server's FIN, keeping the close parked.
                 (void)peer.send(frame_type::DATA, "x", 1);
                 expect(wait_for(2000, [&] {
-                           return !ifix.server().connection_ids().empty();
+                           return !ifix.server().conn_ids().empty();
                        }), "flood-test connection registered");
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
 

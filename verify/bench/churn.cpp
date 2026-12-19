@@ -70,7 +70,7 @@ void reset_and_close(int fd) {
 }
 
 void wait_for(multi_reactor_server& server, size_t want) {
-    for (int i = 0; i < 4000 && server.connection_count() != want; ++i) {
+    for (int i = 0; i < 4000 && server.conn_count() != want; ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
 }
@@ -105,7 +105,7 @@ int main(int argc, char** argv) {
             fds.push_back(fd);
         }
         wait_for(server, fds.size());
-        const bool all_connected = server.connection_count() == fds.size();
+        const bool all_connected = server.conn_count() == fds.size();
 
         for (int fd : fds) reset_and_close(fd);
         wait_for(server, 0);

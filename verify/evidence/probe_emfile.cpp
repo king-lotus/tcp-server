@@ -241,7 +241,7 @@ int main(int argc, char** argv) {
                 (unsigned long long)st.accept_errors.load(),
                 (unsigned long long)st.fd_exhausted_drops.load(),
                 (unsigned long long)st.fd_exhausted_system.load(),
-                server.connection_count());
+                server.conn_count());
 
     int status = 0;
     ::waitpid(child, &status, 0);

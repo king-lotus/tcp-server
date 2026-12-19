@@ -147,7 +147,7 @@ int main() {
     // Each of these is therefore a cross-reactor submission, one per
     // connection, and a queue that silently drops them shows up as a
     // connection that never closes rather than as a crash.
-    const std::vector<uint64_t> ids = server.server().connection_ids();
+    const std::vector<uint64_t> ids = server.server().conn_ids();
     harness::expect(static_cast<int>(ids.size()) == k_connections,
                     "the registry holds every connection");
     int accepted = 0;
@@ -159,7 +159,7 @@ int main() {
     // Our end has to go too, or each close waits out close_linger_ms.
     for (auto& p : peers) p.close();
 
-    harness::expect(wait_for(5000, [&] { return server.server().connection_count() == 0; }),
+    harness::expect(wait_for(5000, [&] { return server.server().conn_count() == 0; }),
                     "every connection closed");
     wait_for(2000, [&] { return close_callbacks.load() == k_connections; });
 
@@ -175,7 +175,7 @@ int main() {
 
     server.stop();
     harness::expect(server.port() == 0, "a stopped server reports no port");
-    harness::expect(server.server().connection_count() == 0,
+    harness::expect(server.server().conn_count() == 0,
                     "a stopped server reports no connections");
 
     // A burst larger than the old 64-socket accept bound and larger than a
@@ -230,7 +230,7 @@ int main() {
                                 "burst connections still span reactors");
                 for (auto& p : burst_peers) p.close();
                 harness::expect(wait_for(5000, [&] {
-                                    return burst.server().connection_count() ==
+                                    return burst.server().conn_count() ==
                                            0;
                                 }), "every burst connection closed");
                 const server_stats& bs = burst.stats();

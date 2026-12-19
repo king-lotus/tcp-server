@@ -199,7 +199,7 @@ int main() {
                             return ts.fixture_.stats().read_pauses.load() >= 1;
                         }), "read side paused at the high watermark");
         std::this_thread::sleep_for(std::chrono::milliseconds(300));
-        harness::expect(ts.fixture_.server().connection_count() == 1,
+        harness::expect(ts.fixture_.server().conn_count() == 1,
                         "the slow reader is still connected");
         harness::expect(ts.fixture_.stats().aborted.load() == 0,
                         "no RST was sent");
@@ -265,7 +265,7 @@ int main() {
                                 return ts.fixture_.stats().read_pauses.load() >= 1;
                             }), "read side paused");
             std::this_thread::sleep_for(std::chrono::milliseconds(200));
-            harness::expect(ts.fixture_.server().connection_count() == 1,
+            harness::expect(ts.fixture_.server().conn_count() == 1,
                             "the connection stayed open");
             harness::expect(ts.fixture_.stats().aborted.load() == 0,
                             "no reset");
@@ -293,9 +293,9 @@ int main() {
             harness::expect(wait_for(3000, [&] {
                                 return ts.fixture_.stats().read_pauses.load() >= 1;
                             }), "paused before the close");
-            const uint64_t id = ts.fixture_.server().connection_ids().empty()
+            const uint64_t id = ts.fixture_.server().conn_ids().empty()
                                     ? 0
-                                    : ts.fixture_.server().connection_ids()[0];
+                                    : ts.fixture_.server().conn_ids()[0];
             harness::expect(id != 0, "connection id observed");
             if (id != 0) (void)ts.fixture_.server().close_connection(id);
 
@@ -360,7 +360,7 @@ int main() {
             harness::expect(served_before < kBacklog,
                             "the pause left a backlog for the close to serve");
 
-            const auto ids = ts.fixture_.server().connection_ids();
+            const auto ids = ts.fixture_.server().conn_ids();
             const uint64_t id = ids.empty() ? 0 : ids.front();
             harness::expect(id != 0, "connection id observed");
             if (id != 0) (void)ts.fixture_.server().close_connection(id);
@@ -427,7 +427,7 @@ int main() {
                             }), "paused with a partial frame buffered");
 
             std::this_thread::sleep_for(std::chrono::milliseconds(400));
-            harness::expect(ts.fixture_.server().connection_count() == 1,
+            harness::expect(ts.fixture_.server().conn_count() == 1,
                             "the paused partial frame was not aborted");
             harness::expect(
                 ts.fixture_.stats().frame_assembly_timeouts.load() == 0,
@@ -521,9 +521,9 @@ int main() {
             // Queue four replies, then complete the header (declares one
             // payload byte that is never sent). The read now finds output
             // above the high mark and parks the read side a second time.
-            const uint64_t id = ts.fixture_.server().connection_ids().empty()
+            const uint64_t id = ts.fixture_.server().conn_ids().empty()
                                     ? 0
-                                    : ts.fixture_.server().connection_ids()[0];
+                                    : ts.fixture_.server().conn_ids()[0];
             std::vector<uint8_t> chunk = reply_chunk();
             bool queued = id != 0;
             for (int i = 0; i < 4; ++i)
@@ -544,7 +544,7 @@ int main() {
             harness::expect(
                 ts.fixture_.stats().frame_assembly_timeouts.load() == 0,
                 "no assembly timeout during the second pause");
-            harness::expect(ts.fixture_.server().connection_count() == 1,
+            harness::expect(ts.fixture_.server().conn_count() == 1,
                             "the connection survived both pauses");
 
             // Drain the four replies. The resume leaves only the remainder of
@@ -574,7 +574,7 @@ int main() {
             harness::expect(waited < kAssemblyMs * 3 / 4,
                             "the non-paused time was charged, not discarded");
             harness::expect(wait_for(2000, [&] {
-                                return ts.fixture_.server().connection_count() == 0;
+                                return ts.fixture_.server().conn_count() == 0;
                             }), "the timed-out connection was closed");
         }
     }
@@ -639,7 +639,7 @@ int main() {
                                     return ts.fixture_.stats().read_pauses.load() >= 1;
                                 }), "paused before the idle window");
                 harness::expect(wait_for(3000, [&] {
-                                    return ts.fixture_.server().connection_count() == 0;
+                                    return ts.fixture_.server().conn_count() == 0;
                                 }), "a paused peer that never drains is reclaimed");
                 harness::expect(ts.fixture_.stats().idle_timeouts.load() >= 1,
                                 "idle_timeouts counted it");
@@ -668,7 +668,7 @@ int main() {
                     std::this_thread::sleep_for(
                         std::chrono::milliseconds(50));
                 }
-                harness::expect(ts.fixture_.server().connection_count() == 1,
+                harness::expect(ts.fixture_.server().conn_count() == 1,
                                 "a paused peer that keeps draining is not idle-killed");
                 harness::expect(ts.fixture_.stats().aborted.load() == 0,
                                 "the slow drain stayed graceful");

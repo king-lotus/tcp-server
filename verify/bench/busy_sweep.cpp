@@ -145,7 +145,7 @@ int main(int argc, char** argv) {
         }
         idle_fds.push_back(fd);
     }
-    for (int i = 0; i < 2000 && s.connection_count() < idle_fds.size(); ++i)
+    for (int i = 0; i < 2000 && s.conn_count() < idle_fds.size(); ++i)
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
 
     std::atomic<bool> stop{false};

@@ -175,7 +175,7 @@ static void run_batch(int M, int rounds) {
     if (!s.start()) { std::puts("start failed"); return; }
     std::vector<int> fds;
     for (int i = 0; i < M; ++i) fds.push_back(dial(s.port(), true));
-    for (int i = 0; i < 2000 && s.connection_count() < static_cast<size_t>(M); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    for (int i = 0; i < 2000 && s.conn_count() < static_cast<size_t>(M); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     const auto req = request_frame();
     std::vector<uint8_t> buf(1 << 16);
     std::vector<int> got(M);
@@ -219,7 +219,7 @@ static void run_paced(int idle, double secs, bool paced) {
     std::vector<int> idle_fds;
     for (int i = 0; i < idle; ++i) { const int fd = dial(s.port(), true); if (fd < 0) break; idle_fds.push_back(fd); }
     const int act = dial(s.port(), false);
-    for (int i = 0; i < 5000 && s.connection_count() < idle_fds.size() + 1; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    for (int i = 0; i < 5000 && s.conn_count() < idle_fds.size() + 1; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     const auto req = request_frame();
     std::vector<uint8_t> buf(256);
     auto rtt_once = [&]() -> double {
@@ -263,7 +263,7 @@ static int run_check() {
     s.set_message_handler([&](uint64_t id, const uint8_t* p, size_t n) { s.send_to(id, p, n); });
     if (!s.start()) { std::puts("start failed"); return 2; }
     const int act = dial(s.port(), false);
-    for (int i = 0; i < 2000 && s.connection_count() < 1; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    for (int i = 0; i < 2000 && s.conn_count() < 1; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     const auto req = request_frame(); std::vector<uint8_t> buf(256);
     auto once = [&] { ::send(act, req.data(), req.size(), MSG_NOSIGNAL); size_t g = 0; while (g < req.size()) { const ssize_t k = ::recv(act, buf.data(), buf.size(), 0); if (k <= 0) return; g += static_cast<size_t>(k); } };
     for (int i = 0; i < 200; ++i) once();
@@ -282,7 +282,7 @@ static int run_check() {
     if (!s2.start()) { std::puts("start failed"); return 2; }
     const int M = 48; std::vector<int> fds;
     for (int i = 0; i < M; ++i) fds.push_back(dial(s2.port(), false));
-    for (int i = 0; i < 2000 && s2.connection_count() < size_t(M); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    for (int i = 0; i < 2000 && s2.conn_count() < size_t(M); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     auto round = [&] { for (int i = 0; i < M; ++i) ::send(fds[i], req.data(), req.size(), MSG_NOSIGNAL);
                        for (int i = 0; i < M; ++i) { size_t g = 0; while (g < req.size()) { const ssize_t k = ::recv(fds[i], buf.data(), buf.size(), 0); if (k <= 0) return; g += static_cast<size_t>(k); } } };
     for (int i = 0; i < 20; ++i) round();

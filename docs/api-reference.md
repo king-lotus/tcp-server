@@ -373,8 +373,8 @@ returns `not_connected` or `closed`.
 
 ```cpp
 uint16_t port() const noexcept;
-size_t connection_count() const noexcept;
-std::vector<uint64_t> connection_ids() const;
+size_t conn_count() const noexcept;
+std::vector<uint64_t> conn_ids() const;
 const server_stats& stats() const noexcept;
 std::vector<reactor_stats_view> reactor_stats() const;
 bool is_running() const noexcept;
@@ -415,8 +415,8 @@ call can throw `bad_alloc`.
 `port()` is the port actually bound: it equals `config::port` unless that was
 `0`. It returns `0` before `start()` has bound and after `stop()` has closed.
 
-`connection_count()` and `connection_ids()` take each shard's lock in turn and
-are O(shards) plus the result size; `connection_ids()` and `reactor_stats()`
+`conn_count()` and `conn_ids()` take each shard's lock in turn and
+are O(shards) plus the result size; `conn_ids()` and `reactor_stats()`
 allocate. None of them is meant for a hot path.
 
 `is_running()` is true only when the lifecycle reached running **and** no fatal

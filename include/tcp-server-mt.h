@@ -634,12 +634,12 @@ class buffer_pool {
         release_all_locked();
         // 64-byte stride keeps adjacent connections off each other's cache
         // lines; a buffer larger than the target gets one slot per chunk.
-        const size_t max_slot = static_cast<size_t>(-1) - (kSlotAlign - 1);
+        const size_t max_slot = static_cast<size_t>(-1) - (k_slot_align - 1);
         slot_stride_ = cap > max_slot
             ? cap
-            : (cap + kSlotAlign - 1) & ~(kSlotAlign - 1);
-        if (slot_stride_ == 0) slot_stride_ = kSlotAlign;
-        size_t slots = kChunkTarget / slot_stride_;
+            : (cap + k_slot_align - 1) & ~(k_slot_align - 1);
+        if (slot_stride_ == 0) slot_stride_ = k_slot_align;
+        size_t slots = k_chunk_target / slot_stride_;
         if (slots == 0) slots = 1;
         if (slots > UINT32_MAX) slots = UINT32_MAX;
         slots_per_chunk_ = slots;
@@ -699,8 +699,8 @@ class buffer_pool {
     }
 
  private:
-    static constexpr size_t kSlotAlign = 64;
-    static constexpr size_t kChunkTarget = 1u << 20;
+    static constexpr size_t k_slot_align = 64;
+    static constexpr size_t k_chunk_target = 1u << 20;
 
     struct slab_chunk {
         uint8_t*    base = nullptr;
@@ -731,7 +731,7 @@ class buffer_pool {
     void add_chunk_locked() {
         const uint32_t slots = static_cast<uint32_t>(slots_per_chunk_);
         uint8_t* base = static_cast<uint8_t*>(
-            std::aligned_alloc(kSlotAlign, chunk_bytes_));
+            std::aligned_alloc(k_slot_align, chunk_bytes_));
         if (!base) throw std::bad_alloc();
         std::unique_ptr<uint32_t[]> free_idx;
         std::unique_ptr<slab_chunk> ch;
@@ -777,10 +777,10 @@ class buffer_pool {
     slab_chunk*                      partial_ = nullptr;
     std::atomic<size_t>              free_count_{0};
     size_t                           keep_ = 1;
-    size_t                           slot_stride_ = kSlotAlign;
+    size_t                           slot_stride_ = k_slot_align;
     size_t                           slots_per_chunk_ =
-        kChunkTarget / kSlotAlign;
-    size_t                           chunk_bytes_ = kChunkTarget;
+        k_chunk_target / k_slot_align;
+    size_t                           chunk_bytes_ = k_chunk_target;
 };
 
 // ==================== Latency histograms (opt-in) ====================
@@ -788,7 +788,7 @@ class buffer_pool {
 // add; there is no allocation and no floating point on the hot path.
 class latency_histogram {
  public:
-    static constexpr size_t kBuckets = 12;
+    static constexpr size_t k_buckets = 12;
 
     // 0 -> bucket 0, 1 -> bucket 1, [2^(b-1), 2^b) -> bucket b for b=2..10,
     // and >= 1024 us -> bucket 11.
@@ -796,7 +796,7 @@ class latency_histogram {
         size_t b = 0;
         if (us > 0) {
             b = 1;
-            while (b < kBuckets - 1 && us >= (uint64_t{1} << b)) {
+            while (b < k_buckets - 1 && us >= (uint64_t{1} << b)) {
                 ++b;
             }
         }
@@ -809,19 +809,19 @@ class latency_histogram {
     }
 
     uint64_t bucket(size_t i) const noexcept {
-        if (i >= kBuckets) return 0;
+        if (i >= k_buckets) return 0;
         return buckets_[i].load(std::memory_order_relaxed);
     }
 
     void reset() noexcept {
-        for (size_t i = 0; i < kBuckets; ++i) {
+        for (size_t i = 0; i < k_buckets; ++i) {
             buckets_[i].store(0, std::memory_order_relaxed);
         }
         samples_.store(0, std::memory_order_relaxed);
     }
 
  private:
-    std::array<std::atomic<uint64_t>, kBuckets> buckets_{};
+    std::array<std::atomic<uint64_t>, k_buckets> buckets_{};
     std::atomic<uint64_t> samples_{0};
 };
 
@@ -879,7 +879,7 @@ class latency_sample {
 // ==================== Statistics ====================
 struct server_stats {
     // Connections fully registered with a reactor: in both maps, counted by
-    // connection_count(), sendable. Counted only after registration succeeds,
+    // conn_count(), sendable. Counted only after registration succeeds,
     // so accepted minus closed is the live set.
     std::atomic<uint64_t> accepted{0};
     // Sockets turned away. Wider than "the admission ceiling was reached": an
@@ -4573,14 +4573,14 @@ class multi_reactor_server {
     // cancel an accepted task -- only its later send_to fails.
     bool offload(uint64_t conn_id, std::function<void()> fn) noexcept;
 
-    size_t connection_count() const noexcept;
+    size_t conn_count() const noexcept;
     // Snapshot of every live connection id. It allocates once per shard, so
     // bad_alloc reaches the caller (reactor_stats() also allocates its result
     // vector and can throw for the same reason). stop_gracefully() calls it
     // from a noexcept function on a 10ms loop, and catches the exception there
     // so a bad_alloc falls through to stop() and a returned false rather than
     // terminating the process.
-    std::vector<uint64_t> connection_ids() const;
+    std::vector<uint64_t> conn_ids() const;
 
     // Where the listening socket actually is. Equals config::port unless that
     // was 0, in which case this is the ephemeral port the kernel chose -- the
@@ -5356,7 +5356,7 @@ inline void sub_reactor::handle_task(new_conn_task& t) noexcept {
         // Nothing after this line may count rejected. Every earlier failure
         // returns while the socket is still unregistered or rolls back
         // through discard_rejected_conn(); from here the connection is in both
-        // maps, owns its epoll registration, answers connection_count(), can
+        // maps, owns its epoll registration, answers conn_count(), can
         // be sent to, and will be counted in closed when it goes. So if the
         // state callback throws now, incrementing rejected too would make
         // the two counters contradict each other about one live connection
@@ -6862,14 +6862,14 @@ inline void sub_reactor::do_tick_impl() {
     ctx.linger        = server_->close_linger_ms();
     ctx.frame_timeout = server_->cfg_.resolved_frame_assembly_timeout_ms();
     ctx.low_watermark = server_->cfg_.resolved_read_low_watermark();
-    using connection_ptr = std::shared_ptr<connection>;
-    std::vector<connection_ptr> wanted;     // close_wanted refused queue
-    std::vector<connection_ptr> resumable;  // paused, backlog below low
-    std::vector<connection_ptr> idle;       // graceful: may still owe bytes
-    std::vector<connection_ptr> expired;    // past its deadline: forced
-    std::vector<connection_ptr> stalled;    // frame never completed
+    using conn_ptr = std::shared_ptr<connection>;
+    std::vector<conn_ptr> wanted;     // close_wanted refused queue
+    std::vector<conn_ptr> resumable;  // paused, backlog below low
+    std::vector<conn_ptr> idle;       // graceful: may still owe bytes
+    std::vector<conn_ptr> expired;    // past its deadline: forced
+    std::vector<conn_ptr> stalled;    // frame never completed
     size_t visited = 0;
-    sweep_.advance(now, [&](const connection_ptr& cp)
+    sweep_.advance(now, [&](const conn_ptr& cp)
         __attribute__((always_inline)) {
         ++visited;
         connection* c = cp.get();
@@ -7651,7 +7651,7 @@ inline bool multi_reactor_server::stop_gracefully(int timeout_ms) noexcept {
     while (now_ms() < deadline) {
         std::vector<uint64_t> ids;
         try {
-            ids = connection_ids();
+            ids = conn_ids();
         } catch (...) {
             break;  // Could not snapshot; fall through to stop() below.
         }
@@ -7673,7 +7673,7 @@ inline bool multi_reactor_server::stop_gracefully(int timeout_ms) noexcept {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
 
-    const bool drained = connection_count() == 0 &&
+    const bool drained = conn_count() == 0 &&
                          admitted_.load(std::memory_order_acquire) == 0;
     stop();
     return drained;
@@ -8628,7 +8628,7 @@ inline uint16_t multi_reactor_server::port() const noexcept {
     return bound_port_.load(std::memory_order_acquire);
 }
 
-inline size_t multi_reactor_server::connection_count() const noexcept {
+inline size_t multi_reactor_server::conn_count() const noexcept {
     size_t n = 0;
     for (const auto& shard : conn_shards_) {
         std::shared_lock<std::shared_mutex> lk(shard.mutex);
@@ -8637,7 +8637,7 @@ inline size_t multi_reactor_server::connection_count() const noexcept {
     return n;
 }
 
-inline std::vector<uint64_t> multi_reactor_server::connection_ids() const {
+inline std::vector<uint64_t> multi_reactor_server::conn_ids() const {
     std::vector<uint64_t> out;
     for (const auto& shard : conn_shards_) {
         std::shared_lock<std::shared_mutex> lk(shard.mutex);

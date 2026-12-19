@@ -212,7 +212,7 @@ int main() {
     const bool paused = wait_for(3000, [&] {
         return server.stats().read_pauses.load() >= 1;
     });
-    const auto ids = server.connection_ids();
+    const auto ids = server.conn_ids();
     const uint64_t id = ids.empty() ? 0 : ids.front();
     std::printf("paused=%d id=%llu frames_recv=%llu\n", paused ? 1 : 0,
                 static_cast<unsigned long long>(id),

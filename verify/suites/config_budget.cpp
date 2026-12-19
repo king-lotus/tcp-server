@@ -236,7 +236,7 @@ int main() {
         if (!p.connect(server.port())) break;
         peers.push_back(std::move(p));
     }
-    for (int i = 0; i < 200 && server.server().connection_count() < peers.size(); ++i) {
+    for (int i = 0; i < 200 && server.server().conn_count() < peers.size(); ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(200));

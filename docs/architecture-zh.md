@@ -29,7 +29,7 @@ industrial::multi_reactor_server server(cfg);
 
 ```
 应用线程（任意多个）
-    send_to(id, ...) / close_connection(id) / connection_ids() / stats()
+    send_to(id, ...) / close_connection(id) / conn_ids() / stats()
               │
               │ 查 shared_ptr<connection>，再把任务投递到连接所属 reactor
               ▼
@@ -61,7 +61,7 @@ industrial::multi_reactor_server server(cfg);
   `std::thread::hardware_concurrency()`，上限 `config::k_max_reactors = 64`。
 - **连接归属固定**：一条连接从注册到销毁只属于一个 reactor。`connection` 的非原子字段
   只由该 reactor 线程读写；应用线程只通过 `send_to` / `close_connection` 触碰
-  原子字段，或通过 `connection_ids()` / `stats()` 读全局快照。
+  原子字段，或通过 `conn_ids()` / `stats()` 读全局快照。
 - **任务队列 + eventfd**：跨线程提交不是直接操作连接，而是把任务放进目标
   reactor 的队列，再写 eventfd 唤醒它。这保证连接状态始终由 owner 线程修改。
 - **owner-thread 快速路径**：handler 本来就在连接所属 reactor 上，调用 `send_to`
@@ -389,7 +389,7 @@ cleanup 完成。
   线程的 `stop()` 返回之后再释放。
 - `stop_gracefully(timeout_ms)` 是整机排空版本：先停止 accept（join 后监听套接字
   已关闭），再反复对当前连接调用 `close_connection()`，直到
-  `connection_count()==0` 且没有 pending 的新连接，或 `timeout_ms` 到期；最后执行
+  `conn_count()==0` 且没有 pending 的新连接，或 `timeout_ms` 到期；最后执行
   正常的 `stop()`。返回 `true` 只表示连接表与 admission 归零：linger 期满被强制
   中止的连接同样满足该条件，因此 `true` 不保证没有发生 RST（看
   `stats().aborted`）。`false` 表示超时仍有残留，或从回调里调用（此时只
@@ -620,7 +620,7 @@ int main() {
   `handler_threads > 0`）或应用自己的线程池；两者都要保持同一连接的消息顺序。
   `offload()` 已经保证同一 `conn_id` 串行，见 4.1。
 - `payload`、`peer`、`reason` 都是借用，只在本次回调期间有效；要保留就拷贝。
-- 回调里可以调用 `send_to()`、`close_connection()`、`connection_ids()`、
+- 回调里可以调用 `send_to()`、`close_connection()`、`conn_ids()`、
   `stats()`。
 - 回调里可以调用 `stop()`，但它只发出停止请求；控制线程必须随后完成 join。
 - **不要在回调里销毁 server**（见 6.3）。

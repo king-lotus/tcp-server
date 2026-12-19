@@ -49,7 +49,7 @@ static void test_fin_behind_data() {
     }
     std::printf("  %d requests: %d answered then closed cleanly, %d lost the reply, %d never saw EOF\n", N, ok, no_reply, no_eof);
     CHECK(ok == N);
-    CHECK(wait_for([&] { return s.connection_count() == 0; }));
+    CHECK(wait_for([&] { return s.conn_count() == 0; }));
     CHECK(s.stats().aborted == 0);
     CHECK(s.stats().accepted == s.stats().closed);
     s.stop();
@@ -117,7 +117,7 @@ static void test_split_frames() {
     for (auto& x : th) x.join();
     std::printf("  %ld frames echoed, %ld bad\n", echoed.load(), bad.load());
     CHECK(bad == 0); CHECK(echoed == long(kConns) * kFrames);
-    CHECK(wait_for([&] { return s.connection_count() == 0; }));
+    CHECK(wait_for([&] { return s.conn_count() == 0; }));
     s.stop();
 }
 
@@ -128,7 +128,7 @@ static void test_burst() {
     CHECK(s.start());
     const int M = 200; std::vector<int> fds;
     for (int i = 0; i < M; ++i) fds.push_back(dial(s.port()));
-    CHECK(wait_for([&] { return s.connection_count() == size_t(M); }));
+    CHECK(wait_for([&] { return s.conn_count() == size_t(M); }));
     long ok = 0;
     for (int round = 0; round < 60; ++round) {
         const auto f = data_frame(48, uint8_t(round));
@@ -138,7 +138,7 @@ static void test_burst() {
     std::printf("  %ld of %d replies\n", ok, 60 * M);
     CHECK(ok == 60L * M);
     for (int fd : fds) ::close(fd);
-    CHECK(wait_for([&] { return s.connection_count() == 0; }));
+    CHECK(wait_for([&] { return s.conn_count() == 0; }));
     s.stop();
 }
 

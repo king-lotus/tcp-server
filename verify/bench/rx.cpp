@@ -151,7 +151,7 @@ int main(int argc, char** argv) {
             child = ::fork();
             if (child == 0) {
                 // Child: connect before waiting for start, so the parent's
-                // connection_count() wait is answered before the window opens.
+                // conn_count() wait is answered before the window opens.
                 // The parent owns the clock; this process has no timer of its
                 // own and stops only when the parent says so.
                 ::close(start_pipe[1]);
@@ -221,7 +221,7 @@ int main(int argc, char** argv) {
     // Let the connections register before the clock starts, or the first batch
     // measures accept rather than ingest.
     const size_t want = static_cast<size_t>(threads);
-    for (int i = 0; i < 400 && server.connection_count() < want; ++i) {
+    for (int i = 0; i < 400 && server.conn_count() < want; ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
 

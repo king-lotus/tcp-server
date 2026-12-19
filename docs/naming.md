@@ -112,7 +112,6 @@ Targets for the rename work. Each row can land as its own mechanical commit.
 | `include/tcp-server-mt.h`                | `include/tcp_server.h`                        |
 | `multi_reactor_server`                   | `server`                                      |
 | `sub_reactor`                            | `reactor`                                     |
-| `kBuckets`, `kChunkTarget`, `kSlotAlign` | `k_buckets`, `k_chunk_target`, `k_slot_align` |
 | `conn_machine sm;` in `connection`       | `connection_fsm fsm;`                         |
 | `st_` (machine working state)            | `state_`                                      |
 | `pub_` (published phase)                 | `published_`                                  |

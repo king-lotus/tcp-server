@@ -113,7 +113,7 @@ int main(int argc, char** argv) {
     // The accept loop hands connections to reactors asynchronously; the buffers
     // are allocated on the reactor side, so wait for the registry to catch up
     // before reading RSS. A fixed sleep would be either flaky or slow.
-    for (int i = 0; i < 4000 && server.connection_count() < fds.size(); ++i) {
+    for (int i = 0; i < 4000 && server.conn_count() < fds.size(); ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
@@ -130,7 +130,7 @@ int main(int argc, char** argv) {
                 "sweep_slices=%llu sweep_slice_max=%llu "
                 "pool_free_r=%zu pool_free_w=%zu "
                 "delta_kb=%ld per_conn_kb=%.1f wbuf=%zu\n",
-                server.connection_count(), fds.size(),
+                server.conn_count(), fds.size(),
                 (unsigned long long)st.accepted.load(),
                 (unsigned long long)st.rejected.load(),
                 (unsigned long long)st.aborted.load(),

@@ -113,7 +113,7 @@ static void t2_churn() {
     std::this_thread::sleep_for(std::chrono::seconds(2));
     go = false; for (auto& x : th) x.join();
     for (int fd : keep) ::close(fd);
-    CHECK(wait_for([&] { return s.connection_count() == 0; }, 8000));
+    CHECK(wait_for([&] { return s.conn_count() == 0; }, 8000));
     CHECK(wait_for([&] { return s.stats().accepted == s.stats().closed; }, 3000));
     std::printf("  accepted=%lu closed=%lu idle_timeouts=%lu buffer_bytes=%lu\n", (unsigned long)s.stats().accepted.load(), (unsigned long)s.stats().closed.load(), (unsigned long)s.stats().idle_timeouts.load(), (unsigned long)s.stats().buffer_bytes.load());
     CHECK(s.stats().buffer_bytes == 0);
@@ -125,7 +125,7 @@ static void t3_burst_beyond_presize() {
     srv::config c; c.bind_addr = "127.0.0.1"; c.num_reactors = 1; c.tick_ms = 20; c.idle_timeout_ms = 400; c.max_connections = 6000; c.max_connections_per_ip = 0; c.close_linger_ms = 3000;
     srv s(c); CHECK(s.start());
     std::vector<int> fds; for (int i = 0; i < 5500; ++i) { int fd = dial(s.port()); if (fd < 0) break; fds.push_back(fd); }
-    CHECK(wait_for([&] { return s.connection_count() == fds.size(); }, 5000));
+    CHECK(wait_for([&] { return s.conn_count() == fds.size(); }, 5000));
     const bool all_swept = wait_for([&] { return s.stats().idle_timeouts == fds.size(); }, 6000);
     std::printf("  %zu connections, idle_timeouts=%lu\n", fds.size(), (unsigned long)s.stats().idle_timeouts.load());
     CHECK(all_swept);
@@ -141,7 +141,7 @@ static void t4_presized_table() {
     srv s(c); CHECK(s.start());
     std::vector<int> fds;
     for (int i = 0; i < 100; ++i) { int fd = dial(s.port()); if (fd >= 0) fds.push_back(fd); }
-    CHECK(wait_for([&] { return s.connection_count() == fds.size(); }, 5000));
+    CHECK(wait_for([&] { return s.conn_count() == fds.size(); }, 5000));
     const uint64_t before = s.stats().sweep_slices.load();
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
     const uint64_t ran = s.stats().sweep_slices.load() - before;

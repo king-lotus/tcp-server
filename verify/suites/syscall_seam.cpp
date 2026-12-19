@@ -192,9 +192,9 @@ void case_shutdown_failure() {
     harness::peer p;
     harness::expect(!!p.connect(f.port()), "peer connected");
     harness::expect(wait_for(2000, [&] {
-        return f.server().connection_count() >= 1;
+        return f.server().conn_count() >= 1;
     }), "connection registered before close");
-    const auto ids = f.server().connection_ids();
+    const auto ids = f.server().conn_ids();
     const uint64_t id = ids.empty() ? 0 : ids[0];
 
     const uint64_t before_calls = counter(seam_policy::shutdown_calls);
@@ -215,16 +215,16 @@ void case_shutdown_failure() {
                     "the peer saw a reset, not an unearned FIN");
     p.close();
     harness::expect(wait_for(2000, [&] {
-        return f.server().connection_count() == 0;
+        return f.server().conn_count() == 0;
     }), "failed-shutdown connection reclaimed");
 
     // EINTR is transient: the retry must send a clean FIN, not reset.
     harness::peer p2;
     harness::expect(!!p2.connect(f.port()), "second peer connected");
     harness::expect(wait_for(2000, [&] {
-        return f.server().connection_count() >= 1;
+        return f.server().conn_count() >= 1;
     }), "second connection registered");
-    const auto ids2 = f.server().connection_ids();
+    const auto ids2 = f.server().conn_ids();
     const uint64_t id2 = ids2.empty() ? 0 : ids2[0];
     const uint64_t before_calls2 = counter(seam_policy::shutdown_calls);
     const uint64_t before_aborted2 = counter(f.stats().aborted);
@@ -242,7 +242,7 @@ void case_shutdown_failure() {
                     "EINTR retry did not abort");
     p2.close();
     harness::expect(wait_for(2000, [&] {
-        return f.server().connection_count() == 0;
+        return f.server().conn_count() == 0;
     }), "EINTR connection reclaimed");
 }
 

@@ -34,7 +34,7 @@ setrlimit(RLIMIT_NOFILE, &rl);   // both halves; before multi_reactor_server
   (64 is enough: a server needs ~13 descriptors before connections).
 - [ ] **A3** The probe reports, per phase, `stats().accept_errors`,
   `rejected`, `fd_exhausted_drops`, `fd_exhausted_system`, and
-  `connection_count()`.
+  `conn_count()`.
 - [ ] **A4** Build with `-Wall -Wextra -Wshadow`; no new warning.
 
 ## B. Baseline — the defect must be visible before the fix
@@ -63,7 +63,7 @@ checklist proves nothing about the change.
   connect again: the new connection is accepted and an echo round-trip
   succeeds. This proves the spare was re-armed.
 - [ ] **C4 (repeatable)** Loop C1 ten times: ten drops, ten `rejected`, no
-  crash, `connection_count()` returns to the pre-test value.
+  crash, `conn_count()` returns to the pre-test value.
 - [ ] **C5 (no sleep-spin)** During sustained exhaustion the context-switch rate
   is materially lower than the B3 baseline (the spare path makes progress
   instead of sleeping). Record both numbers; a ratio is the evidence.

@@ -132,7 +132,7 @@ void case_five_outcomes() {
     if (!peer.connect(server.port())) { harness::expect(false, "client connected"); return; }
     std::this_thread::sleep_for(std::chrono::milliseconds(120));
 
-    const std::vector<uint64_t> ids = server.server().connection_ids();
+    const std::vector<uint64_t> ids = server.server().conn_ids();
     if (ids.empty()) { harness::expect(false, "connection registered"); return; }
     const uint64_t id = ids[0];
 
@@ -170,7 +170,7 @@ void case_five_outcomes() {
     std::this_thread::sleep_for(std::chrono::milliseconds(400));
     const unsigned long long qd0 = server.stats().queue_drops.load();
     const unsigned long long bd0 = server.stats().bytes_dropped.load();
-    harness::expect(server.server().connection_count() == 1,
+    harness::expect(server.server().conn_count() == 1,
                     "the closing connection is still in the table");
     const send_result closing = server.server().send_to(id, small.data(), small.size());
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
@@ -339,7 +339,7 @@ void case_hup_err() {
     if (!peer.connect(server.port())) { harness::expect(false, "client connected"); return; }
     const int fd = peer.fd();
     std::this_thread::sleep_for(std::chrono::milliseconds(120));
-    const std::vector<uint64_t> ids = server.server().connection_ids();
+    const std::vector<uint64_t> ids = server.server().conn_ids();
     if (ids.empty()) { harness::expect(false, "connection registered"); return; }
 
     // A request first, so the connection is one that has carried traffic in

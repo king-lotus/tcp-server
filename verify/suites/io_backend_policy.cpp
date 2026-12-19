@@ -206,7 +206,7 @@ int main() {
     // A send_to() from outside the owning reactor takes the queue path and
     // arms write interest through the backend, so mod() is exercised even on
     // kernels where a loopback sendmsg accepts the whole echo at once.
-    const std::vector<uint64_t> ids = f.server().connection_ids();
+    const std::vector<uint64_t> ids = f.server().conn_ids();
     harness::expect(ids.size() == 1, "one live connection");
     if (ids.size() == 1) {
         harness::expect(f.server().send_to(ids[0], "\x01", 1) ==
@@ -215,7 +215,7 @@ int main() {
         harness::expect(!!p.expect_frame(&out), "cross-thread frame received");
     }
     p.close();
-    for (int i = 0; i < 400 && f.server().connection_count() != 0; ++i)
+    for (int i = 0; i < 400 && f.server().conn_count() != 0; ++i)
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     f.server().stop();
 
