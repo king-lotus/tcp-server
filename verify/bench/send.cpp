@@ -10,7 +10,7 @@
 // path scales, and the multi-client mode exists to expose the locks and
 // statistics that the fast path bypasses.
 //
-// Build with -DTCP_SERVER_TCP_NO_SEND_FASTPATH to measure the queued path
+// Build with -DTCP_SERVER_NO_SEND_FASTPATH to measure the queued path
 // (application-thread sends) instead of the owner-thread fast path.
 //
 // The clients run in this process on purpose. A separate process would make the

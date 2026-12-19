@@ -778,7 +778,7 @@ python3 -m cpplint include/tcp-server-mt.h
 - 发送 echo（owner-thread 快路径，`bench_send` 多客户端）：1/1 p50 35us /
   p99 63us；2/2 p50 17us / p99 56us；4/4 p50 26us / p99 70us。VM 8 vCPU，
   每客户端 2 万条，10 次中位数；延迟受调度影响，不是承诺。
-- 非 owner 队列路径（`-DTCP_SERVER_TCP_NO_SEND_FASTPATH`）分片锁前后：2/2
+- 非 owner 队列路径（`-DTCP_SERVER_NO_SEND_FASTPATH`）分片锁前后：2/2
   p50 18.4→13.9us、p99 62.1→41.4us、吞吐 92k→131k/s；1/1 与 4/4 在噪声内。
   该路径仍每帧分配 frame buffer；任务本身已在队列内联。
 - typed task 与 `std::function` 的 10 次 A/B：1/1 与 2/2 基本持平或略好

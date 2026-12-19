@@ -8499,7 +8499,7 @@ inline send_result server::send_to(uint64_t conn_id,
     // submission/connection locks, the task queue and its eventfd wakeup, and
     // the queued path's frame copy. It does not race stop(): this thread is the
     // reactor stop() has to join.
-#ifndef TCP_SERVER_TCP_NO_SEND_FASTPATH
+#ifndef TCP_SERVER_NO_SEND_FASTPATH
     if (reactor* local = reactor::current()) {
         send_result fast = send_result::ok;
         if (local->try_send_local(this, conn_id, data, len, &fast)) return fast;
