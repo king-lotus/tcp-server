@@ -17,7 +17,7 @@ Compile with `-I<repo>/include`.
 
 ## Threading model
 
-- **One accept thread plus N sub-reactors.** Each reactor runs on its own
+- **One accept thread plus N reactors.** Each reactor runs on its own
   thread and owns the connections assigned to it.
 - **A message handler runs on the reactor that owns the connection.** Frames
   from one connection are therefore handled serially and in order; different

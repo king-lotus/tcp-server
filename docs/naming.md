@@ -17,14 +17,14 @@ Use the terms in [`GLOSSARY.md`](../GLOSSARY.md) and do not invent synonyms:
 - **connection** (type) / `conn_` (identifier prefix, e.g. `conn_table`,  
   `close_conn`). Not `session`, `client`, `peer_obj`.
 - **reactor** for the object that runs one event loop and owns its connections.  
-  Not `worker`, `loop`, `reactor`.
+  Not `worker`, `loop`.
 - **accept thread** for the thread that accepts and hands off. Not `acceptor`.
 - **deadline sweep** for the periodic pass, cut into **slices**. Not `timer`,  
   `scan`, `tick` (tick is the period only).
 - **wbuf** / **rbuf** for a connection's write and read ring buffers; in prose,  
   "write buffer" and "read buffer".
 - **server** for the object that owns reactors, the accept thread and config.  
-  Not `server`, `manager`.
+  Not `manager`.
 
 ## Case rules
 
@@ -32,7 +32,7 @@ Use the terms in [`GLOSSARY.md`](../GLOSSARY.md) and do not invent synonyms:
 | ---------------------------------------------- | ------------------------------------------------------------ | --------------------------------------------------------- |
 | Namespace                                      | one `lower_snake_case` namespace, no nesting                 | `tcp_server`                                              |
 | Types (`class`, `struct`, `enum class`)        | `lower_snake_case`, singular noun, no structural prefix      | `ring_buffer`, `connection`, `server`, `reactor`          |
-| Functions and methods                          | `lower_snake_case`, verb phrase; event handlers `on_<event>` | `drain_wbuf_to_socket`, `on_peer_fin`, `stop_gracefully`  |
+| Functions and methods                          | `lower_snake_case`, verb phrase; event handlers `on_<event>` | `drain_wbuf`, `on_peer_fin`, `stop_gracefully`  |
 | Observer predicates                            | assert the state, no `get_` prefix                           | `empty()`, `closing()`, `writable()`                      |
 | Class data members                             | `lower_snake_case` with trailing `_`                         | `cap_`, `poll_fd_`, `published_`                          |
 | Public aggregate/config fields                 | plain `lower_snake_case`, no prefix or suffix                | `idle_timeout_ms`, <u>`max_connections`</u>, `fd`, `peer` |

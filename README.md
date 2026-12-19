@@ -1,7 +1,7 @@
 # tcp-server
 
 A Linux TCP server as a single header: C++17, level-triggered epoll, one accept
-thread with N sub-reactors. Everything is in that one file.
+thread with N reactors. Everything is in that one file.
 
 ```cpp
 #include "tcp-server-mt.h"          // -I<repo>/include  -std=c++17  -pthread
@@ -15,7 +15,7 @@ run it -- `verify/` is that machine.
 
 ## Shape of it
 
-- **One accept thread plus N sub-reactors**, each reactor running on its own
+- **One accept thread plus N reactors**, each reactor running on its own
   thread and owning its own connections. A submission aimed at another thread
   travels through that reactor's queue, plus an `eventfd` wakeup; a send from
   the owning reactor (the common handler echo) writes straight into `wbuf` and

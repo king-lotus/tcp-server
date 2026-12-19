@@ -57,7 +57,7 @@ tcp_server::server server(cfg);
       └──────────────────────────────────────────────────┘
 ```
 
-- **一个 accept 线程 + N 个 sub-reactor**。`config::num_reactors == 0` 时取
+- **一个 accept 线程 + N 个 reactor**。`config::num_reactors == 0` 时取
   `std::thread::hardware_concurrency()`，上限 `config::k_max_reactors = 64`。
 - **连接归属固定**：一条连接从注册到销毁只属于一个 reactor。`connection` 的非原子字段
   只由该 reactor 线程读写；应用线程只通过 `send_to` / `close_connection` 触碰
