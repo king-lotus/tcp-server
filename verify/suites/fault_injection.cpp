@@ -44,7 +44,7 @@
 //   I. fail_reactor_start_after_for_test -- a reactor refusing after earlier
 //      ones started must leave no partial set (epoll/eventfd/thread) behind,
 //      and the retry must succeed.
-//   J. reactor_stall_timeout_ms -- per-reactor stats sum to the lifetime
+//   J. stall_timeout_ms -- per-reactor stats sum to the lifetime
 //      aggregate, survive a restart, zero their connection counts on teardown,
 //      and expose a blocked reactor without stopping the server.
 //   K. fail_worker_reactor_for_test -- quarantining the reactor that owns a
@@ -650,7 +650,7 @@ int main() {
             multi_reactor_server::config bad = base;
             bad.port = free_port();
             bad.tick_ms = 500;
-            bad.reactor_stall_timeout_ms = 100;
+            bad.stall_timeout_ms = 100;
             multi_reactor_server s(bad);
             harness::expect(!s.start(),
                             "a stall timeout below the floor is refused");
@@ -659,7 +659,7 @@ int main() {
 
             bad.port = free_port();
             bad.tick_ms = 20;
-            bad.reactor_stall_timeout_ms = 21;
+            bad.stall_timeout_ms = 21;
             multi_reactor_server hair_trigger(bad);
             harness::expect(!hair_trigger.start(),
                             "tick_ms + 1 does not pass the watchdog floor");
@@ -670,7 +670,7 @@ int main() {
         multi_reactor_server::config cfg = base;
         cfg.port = free_port();
         cfg.tick_ms = 20;
-        cfg.reactor_stall_timeout_ms = 100;
+        cfg.stall_timeout_ms = 100;
         std::atomic<bool> in_handler{false};
         std::atomic<bool> release{false};
         multi_reactor_server server(cfg);
@@ -820,7 +820,7 @@ int main() {
             multi_reactor_server::config cfg_race = base;
             cfg_race.port = free_port();
             cfg_race.tick_ms = 20;
-            cfg_race.reactor_stall_timeout_ms = 100;
+            cfg_race.stall_timeout_ms = 100;
             cfg_race.num_reactors = 2;
             std::atomic<bool> race_handler{false};
             std::atomic<bool> race_release{false};
@@ -909,7 +909,7 @@ int main() {
             multi_reactor_server::config cfg_small = base;
             cfg_small.port = free_port();
             cfg_small.tick_ms = 20;
-            cfg_small.reactor_stall_timeout_ms = 100;
+            cfg_small.stall_timeout_ms = 100;
             cfg_small.num_reactors = 4;
             multi_reactor_server shrinking(cfg_small);
             shrinking.set_message_handler(
@@ -1041,7 +1041,7 @@ int main() {
         cfg.close_linger_ms = 1000;
         // The reactor has to be *stalled* before it is quarantined, or the
         // assertion that quarantine drops the flag tests nothing.
-        cfg.reactor_stall_timeout_ms = 100;
+        cfg.stall_timeout_ms = 100;
 
         std::atomic<uint64_t> id{0};
         std::atomic<int> closed{0};

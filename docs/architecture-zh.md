@@ -436,7 +436,7 @@ cleanup 完成。
 | `idle_timeout_ms` | `120000` | 空闲关闭阈值，必须 > 0 |
 | `frame_assembly_timeout_ms` | `0` | 0 = `5 × idle_timeout_ms`；正数为绝对毫秒；必须 >= 0 |
 | `tick_ms` | `500` | 定时器粒度，必须 > 0 |
-| `reactor_stall_timeout_ms` | `0` | reactor 停滞看门狗；0 关闭，否则必须 >= `max(100, 2 × tick_ms)`（一轮循环 = `tick_ms` 的 backend wait + 循环体）；accept 线程至少每 `min(500 ms, timeout/2)` 采样一次。停滞有两个后果：计一次 `reactor_stalls` 并打日志；**新连接不再投给该 reactor**（`reactor_stall_skips`），直到它连续一个完整窗口有进展才恢复。既有连接不动，服务器不停 |
+| `stall_timeout_ms` | `0` | reactor 停滞看门狗；0 关闭，否则必须 >= `max(100, 2 × tick_ms)`（一轮循环 = `tick_ms` 的 backend wait + 循环体）；accept 线程至少每 `min(500 ms, timeout/2)` 采样一次。停滞有两个后果：计一次 `reactor_stalls` 并打日志；**新连接不再投给该 reactor**（`reactor_stall_skips`），直到它连续一个完整窗口有进展才恢复。既有连接不动，服务器不停 |
 | `rbuf_capacity` | `MAX_FRAME_SIZE` (65544) | 读缓冲；必须 >= 65544 |
 | `wbuf_capacity` | `MAX_FRAME_SIZE` (65544) | 写缓冲；必须 >= 8 |
 | `max_pending_bytes` | `MAX_FRAME_SIZE` (65544) | 单连接待发软上限；启动时会被压到 `<= wbuf_capacity` |
@@ -457,7 +457,7 @@ cleanup 完成。
 - `max_connections`、`tick_ms`、`idle_timeout_ms`、`close_linger_ms`、`backlog`
   任一 <= 0；
 - `frame_assembly_timeout_ms < 0`（0 合法，表示 `5 × idle_timeout_ms`）；
-- `reactor_stall_timeout_ms < 0`，或正值小于 `max(100, 2 × tick_ms)`；
+- `stall_timeout_ms < 0`，或正值小于 `max(100, 2 × tick_ms)`；
 - `write_budget_bytes == 0`；
 - `handler_threads < 0`、`> 64`，或 `handler_threads > 0 && handler_queue_limit == 0`；
 - `max_connections_per_ip < 0`；
@@ -497,7 +497,7 @@ cleanup 完成。
 | `epoll_ctl_errors` | backend 的 `add`/`mod` 注册失败（默认后端即 `epoll_ctl` 失败） |
 | `reactor_failures` | reactor 线程异常退出。该 reactor 被隔离：不再接新连接、其连接全部重置（关闭原因 `reactor failure`）；只要还有别的 reactor 存活，服务器继续服务 |
 | `accept_thread_failures` | accept 线程在运行时失败（backend `wait` 返回错误或 accept 循环抛异常）。启动时的描述符建立失败由 `start()` 报告，不计入此计数器。与 reactor 失败不同，它总是致命的：没有别的线程接受连接，服务器随即停止。与 `reactor_failures` 分开计数，便于和 `reactor_stats()` 对账 |
-| `reactor_stalls` | stall watchdog 发现某 reactor 超过 `reactor_stall_timeout_ms` 未完成一轮循环；每个"停滞 episode"计一次（连续一个完整窗口恢复后才算结束）；采样间隔不超过 `min(500 ms, timeout/2)`，更短的瞬态可能落在两次采样之间；只在服务器运行中采样；不停服 |
+| `reactor_stalls` | stall watchdog 发现某 reactor 超过 `stall_timeout_ms` 未完成一轮循环；每个"停滞 episode"计一次（连续一个完整窗口恢复后才算结束）；采样间隔不超过 `min(500 ms, timeout/2)`，更短的瞬态可能落在两次采样之间；只在服务器运行中采样；不停服 |
 | `reactor_stall_skips` | 本该投给停滞 reactor 的新连接改投给了存活 reactor。按连接计一次，不按被跳过的 reactor 计。看门狗关闭时为 0；全部 reactor 都停滞时也为 0（此时宁可按原轮转投递，也不拒绝连接） |
 | `handler_installs_refused` | `set_message_handler` / `set_conn_state_handler` / `set_close_handler` 在服务器未完全停止时被调用，或安装本身失败，handler 保持原样。worker 无同步地读这些 `std::function`，运行中替换是数据竞争而非"重新配置" |
 | `accept_errors` | `accept4` 因 fd 耗尽失败（EMFILE/ENFILE） |

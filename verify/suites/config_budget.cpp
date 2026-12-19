@@ -86,8 +86,8 @@ int main() {
 
     // Read-side watermarks: the derived pair must be ordered and inside the
     // output ceiling, or start() refuses.
-    const size_t high = cfg.resolved_read_high_watermark_bytes();
-    const size_t low  = cfg.resolved_read_low_watermark_bytes();
+    const size_t high = cfg.resolved_read_high_watermark();
+    const size_t low  = cfg.resolved_read_low_watermark();
     std::snprintf(detail, sizeof detail, "low=%zu high=%zu max_pending=%zu",
                   low, high, cfg.max_pending_bytes);
     harness::expect(low > 0 && low < high && high <= cfg.max_pending_bytes,
@@ -100,7 +100,7 @@ int main() {
         clamped.wbuf_capacity = 4096;
         clamped.max_pending_bytes = 262144;
         const size_t clamped_high =
-            clamped.resolved_read_high_watermark_bytes();
+            clamped.resolved_read_high_watermark();
         std::snprintf(detail, sizeof detail,
                       "high=%zu wbuf_capacity=%zu max_pending_bytes=%zu",
                       clamped_high, clamped.wbuf_capacity,
@@ -114,8 +114,8 @@ int main() {
     // per-IP cap and SO_REUSEPORT are opt-in.
     const size_t per_conn = cfg.conn_buffer_bytes();
     std::snprintf(detail, sizeof detail, "budget=%zu per_conn=%zu",
-                  cfg.resolved_max_total_buffer_bytes(), per_conn);
-    harness::expect(cfg.resolved_max_total_buffer_bytes() ==
+                  cfg.resolved_max_total_buffer(), per_conn);
+    harness::expect(cfg.resolved_max_total_buffer() ==
                         static_cast<size_t>(cfg.max_connections) * per_conn,
                     "the default buffer budget matches the count", detail);
     std::snprintf(detail, sizeof detail, "per_ip=%d reuse_port=%d",

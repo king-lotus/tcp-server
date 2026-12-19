@@ -971,7 +971,7 @@ struct server_stats {
     // never existed.
     std::atomic<uint64_t> accept_thread_failures{0};
     // The accept thread's watchdog observed a live reactor whose last
-    // completed loop iteration is older than reactor_stall_timeout_ms. One
+    // completed loop iteration is older than stall_timeout_ms. One
     // increment per episode, not per sample: the stall is counted when it is
     // entered, and the episode ends when the reactor has made progress for a
     // full window again. A stall never stops the server; what it does change
@@ -4302,7 +4302,7 @@ class multi_reactor_server {
         // new connections (reactor_stall_skips) until it has made progress for
         // a full timeout window again. Its existing connections keep being
         // attempted by it, and nothing is torn down.
-        int         reactor_stall_timeout_ms = 0;
+        int         stall_timeout_ms = 0;
         // A frame must complete within this deadline once its first byte
         // arrives; 0 means 5 x idle_timeout_ms. Unlike idle_timeout_ms this
         // measures progress, so a peer that keeps dribbling a partial frame
@@ -4405,7 +4405,7 @@ class multi_reactor_server {
         // *effective* max_pending_bytes (start() clamps it to wbuf_capacity).
         // Derived high leaves a quarter of the ceiling unused so a PONG can
         // still be admitted just below it.
-        size_t resolved_read_high_watermark_bytes() const noexcept {
+        size_t resolved_read_high_watermark() const noexcept {
             if (read_high_watermark_bytes > 0) return read_high_watermark_bytes;
             // start() clamps max_pending_bytes to wbuf_capacity; resolve
             // against the same effective ceiling callers will actually get.
@@ -4414,9 +4414,9 @@ class multi_reactor_server {
             if (high == 0) high = maxp;
             return high;
         }
-        size_t resolved_read_low_watermark_bytes() const noexcept {
+        size_t resolved_read_low_watermark() const noexcept {
             if (read_low_watermark_bytes > 0) return read_low_watermark_bytes;
-            const size_t high = resolved_read_high_watermark_bytes();
+            const size_t high = resolved_read_high_watermark();
             const size_t low = high / 2;
             return low > 0 ? low : high;
         }
@@ -4427,7 +4427,7 @@ class multi_reactor_server {
         size_t conn_buffer_bytes() const noexcept {
             return rbuf_capacity + wbuf_capacity;
         }
-        size_t resolved_max_total_buffer_bytes() const noexcept {
+        size_t resolved_max_total_buffer() const noexcept {
             if (max_total_buffer_bytes > 0) return max_total_buffer_bytes;
             const size_t per = conn_buffer_bytes();
             if (per == 0) return 0;
@@ -5714,7 +5714,7 @@ inline void sub_reactor::apply_resume(connection* c,
 inline void sub_reactor::maybe_resume_read(connection* c) noexcept {
     if (!c->sm.read_paused()) return;
     if (c->pending_bytes.load(std::memory_order_relaxed) <=
-        server_->cfg_.resolved_read_low_watermark_bytes())
+        server_->cfg_.resolved_read_low_watermark())
         resume_read(c);
 }
 
@@ -5841,7 +5841,7 @@ inline int sub_reactor::handle_read(connection* c) noexcept {
         // Cheap test first: almost every frame is below the mark, and the state
         // predicate (two generated accessors) is only worth asking past it.
         if (c->pending_bytes.load(std::memory_order_relaxed) >=
-                server_->cfg_.resolved_read_high_watermark_bytes() &&
+                server_->cfg_.resolved_read_high_watermark() &&
             c->sm.backpressure_applies()) {
             pause_read(c);
             return dispatched();
@@ -6168,7 +6168,7 @@ inline void sub_reactor::parse_frames(connection* c,
         // Cheap test first: almost every frame is below the mark, and the state
         // predicate (two generated accessors) is only worth asking past it.
         if (c->pending_bytes.load(std::memory_order_relaxed) >=
-                server_->cfg_.resolved_read_high_watermark_bytes() &&
+                server_->cfg_.resolved_read_high_watermark() &&
             c->sm.backpressure_applies()) {
             pause_read(c);
             return;
@@ -6861,7 +6861,7 @@ inline void sub_reactor::do_tick_impl() {
     ctx.cutoff        = ctx.now - server_->idle_timeout_ms();
     ctx.linger        = server_->close_linger_ms();
     ctx.frame_timeout = server_->cfg_.resolved_frame_assembly_timeout_ms();
-    ctx.low_watermark = server_->cfg_.resolved_read_low_watermark_bytes();
+    ctx.low_watermark = server_->cfg_.resolved_read_low_watermark();
     using connection_ptr = std::shared_ptr<connection>;
     std::vector<connection_ptr> wanted;     // close_wanted refused queue
     std::vector<connection_ptr> resumable;  // paused, backlog below low
@@ -7243,7 +7243,7 @@ inline bool multi_reactor_server::validate_start_config() noexcept {
         cfg_.idle_timeout_ms <= 0 || cfg_.write_budget_bytes == 0 ||
         cfg_.close_linger_ms <= 0 || cfg_.backlog <= 0 ||
         cfg_.frame_assembly_timeout_ms < 0 ||
-        cfg_.reactor_stall_timeout_ms < 0 ||
+        cfg_.stall_timeout_ms < 0 ||
         cfg_.handler_threads < 0 ||
         cfg_.handler_threads > config::k_max_handler_threads ||
         (cfg_.handler_threads > 0 && cfg_.handler_queue_limit == 0)) {
@@ -7258,14 +7258,14 @@ inline bool multi_reactor_server::validate_start_config() noexcept {
     // the operator still has to choose a timeout above the longest expected
     // iteration, because a large connection set or a slow inline handler can
     // make the body arbitrarily long.
-    if (cfg_.reactor_stall_timeout_ms > 0) {
+    if (cfg_.stall_timeout_ms > 0) {
         const int64_t floor_ms = std::max<int64_t>(
             100, static_cast<int64_t>(cfg_.tick_ms) * 2);
-        if (cfg_.reactor_stall_timeout_ms < floor_ms) {
+        if (cfg_.stall_timeout_ms < floor_ms) {
             std::fprintf(stderr,
-                         "[error] reactor_stall_timeout_ms=%d must be 0 or "
+                         "[error] stall_timeout_ms=%d must be 0 or "
                          "at least max(100, 2 * tick_ms=%d) = %" PRId64 "\n",
-                         cfg_.reactor_stall_timeout_ms, cfg_.tick_ms,
+                         cfg_.stall_timeout_ms, cfg_.tick_ms,
                          floor_ms);
             return false;
         }
@@ -7280,8 +7280,8 @@ inline bool multi_reactor_server::validate_start_config() noexcept {
     // Resolved after the clamp, so a derived high mark never exceeds the
     // ceiling the rest of the reactor will actually enforce.
     {
-        const size_t high = cfg_.resolved_read_high_watermark_bytes();
-        const size_t low  = cfg_.resolved_read_low_watermark_bytes();
+        const size_t high = cfg_.resolved_read_high_watermark();
+        const size_t low  = cfg_.resolved_read_low_watermark();
         if (high == 0 || high > cfg_.max_pending_bytes ||
             low == 0 || low >= high) {
             std::fprintf(stderr,
@@ -7303,7 +7303,7 @@ inline bool multi_reactor_server::validate_start_config() noexcept {
         return false;
     }
     conn_buffer_bytes_ = cfg_.conn_buffer_bytes();
-    max_buffer_bytes_ = cfg_.resolved_max_total_buffer_bytes();
+    max_buffer_bytes_ = cfg_.resolved_max_total_buffer();
     if (conn_buffer_bytes_ == 0 ||
         max_buffer_bytes_ < conn_buffer_bytes_ ||
         cfg_.max_connections_per_ip < 0) {
@@ -8014,7 +8014,7 @@ inline void multi_reactor_server::check_reactor_stalls() noexcept {
     // stamp; evaluating their stale timestamps would report healthy reactors
     // as stalled for the one pass the accept thread still makes.
     if (!is_running()) return;
-    const int64_t timeout = cfg_.reactor_stall_timeout_ms;
+    const int64_t timeout = cfg_.stall_timeout_ms;
     if (timeout <= 0) return;
     reactor_slot* slots = published_slots_.load(std::memory_order_acquire);
     if (!slots) return;
@@ -8062,9 +8062,9 @@ inline void multi_reactor_server::check_reactor_stalls() noexcept {
             stats_.reactor_stalls.fetch_add(1, std::memory_order_relaxed);
             std::fprintf(stderr,
                 "[warn] reactor %zu made no progress for %" PRId64 " ms "
-                "(reactor_stall_timeout_ms=%d); new connections are routed "
+                "(stall_timeout_ms=%d); new connections are routed "
                 "elsewhere until it recovers\n",
-                i, now - last, cfg_.reactor_stall_timeout_ms);
+                i, now - last, cfg_.stall_timeout_ms);
         } else if (stalled) {
             // Hysteresis, and the reason there is a state to leave at all. The
             // entry condition is a full timeout of silence; the exit is two
@@ -8091,7 +8091,7 @@ inline void multi_reactor_server::check_reactor_stalls() noexcept {
 }
 
 inline int multi_reactor_server::accept_wait_ms() const noexcept {
-    const int timeout = cfg_.reactor_stall_timeout_ms;
+    const int timeout = cfg_.stall_timeout_ms;
     if (timeout <= 0) return 500;
     // Validation guarantees timeout >= 100, so half is at least 50 ms. The
     // max() is belt and braces against a future change to that floor.

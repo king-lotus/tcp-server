@@ -136,7 +136,7 @@ validated by `start()`; nothing is checked at construction.
 | `max_connections_per_ip` | `0` | Most live connections one peer address may hold; `0` is unlimited. IPv6 is keyed by `/64`, because the low 64 bits are chosen by the peer. Rejections are counted in `ip_rejections`. |
 | `idle_timeout_ms` | `120000` | Close a connection after this long with **no activity**, where activity is bytes received *or* bytes drained to the peer: a connection paused by backpressure is not receiving by design, and a slow reader is not idle. Must be > 0. |
 | `tick_ms` | `500` | Granularity of every deadline and the period of the deadline sweep. Must be > 0; a tick coarser than a deadline makes that deadline late, and `start()` warns. When the reactor keeps up with its event batches, a deadline fires within one tick. A long handler batch, or many deadlines expiring at once (the sweep's per-iteration catch-up is bounded), can make a sweep cycle span several ticks; a deadline can then be late by more than one tick. |
-| `reactor_stall_timeout_ms` | `0` | Watchdog for a reactor alive but not completing a loop iteration for this long. 0 disables it; otherwise it must be at least `max(100, 2 × tick_ms)`. One iteration is `tick_ms` in `epoll_wait` plus the loop body (event batch, pending tasks, `do_tick`), so a timeout just over `tick_ms` reports healthy reactors; it must also exceed the longest expected body. With the watchdog on, the accept thread samples at least every `min(500 ms, timeout/2)`, so a stall shorter than the timeout plus one sample can fall between samples. A stall has two effects, both on the accept side: the episode is counted once (`reactor_stalls`) and logged, and the reactor stops receiving **new** connections (`reactor_stall_skips`) until it has made progress for a full timeout window again. Its existing connections are not touched, and the server is never stopped. |
+| `stall_timeout_ms` | `0` | Watchdog for a reactor alive but not completing a loop iteration for this long. 0 disables it; otherwise it must be at least `max(100, 2 × tick_ms)`. One iteration is `tick_ms` in `epoll_wait` plus the loop body (event batch, pending tasks, `do_tick`), so a timeout just over `tick_ms` reports healthy reactors; it must also exceed the longest expected body. With the watchdog on, the accept thread samples at least every `min(500 ms, timeout/2)`, so a stall shorter than the timeout plus one sample can fall between samples. A stall has two effects, both on the accept side: the episode is counted once (`reactor_stalls`) and logged, and the reactor stops receiving **new** connections (`reactor_stall_skips`) until it has made progress for a full timeout window again. Its existing connections are not touched, and the server is never stopped. |
 | `frame_assembly_timeout_ms` | `0` | Deadline for one frame, measured from its first byte. `0` means 5 × `idle_timeout_ms`. Must be ≥ 0. |
 | `allow_unknown_frame_types` | `false` | Deliver a type outside `1`/`2`/`3` to the message handler as DATA instead of closing the connection. See [wire protocol](#wire-protocol). |
 | `latency_histograms` | `false` | Opt in to the three `server_stats` latency histograms below. Off by default: when enabled, the reactor takes clock readings around handler calls, queued-task dispatch and timer expiries, and increments atomic buckets. The flag is read once in `start()` and is fixed for the run. |
@@ -153,9 +153,9 @@ validated by `start()`; nothing is checked at construction.
 
 Helpers resolve the "0 means decide for me" fields for callers that need the
 same numbers the server used: `resolved_reactor_count()`,
-`resolved_frame_assembly_timeout_ms()`, `resolved_max_total_buffer_bytes()`,
+`resolved_frame_assembly_timeout_ms()`, `resolved_max_total_buffer()`,
 `conn_buffer_bytes()`, and
-`resolved_read_high_watermark_bytes()` / `resolved_read_low_watermark_bytes()`.
+`resolved_read_high_watermark()` / `resolved_read_low_watermark()`.
 The last two are resolved after `start()` clamps `max_pending_bytes`, so they
 are the values the reactors actually use.
 
@@ -246,8 +246,8 @@ started, when called from a callback, or when the configuration is rejected:
 `rbuf_capacity < 65544`, `wbuf_capacity < 8`, `max_pending_bytes < 8`,
 `max_connections <= 0`, `tick_ms <= 0`, `idle_timeout_ms <= 0`,
 `write_budget_bytes == 0`, `close_linger_ms <= 0`, `backlog <= 0`,
-`frame_assembly_timeout_ms < 0`, `reactor_stall_timeout_ms < 0` or a positive
-`reactor_stall_timeout_ms < max(100, 2 × tick_ms)`, `handler_threads < 0`,
+`frame_assembly_timeout_ms < 0`, `stall_timeout_ms < 0` or a positive
+`stall_timeout_ms < max(100, 2 × tick_ms)`, `handler_threads < 0`,
 `handler_threads > 64`, `handler_threads > 0` with
 `handler_queue_limit == 0`, `max_connections_per_ip < 0`,
 `max_total_buffer_bytes` below one connection's buffers, or read watermarks that
@@ -404,7 +404,7 @@ iteration, 0 until it runs and 0 for a retired slot. `dead` is set when the
 reactor's loop failed and the reactor was quarantined: the slot takes no new
 connections, its connections were reset with the `reactor failure` close
 reason, and the server keeps serving on the remaining reactors. `stalled` is set
-while the watchdog sees no progress for `reactor_stall_timeout_ms`: no new
+while the watchdog sees no progress for `stall_timeout_ms`: no new
 connections are routed here, nothing is torn down, and the flag clears only
 after a full window of progress; it is always false when the watchdog is off,
 and quarantine clears it together with setting `dead`. Each field is read
@@ -466,7 +466,7 @@ after `stop()` when a stable snapshot matters.
 | `epoll_ctl_errors` | An `epoll_ctl` registration failed. |
 | `reactor_failures` | A reactor thread crashed or exited abnormally. That reactor is quarantined: it accepts no new connections, its connections are reset (close reason `reactor failure`), and the server keeps serving while another reactor is alive. The increment that empties the pool is fatal. |
 | `accept_thread_failures` | The accept thread failed at runtime (`epoll_wait` returned an error, or the accept loop threw). A descriptor-setup failure at start is reported by `start()` and is not counted here. Unlike a reactor failure this is always fatal: nothing else accepts connections, so the server stops. Kept apart from `reactor_failures` so that counter can be reconciled with `reactor_stats()` without a dead reactor that never existed. |
-| `reactor_stalls` | The accept thread's watchdog observed a live reactor whose last completed loop iteration was older than `reactor_stall_timeout_ms`. One increment per episode, not per sample: the episode ends when the reactor has made progress for a full window again. Sampled at least every `min(500 ms, timeout/2)`; shorter transients can fall between samples, and a server that is no longer running is not sampled. The server is not stopped. |
+| `reactor_stalls` | The accept thread's watchdog observed a live reactor whose last completed loop iteration was older than `stall_timeout_ms`. One increment per episode, not per sample: the episode ends when the reactor has made progress for a full window again. Sampled at least every `min(500 ms, timeout/2)`; shorter transients can fall between samples, and a server that is no longer running is not sampled. The server is not stopped. |
 | `reactor_stall_skips` | A new connection that would have gone to a stalled reactor went to a live one instead. Counted once per connection, not once per reactor passed over. Zero while the watchdog is off, and zero when every reactor is stalled: the accept loop then takes the bad hand-off rather than refusing the connection. |
 | `handler_installs_refused` | `set_message_handler`, `set_conn_state_handler` or `set_close_handler` was called while the server was not fully stopped, or the install itself failed, and the handler was left unchanged. Handlers are read by every worker without synchronization, so installing one while they run is a data race rather than a reconfiguration. |
 | `accept_errors` | `accept4` failed with `EMFILE`/`ENFILE`. `EMFILE` is answered with the reserved descriptor; `ENFILE` is not, and the accept round backs off and returns to `epoll_wait`. Other `accept4` errors end the round without incrementing this counter. |
