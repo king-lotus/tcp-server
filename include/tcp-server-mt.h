@@ -54,18 +54,18 @@ namespace tcp_server {
 
 // ==================== Syscall seam ====================
 // The five syscalls whose failure paths used to need a live socket, a fork or
-// a lowered rlimit are called through this type rather than directly. The
-// eventfd wake write joins them not because it needs a failure injection, but
-// because counting it is how a test proves wakeup coalescing without adding a
-// production counter to every reactor. The production policy is a set of
-// static inline forwarders: one direct call, no virtual, no pointer, no branch,
-// no per-server state. Test builds replace the whole type before including
-// this header (see verify/syscall_seam_policy.h), which lets a suite decide the
-// errno and return value of any single call.
+// a lowered rlimit are called through this type rather than directly. The even-
+// tfd wake write joins them not because it needs a failure injection, but beca-
+// use counting it is how a test proves wakeup coalescing without adding a prod-
+// uction counter to every reactor. The production policy is a set of static in-
+// line forwarders: one direct call, no virtual, no pointer, no branch, no per--
+// server state. Test builds replace the whole type before including this heade-
+// r (see verify/syscall_seam_policy.h), which lets a suite decide the errno an-
+// d return value of any single call.
 //
-// Replacement is compile-time, so every translation unit in one binary must
-// see the same policy -- the alias is the ODR boundary, exactly as the
-// class layout is. Do not define TCP_SERVER_SYSCALL_POLICY in only some TUs.
+// Replacement is compile-time, so every translation unit in one binary must se-
+// e the same policy -- the alias is the ODR boundary, exactly as the class lay-
+// out is. Do not define TCP_SERVER_SYSCALL_POLICY in only some TUs.
 struct default_syscall_policy {
     static ssize_t recv(int fd, void* buf, size_t len, int flags) noexcept {
         return ::recv(fd, buf, len, flags);
@@ -98,16 +98,16 @@ using syscall_policy = default_syscall_policy;
 
 // ==================== I/O backend ====================
 // Readiness polling and wakeups go through this compile-time policy instead of
-// epoll and eventfd directly. The default backend is a concrete, non-virtual
-// type: each loop owns one instance (poller fd plus wake eventfd) and calls
-// inline methods, so there is no dispatch cost and no shared state. A test or
-// another platform backend can replace the whole type before including this
-// header by defining TCP_SERVER_IO_BACKEND; every translation unit in one
-// binary must see the same backend, the same ODR rule as the syscall policy.
+// epoll and eventfd directly. The default backend is a concrete, non-virtual t-
+// ype: each loop owns one instance (poller fd plus wake eventfd) and calls inl-
+// ine methods, so there is no dispatch cost and no shared state. A test or ano-
+// ther platform backend can replace the whole type before including this heade-
+// r by defining TCP_SERVER_IO_BACKEND; every translation unit in one binary mu-
+// st see the same backend, the same ODR rule as the syscall policy.
 //
 // Events carry backend-neutral readiness bits and a 64-bit tag. Reactor events
-// use the connection id as tag (0 is the wake tag); the accept loop uses
-// ACCEPT_LISTEN_TAG for the listener and the wake tag for its eventfd.
+// use the connection id as tag (0 is the wake tag); the accept loop uses ACCEP-
+// T_LISTEN_TAG for the listener and the wake tag for its eventfd.
 enum io_ready : uint32_t {
     io_read   = 1u << 0,
     io_write  = 1u << 1,
@@ -254,16 +254,16 @@ constexpr uint32_t MAX_FRAME_PAYLOAD = TCP_SERVER_MAX_FRAME_PAYLOAD;
 #else
 constexpr uint32_t MAX_FRAME_PAYLOAD = 64 * 1024;
 #endif
-// The largest frame that can appear on the wire: one header plus the maximum
-// payload. Buffers that must hold any legal frame are sized from this rather
-// than from a rounded number that happens to be close.
+// The largest frame that can appear on the wire: one header plus the maximum p-
+// ayload. Buffers that must hold any legal frame are sized from this rather th-
+// an from a rounded number that happens to be close.
 constexpr size_t   MAX_FRAME_SIZE = FRAME_HEADER_SIZE + MAX_FRAME_PAYLOAD;
 
-// Event tags. A reactor's wake eventfd uses REACTOR_WAKE_TAG; connection ids
-// start at 1 (next_conn_id_), so 0 can never name a connection. Events carry
-// the id rather than the fd, which is what makes a stale event unable to alias
-// a connection that recycled the descriptor number. The accept loop has its
-// own backend and uses ACCEPT_LISTEN_TAG for the listener.
+// Event tags. A reactor's wake eventfd uses REACTOR_WAKE_TAG; connection ids s-
+// tart at 1 (next_conn_id_), so 0 can never name a connection. Events carry th-
+// e id rather than the fd, which is what makes a stale event unable to alias a
+// connection that recycled the descriptor number. The accept loop has its own
+// backend and uses ACCEPT_LISTEN_TAG for the listener.
 constexpr uint64_t REACTOR_WAKE_TAG = 0;
 constexpr uint64_t ACCEPT_LISTEN_TAG = 1;
 
@@ -296,17 +296,17 @@ inline void write_frame_header(uint8_t* out, frame_type type,
 }
 
 // The eight header bytes are the only part of a frame whose meaning has to be
-// decided before the payload arrives. Decoding them is a pure function: same
-// bytes and same policy flag, same answer, no I/O, no counters, no allocation.
-// reactor::parse_frames maps the result onto stats and close reasons; a
-// fuzz target can call this directly on arbitrary bytes without a socket, a
-// reactor, or a live connection.
+// decided before the payload arrives. Decoding them is a pure function: same b-
+// ytes and same policy flag, same answer, no I/O, no counters, no allocation.
+// reactor::parse_frames maps the result onto stats and close reasons; a fuzz t-
+// arget can call this directly on arbitrary bytes without a socket, a reactor,
+// or a live connection.
 //
 // The order of the checks is part of the protocol. A bad magic rejects first;
-// an unknown type is decided before the length, because a foreign header's
-// length field is not ours to interpret and waiting for its payload would let
-// the peer hold a connection and a full frame of buffer until the assembly
-// deadline. Only then is the length checked against MAX_FRAME_PAYLOAD.
+// an unknown type is decided before the length, because a foreign header's len-
+// gth field is not ours to interpret and waiting for its payload would let the
+// peer hold a connection and a full frame of buffer until the assembly deadlin-
+// e. Only then is the length checked against MAX_FRAME_PAYLOAD.
 enum class header_status : uint8_t {
     need_more,        // fewer than FRAME_HEADER_SIZE bytes were supplied
     ok,               // a complete, acceptable header
@@ -324,11 +324,11 @@ struct decoded_header {
     uint32_t   len  = 0;
 };
 
-// `n` is the number of readable bytes, and may be smaller than the header:
-// that is need_more, not an error. `p` is not read in that case, so a fuzz
-// target may pass nullptr with n == 0. When allow_unknown_types is set, an
-// unrecognised type is reported as DATA -- the same delivery the reactor gave
-// it before this function existed.
+// `n` is the number of readable bytes, and may be smaller than the header: tha-
+// t is need_more, not an error. `p` is not read in that case, so a fuzz target
+// may pass nullptr with n == 0. When allow_unknown_types is set, an unrecognis-
+// ed type is reported as DATA -- the same delivery the reactor gave it before
+// this function existed.
 inline decoded_header decode_header(const uint8_t* p, size_t n,
                                     bool allow_unknown_types) noexcept {
     if (n < FRAME_HEADER_SIZE) return {};
@@ -408,14 +408,14 @@ struct fd_guard {
     explicit operator bool() const noexcept { return fd >= 0; }
 };
 
-// Per-reactor counters and watchdog state: many readers (reactor_stats() and
-// the accept thread) and, for most fields, one writer -- the reactor. The two
-// watchdog fields are the exception: the accept thread writes those, because
-// the whole point is to observe a reactor that has stopped running. Every field
-// is atomic. One cache line each: the counters are touched once per loop
-// iteration by their reactor, and adjacent reactors must not share the line.
-// The traffic counters are cumulative since construction, like server_stats;
-// only the per-run fields are reset by start().
+// Per-reactor counters and watchdog state: many readers (reactor_stats() and t-
+// he accept thread) and, for most fields, one writer -- the reactor. The two w-
+// atchdog fields are the exception: the accept thread writes those, because th-
+// e whole point is to observe a reactor that has stopped running. Every field
+// is atomic. One cache line each: the counters are touched once per loop itera-
+// tion by their reactor, and adjacent reactors must not share the line. The tr-
+// affic counters are cumulative since construction, like server_stats; only th-
+// e per-run fields are reset by start().
 struct alignas(64) reactor_slot {
     std::atomic<uint64_t> frames_recv{0};
     std::atomic<uint64_t> frames_sent{0};
@@ -607,21 +607,21 @@ class ring_buffer {
 };
 
 // ==================== Buffer pool ====================
-// One pool per reactor per buffer size. All connections on a reactor use the
-// same two capacities, so no size classes are needed. Storage is carved from
-// ~1 MiB, 64-byte-aligned chunks into fixed-size slots; free stacks and chunk
-// links live out of band, so no metadata is ever written into slot pages. The
-// pool is mutex-protected because the last shared_ptr to a connection can be
-// released on a caller thread, not only the owner reactor; the lock is taken
-// only at accept and teardown, never on the read/write path.
+// One pool per reactor per buffer size. All connections on a reactor use the s-
+// ame two capacities, so no size classes are needed. Storage is carved from ~1
+// MiB, 64-byte-aligned chunks into fixed-size slots; free stacks and chunk lin-
+// ks live out of band, so no metadata is ever written into slot pages. The poo-
+// l is mutex-protected because the last shared_ptr to a connection can be rele-
+// ased on a caller thread, not only the owner reactor; the lock is taken only
+// at accept and teardown, never on the read/write path.
 //
 // Retention: a released slot goes back to its chunk. When a chunk has no live
-// slots and the pool holds more than keep slots, the whole chunk is returned
-// to the allocator, so a burst's peak memory is not pinned forever. keep is a
-// slot budget rounded down to whole chunks; 0 means one whole chunk. That
-// bounds retention by chunk size instead of pinning 256 slots of a 64KB
-// buffer. free_count() reports slots still held and can transiently exceed
-// keep while chunks with live slots have holes.
+// slots and the pool holds more than keep slots, the whole chunk is returned t-
+// o the allocator, so a burst's peak memory is not pinned forever. keep is a s-
+// lot budget rounded down to whole chunks; 0 means one whole chunk. That bound-
+// s retention by chunk size instead of pinning 256 slots of a 64KB buffer. fre-
+// e_count() reports slots still held and can transiently exceed keep while chu-
+// nks with live slots have holes.
 class buffer_pool {
  public:
     buffer_pool() noexcept = default;
@@ -784,8 +784,8 @@ class buffer_pool {
 };
 
 // ==================== Latency histograms (opt-in) ====================
-// A fixed 12-bucket power-of-two histogram. Readers may sample while workers
-// add; there is no allocation and no floating point on the hot path.
+// A fixed 12-bucket power-of-two histogram. Readers may sample while workers a-
+// dd; there is no allocation and no floating point on the hot path.
 class latency_histogram {
  public:
     static constexpr size_t k_buckets = 12;
@@ -825,8 +825,8 @@ class latency_histogram {
     std::atomic<uint64_t> samples_{0};
 };
 
-// All three sample points need the same conversion and the same lower clamp;
-// keeping it in one place stops the histograms disagreeing at zero.
+// All three sample points need the same conversion and the same lower clamp; k-
+// eeping it in one place stops the histograms disagreeing at zero.
 inline uint64_t elapsed_us(std::chrono::steady_clock::time_point from,
                            std::chrono::steady_clock::time_point to) noexcept {
     const int64_t us = std::chrono::duration_cast<std::chrono::microseconds>(
@@ -842,8 +842,8 @@ inline uint64_t overdue_us(std::chrono::steady_clock::time_point from,
 }
 
 namespace detail {
-// One scoped sample: the destructor records on every exit path, including an
-// exception, and a null histogram is inert without even a clock read.
+// One scoped sample: the destructor records on every exit path, including an e-
+// xception, and a null histogram is inert without even a clock read.
 class latency_sample {
  public:
     explicit latency_sample(latency_histogram* h) noexcept
@@ -1072,10 +1072,10 @@ enum class send_result : int {
 class server;
 class reactor;
 
-// Live connection count per numeric peer address. The accept thread is the
-// only acquirer, but release runs wherever teardown does, so the count is
-// mutex-protected. Entries are erased at zero: a table that only ever grew
-// would itself be the denial of service it exists to prevent.
+// Live connection count per numeric peer address. The accept thread is the onl-
+// y acquirer, but release runs wherever teardown does, so the count is mutex-p-
+// rotected. Entries are erased at zero: a table that only ever grew would itse-
+// lf be the denial of service it exists to prevent.
 struct ip_admission {
     std::mutex mutex;
     std::unordered_map<std::string, size_t> counts;
@@ -1104,14 +1104,14 @@ struct ip_admission {
     }
 };
 
-// One reservation follows a socket from the accept queue through connection
-// lifetime. It is move-only and lives inline in the handoff task and then the
-// connection, so admission costs no heap allocation; every failure/discard path
-// releases through reset() or the destructor, exactly once.
-// The RMWs are relaxed, same policy as every other gauge: RMW cannot lose an
-// update, nothing non-atomic is published through the count, and the accept
-// loop's cap check is advisory by nature (the load races the reservation by
-// definition). The ++/-- operator forms would quietly mean seq_cst.
+// One reservation follows a socket from the accept queue through connection li-
+// fetime. It is move-only and lives inline in the handoff task and then the co-
+// nnection, so admission costs no heap allocation; every failure/discard path
+// releases through reset() or the destructor, exactly once. The RMWs are relax-
+// ed, same policy as every other gauge: RMW cannot lose an update, nothing non-
+// atomic is published through the count, and the accept loop's cap check is ad-
+// visory by nature (the load races the reservation by definition). The ++/-- o-
+// perator forms would quietly mean seq_cst.
 struct admission_ticket {
     std::atomic<size_t>* count = nullptr;
     std::atomic<size_t>* bytes = nullptr;
@@ -1189,8 +1189,8 @@ struct admission_ticket {
 // sharing the 0: the while-loop ending because wbuf was empty, and EPIPE. The
 // first means every queued byte reached the kernel and the caller should go on
 // to whatever comes next; the second means not one more byte will ever leave,
-// and treating them alike is what put the connection's fate in the hands of
-// `wbuf.empty()` at each call site -- a fact none of them said out loud.
+// and treating them alike is what put the connection's fate in the hands of `w-
+// buf.empty()` at each call site -- a fact none of them said out loud.
 enum class drain_outcome {
     drained,   // wbuf is empty: everything owed has reached the kernel
     stalled,   // fair-share budget spent, or EAGAIN: io_write will resume it
@@ -1198,8 +1198,8 @@ enum class drain_outcome {
     error,     // any other failure: fatal
 };
 
-// What the close FSM tells the reactor to do next. The FSM decides, the reactor
-// performs the effect and feeds the result back as the next event.
+// What the close FSM tells the reactor to do next. The FSM decides, the reacto-
+// r performs the effect and feeds the result back as the next event.
 enum class close_action {
     none,
     drain_input,        // serve buffered input (run handle_read)
@@ -1242,26 +1242,26 @@ enum class close_action {
 //          to land (none | close | peer_closed).
 //
 // A combination the rules forbid has no enumerator, so it cannot be named, let
-// alone reached: there is no invariant to check because there is nothing to
-// violate. (The rules are listed beside the enum.) What a state carries beyond
-// which state it is -- a stamp, a budget -- is a payload of conn_state, absent
+// alone reached: there is no invariant to check because there is nothing to vi-
+// olate. (The rules are listed beside the enum.) What a state carries beyond w-
+// hich state it is -- a stamp, a budget -- is a payload of conn_state, absent
 // from the states that cannot have it.
 //
 // The transition function is generated: (state, event, guard) -> (next state,
-// close_action, effects). tools/conn_fsm_spec.h holds the rules,
-// tools/gen_conn_fsm.cpp derives the table from them and emits the function,
-// the exhaustive test cases and docs/conn-fsm.md together, so none of the
-// three can drift. conn_sm applies a cell and its payload effects; conn_machine
-// owns one connection's state and its cross-thread channel.
+// close_action, effects). tools/conn_fsm_spec.h holds the rules, tools/gen_con-
+// n_fsm.cpp derives the table from them and emits the function, the exhaustive
+// test cases and docs/conn-fsm.md together, so none of the three can drift. co-
+// nn_sm applies a cell and its payload effects; conn_machine owns one connecti-
+// on's state and its cross-thread channel.
 //
 // Threading: only the owning reactor mutates the state. The phase is mirrored
-// into an atomic on every transition, which is the only part other threads
-// read (send_to, close_connection); close_requests/close_wanted are the
-// cross-thread request channel into the machine and are atomics of their own.
+// into an atomic on every transition, which is the only part other threads rea-
+// d (send_to, close_connection); close_requests/close_wanted are the cross-thr-
+// ead request channel into the machine and are atomics of their own.
 //
-// The machine decides and the reactor performs: events return a close_action
-// (and, where entering a phase implies resuming reads, a read_resume for the
-// reactor to apply), and the reactor feeds the outcome back as the next event.
+// The machine decides and the reactor performs: events return a close_action (-
+// and, where entering a phase implies resuming reads, a read_resume for the re-
+// actor to apply), and the reactor feeds the outcome back as the next event.
 //
 // Events and their preconditions (asserted; "none" means any state):
 //   on_pause, on_resume, on_eof, on_set_write, on_graceful, on_request,
@@ -1286,12 +1286,12 @@ static_assert(static_cast<int>(conn_phase::open) <
 
 enum class read_mode : uint8_t { active = 0, paused, eof };
 
-// One queue round may be spent waiting for replies to land; the kind says which
-// side owns the round (see drain_input_then_close / finish_peer_closed).
+// One queue round may be spent waiting for replies to land; the kind says whic-
+// h side owns the round (see drain_input_then_close / finish_peer_closed).
 enum class close_round : uint8_t { none = 0, close, peer_closed };
 
-// What the machine needs to know about the connection's buffers to decide.
-// Passed in rather than reached for, which is what keeps the transitions pure.
+// What the machine needs to know about the connection's buffers to decide. Pas-
+// sed in rather than reached for, which is what keeps the transitions pure.
 struct conn_facts {
     bool   wbuf_empty = true;
     bool   rbuf_empty = true;
@@ -1299,9 +1299,9 @@ struct conn_facts {
     size_t pending = 0;     // pending_bytes: reserved, not yet in the kernel
 };
 
-// An implied resume of reads, for the reactor to apply (a backend MOD, the
-// frame-assembly deadline shift, the continuation). resumed == false means the
-// connection was not paused and there is nothing to apply.
+// An implied resume of reads, for the reactor to apply (a backend MOD, the fra-
+// me-assembly deadline shift, the continuation). resumed == false means the co-
+// nnection was not paused and there is nothing to apply.
 struct read_resume {
     bool    resumed = false;
     int64_t paused_for_ms = 0;
@@ -2799,8 +2799,8 @@ constexpr conn_step transition(conn_state_id s, conn_event e,
 }
 // ===== END GENERATED =====
 
-// The payloads a state carries: data, not part of which state it is, and
-// structurally absent where the state cannot have it.
+// The payloads a state carries: data, not part of which state it is, and struc-
+// turally absent where the state cannot have it.
 //   stamp_ms  One slot, read two ways, because the two uses never coexist (a
 //             paused connection is never closing). In a read=paused state: when
 //             io_read was dropped. In closing/fin_sent: when the close was
@@ -2862,11 +2862,11 @@ inline bool is_done(const conn_state& s) noexcept {
     const conn_phase p = s.phase();
     return p == conn_phase::fin_sent || p == conn_phase::closed;
 }
-// Whether read-side backpressure may act: only while the read side is still
-// active. A paused connection has nothing left to pause, and an eof connection
-// has no pause transition in the generated table -- pretending it does makes
-// pause_read() silently fail while the caller returns as if it succeeded.
-// Not once a close is parked either, and not inside a serving round.
+// Whether read-side backpressure may act: only while the read side is still ac-
+// tive. A paused connection has nothing left to pause, and an eof connection h-
+// as no pause transition in the generated table -- pretending it does makes pa-
+// use_read() silently fail while the caller returns as if it succeeded. Not on-
+// ce a close is parked either, and not inside a serving round.
 inline bool backpressure_applies(const conn_state& s) noexcept {
     const conn_phase p = s.phase();
     const bool may_pause = (p == conn_phase::open ||
@@ -2881,8 +2881,8 @@ inline bool carries_stamp(conn_state_id id) noexcept {
            p == conn_phase::fin_sent;
 }
 
-// Apply one cell of the generated table and its payload effects. The table
-// decides whether a payload moves; this decides what it moves to.
+// Apply one cell of the generated table and its payload effects. The table dec-
+// ides whether a payload moves; this decides what it moves to.
 inline conn_step step(conn_state& s, conn_event e, guard g,
                       const conn_inputs& in,
                       read_resume* resumed = nullptr) noexcept {
@@ -2912,8 +2912,8 @@ inline conn_step step(conn_state& s, conn_event e, guard g,
 
 // ----- read side -----
 
-// Take io_read away. False when it may not (already paused, peer FIN seen,
-// closed, parked, or inside a serving round): the caller does nothing.
+// Take io_read away. False when it may not (already paused, peer FIN seen, clo-
+// sed, parked, or inside a serving round): the caller does nothing.
 inline bool on_pause(conn_state& s, int64_t now) noexcept {
     conn_inputs in; in.now = now;
     const conn_state_id before = s.id;
@@ -2948,8 +2948,8 @@ inline bool on_set_write(conn_state& s, bool armed) noexcept {
     return s.id != before;
 }
 
-// The I/O readiness interest set this state asks for. The only place it is
-// derived.
+// The I/O readiness interest set this state asks for. The only place it is der-
+// ived.
 inline uint32_t interest(const conn_state& s) noexcept {
     uint32_t ev = 0;
     if (s.read() == read_mode::active) ev |= io_read;
@@ -2959,9 +2959,9 @@ inline uint32_t interest(const conn_state& s) noexcept {
 
 // ----- close protocol -----
 
-// A graceful close that parks now (close_conn graceful, idle timeout).
-// Idempotent: once closed or FINed there is nothing left to park. Entering
-// closing resumes a paused connection -- the combination is not a state.
+// A graceful close that parks now (close_conn graceful, idle timeout). Idempot-
+// ent: once closed or FINed there is nothing left to park. Entering closing re-
+// sumes a paused connection -- the combination is not a state.
 inline close_step on_graceful(conn_state& s, int64_t now) noexcept {
     conn_inputs in; in.now = now;
     close_step st;
@@ -2970,9 +2970,9 @@ inline close_step on_graceful(conn_state& s, int64_t now) noexcept {
     return st;
 }
 
-// A public close (close_connection / stop_gracefully): serve buffered input
-// first, so answers to already-arrived requests still reach the peer. Resumes
-// a paused connection, because serving the backlog is the whole point.
+// A public close (close_connection / stop_gracefully): serve buffered input fi-
+// rst, so answers to already-arrived requests still reach the peer. Resumes a
+// paused connection, because serving the backlog is the whole point.
 inline close_step on_request(conn_state& s, const conn_facts& f,
                              int64_t now) noexcept {
     conn_inputs in;
@@ -2984,8 +2984,8 @@ inline close_step on_request(conn_state& s, const conn_facts& f,
     return st;
 }
 
-// Bracket a serving round. A no-op outside draining/closing, where a round
-// cannot exist.
+// Bracket a serving round. A no-op outside draining/closing, where a round can-
+// not exist.
 inline void on_round_begin(conn_state& s) noexcept {
     // requires: reads are not paused -- on_request resumed them.
     assert(s.read() != read_mode::paused);
@@ -2995,8 +2995,8 @@ inline void on_round_end(conn_state& s) noexcept {
     step(s, conn_event::round_end, guard::none, conn_inputs{});
 }
 
-// A serving round finished. served is the frame count, dealt the bytes this
-// round took off the budget.
+// A serving round finished. served is the frame count, dealt the bytes this ro-
+// und took off the budget.
 inline close_action on_input_drained(conn_state& s, const conn_facts& f,
                                      int served,
                                      int64_t dealt) noexcept {
@@ -3013,8 +3013,8 @@ inline close_action on_input_drained(conn_state& s, const conn_facts& f,
     return step(s, conn_event::input_drained, g, in).action;
 }
 
-// Re-decide after the input-defer hand-off failed: drain_input is off the table
-// and served was > 0, so what remains is the park decision.
+// Re-decide after the input-defer hand-off failed: drain_input is off the tabl-
+// e and served was > 0, so what remains is the park decision.
 inline close_action on_input_defer_failed(conn_state& s) noexcept {
     // requires: on_input_drained just answered defer_drain_input.
     assert(s.budget >= 0);
@@ -3023,8 +3023,8 @@ inline close_action on_input_defer_failed(conn_state& s) noexcept {
 }
 
 // What to do after a wbuf drain. dead/error end the connection; stalled leaves
-// the rest to a later io_write; drained means wbuf is empty and the close
-// decision (FIN or otherwise) is made by the caller.
+// the rest to a later io_write; drained means wbuf is empty and the close deci-
+// sion (FIN or otherwise) is made by the caller.
 inline close_action on_drain_result(drain_outcome r) noexcept {
     if (r == drain_outcome::error || r == drain_outcome::dead)
         return close_action::close_abort;
@@ -3033,9 +3033,9 @@ inline close_action on_drain_result(drain_outcome r) noexcept {
 }
 
 // The peer FINed (read is already eof). A productive wbuf means it is not our
-// turn yet: the caller parks, handle_write resumes this once the bytes are out.
-// defer_peer_closed spends the one allowed queue round waiting for replies to
-// land; otherwise FIN (if we are closing) or tear down.
+// turn yet: the caller parks, handle_write resumes this once the bytes are
+// out. defer_peer_closed spends the one allowed queue round waiting for replie-
+// s to land; otherwise FIN (if we are closing) or tear down.
 inline close_action on_peer_fin(conn_state& s, const conn_facts& f) noexcept {
     assert(s.read() == read_mode::eof);
     const guard g = peer_guard(f.wbuf_empty, f.pending > 0);
@@ -3058,9 +3058,9 @@ inline bool on_closed(conn_state& s) noexcept {
 
 }  // namespace conn_sm
 
-// The machine a connection owns: the pure state above, its published phase,
-// the cross-thread request channel, and a read-only view of the buffers the
-// decisions are taken against (set once by attach()).
+// The machine a connection owns: the pure state above, its published phase, th-
+// e cross-thread request channel, and a read-only view of the buffers the deci-
+// sions are taken against (set once by attach()).
 class conn_machine {
  public:
     conn_machine() noexcept = default;
@@ -3414,10 +3414,10 @@ struct connection {
     }
 };
 
-// One closed connection, held until its close callback has run. The conn is
-// kept here on purpose: a deferred callback must not observe a connection that
-// has already been destroyed, and peer/reason are copied out because the
-// caller's `reason` is borrowed for that one call.
+// One closed connection, held until its close callback has run. The conn is ke-
+// pt here on purpose: a deferred callback must not observe a connection that h-
+// as already been destroyed, and peer/reason are copied out because the caller'
+// s `reason` is borrowed for that one call.
 struct closed_conn {
     std::shared_ptr<connection> conn;
     uint64_t              id     = 0;
@@ -3427,13 +3427,13 @@ struct closed_conn {
 
 // ==================== Connection table ====================
 // One reactor's live connections plus a one-bit-per-bucket index of where they
-// are. The map is pre-sized for max_connections, so a reactor configured for
-// far more connections than it holds must not walk every empty bucket: the
-// sweep asks for the next populated bucket instead. Keeping the index here, on
-// insert and erase, is the point -- the invariant lives in one class rather
-// than at every map call site. A rehash moves every bucket and invalidates the
-// index; the sweep's ensure() rebuilds it, and a failed rebuild leaves it
-// unusable so the sweep falls back to scanning bucket by bucket.
+// are. The map is pre-sized for max_connections, so a reactor configured for f-
+// ar more connections than it holds must not walk every empty bucket: the swee-
+// p asks for the next populated bucket instead. Keeping the index here, on ins-
+// ert and erase, is the point -- the invariant lives in one class rather than
+// at every map call site. A rehash moves every bucket and invalidates the inde-
+// x; the sweep's ensure() rebuilds it, and a failed rebuild leaves it unusable
+// so the sweep falls back to scanning bucket by bucket.
 class conn_table {
  public:
     using map_type = std::unordered_map<uint64_t, std::shared_ptr<connection>>;
@@ -3558,16 +3558,16 @@ class conn_table {
 };
 
 // ==================== Sweep cursor ====================
-// One reactor's position in a sliced deadline-sweep cycle. A cycle visits
-// every live connection once per tick_ms; the cursor owns where the cycle is,
-// how it divides the period, when the next slice is due, and both ways to
-// walk the table (the bucket index, and the bounded bucket scan used when the
-// index is unusable). The table owns the storage and the index.
+// One reactor's position in a sliced deadline-sweep cycle. A cycle visits ever-
+// y live connection once per tick_ms; the cursor owns where the cycle is, how
+// it divides the period, when the next slice is due, and both ways to walk the
+// table (the bucket index, and the bounded bucket scan used when the index is
+// unusable). The table owns the storage and the index.
 //
 // A slice stops only at a bucket boundary. That is the finest checkpoint that
-// survives between slices: the connections a slice selects are closed before
-// the next slice runs, so no iterator into the table may outlive its slice.
-// The overshoot is therefore one bucket's chain, not one slice's worth.
+// survives between slices: the connections a slice selects are closed before t-
+// he next slice runs, so no iterator into the table may outlive its slice. The
+// overshoot is therefore one bucket's chain, not one slice's worth.
 class sweep_cursor {
  public:
     sweep_cursor(conn_table& table, int tick_ms) noexcept
@@ -3687,13 +3687,13 @@ class sweep_cursor {
 };
 
 // ==================== Tick sweep classification ====================
-// Which bucket of the sweep's walk a connection belongs in. The five buckets
-// used to exist only as five push_back + continue pairs inside the walk, which
-// made their priority the statement order -- readable once and testable only
-// through a live reactor and a clock. Naming the outcome puts that order in
-// one place that a test can call with a connection it built itself and no
-// sockets at all; no suite does so today, so this stays a pure, directly
-// callable seam rather than a claim that one exercises it.
+// Which bucket of the sweep's walk a connection belongs in. The five buckets u-
+// sed to exist only as five push_back + continue pairs inside the walk, which
+// made their priority the statement order -- readable once and testable only t-
+// hrough a live reactor and a clock. Naming the outcome puts that order in one
+// place that a test can call with a connection it built itself and no sockets
+// at all; no suite does so today, so this stays a pure, directly callable seam
+// rather than a claim that one exercises it.
 namespace detail {
 
 enum class sweep_action {
@@ -3706,8 +3706,8 @@ enum class sweep_action {
 };
 
 // One slice's worth of inputs, so the classifier never reads the clock or the
-// live config: those are read once, at the top of do_tick, and shared by the
-// whole slice -- two connections cannot disagree about which instant it is.
+// live config: those are read once, at the top of do_tick, and shared by the w-
+// hole slice -- two connections cannot disagree about which instant it is.
 struct sweep_ctx {
     int64_t now           = 0;  // ms, one clock read per slice
     int64_t cutoff        = 0;  // now - idle_timeout_ms
@@ -3716,17 +3716,17 @@ struct sweep_ctx {
     size_t  low_watermark = 0;  // read low mark, bytes
 };
 
-// `close_claimed` is the close_connection() flag already consumed by the
-// caller: claiming it is a mutation that its owner must perform, so everything
-// below is a function of the connection's own state.
+// `close_claimed` is the close_connection() flag already consumed by the calle-
+// r: claiming it is a mutation that its owner must perform, so everything belo-
+// w is a function of the connection's own state.
 //
-// Priority is the order of the returns. A requested close outranks the
-// deadline sweeps, but a connection already closing owns its own timeline: a
-// stale claim there is not a second close, so it falls through to the closing
-// branch; a close outranks read resumption; resumption outranks the idle clock
-// (a paused connection is not receiving by design, and it is resumed this tick
-// anyway); and the idle clock outranks the frame deadline (a quiet peer is
-// idle, a peer still sending is stalled).
+// Priority is the order of the returns. A requested close outranks the deadlin-
+// e sweeps, but a connection already closing owns its own timeline: a stale cl-
+// aim there is not a second close, so it falls through to the closing branch;
+// a close outranks read resumption; resumption outranks the idle clock (a paus-
+// ed connection is not receiving by design, and it is resumed this tick
+// anyway); and the idle clock outranks the frame deadline (a quiet peer is idl-
+// e, a peer still sending is stalled).
 inline sweep_action classify_sweep(const connection& c,
                                    const sweep_ctx& ctx,
                                    bool close_claimed) noexcept {
@@ -4099,11 +4099,11 @@ inline constexpr reactor::dispatch_table reactor::k_task_dispatch = (
     reactor::make_task_dispatch(std::make_index_sequence<
         std::variant_size_v<reactor::queue_task>>{}));
 
-// Accepted sockets inherit these options from the listening socket on Linux.
-// Setting them once on the listener removes five setsockopts from the accept
-// hot path; POSIX leaves option inheritance implementation-defined, so
-// prepare_accept() probes the first admitted socket and falls back to
-// per-connection calls when the socket did not inherit them.
+// Accepted sockets inherit these options from the listening socket on Linux. S-
+// etting them once on the listener removes five setsockopts from the accept ho-
+// t path; POSIX leaves option inheritance implementation-defined, so prepare_a-
+// ccept() probes the first admitted socket and falls back to per-connection ca-
+// lls when the socket did not inherit them.
 inline void apply_accept_options(int fd) noexcept {
     int one = 1;
     int ka_idle = 30, ka_intvl = 10, ka_cnt = 3;
@@ -4134,15 +4134,15 @@ inline bool accept_options_inherited(int fd) noexcept {
 // Builds the connection's display name ("host:service") and the key the per-IP
 // cap uses. A dual-stack listener reports IPv4 peers as ::ffff:a.b.c.d, which
 // is stripped so spelling cannot bypass the cap. IPv6 is keyed by /64: the low
-// 64 bits are the peer's to choose, and a full-address key hands anyone with
-// one /64 a fresh slot per connection. A link-local scope suffix ("%eth0")
-// names an interface, not an address, so it is cut before parsing. getnameinfo
-// and allocation failure both leave the "unknown" keys, which the cap then
-// treats as one peer. A null ip_key skips the per-IP key entirely, which is the
-// default when no cap is configured.
-// Not noexcept on purpose: if resetting the keys after a failed assignment
-// itself throws, the accept loop's catch must see it and reject the connection
-// rather than have std::terminate take every connection with it.
+// 64 bits are the peer's to choose, and a full-address key hands anyone with o-
+// ne /64 a fresh slot per connection. A link-local scope suffix ("%eth0") name-
+// s an interface, not an address, so it is cut before parsing. getnameinfo and
+// allocation failure both leave the "unknown" keys, which the cap then treats
+// as one peer. A null ip_key skips the per-IP key entirely, which is the defau-
+// lt when no cap is configured. Not noexcept on purpose: if resetting the keys
+// after a failed assignment itself throws, the accept loop's catch must see it
+// and reject the connection rather than have std::terminate take every connect-
+// ion with it.
 inline void format_peer(const struct sockaddr_storage& ss,
                                        socklen_t slen, std::string* peer,
                                        std::string* ip_key) {
@@ -5152,14 +5152,14 @@ inline void reactor::drain_wakeup() noexcept {
 }
 
 // Runs the queued cross-thread tasks and delivers the close notifications they
-// produce. The per-task flush is what lets a callback's stop() take effect
-// before the rest of the batch, and keeps a close notification from waiting
-// behind unrelated tasks. The final flush is unconditional: a callback run by
-// the event-dispatch flush can synchronously tear down another connection
-// (send_to's fast path failing epoll_ctl), and that notification must not wait
-// for the next loop iteration. One batch is delivered per flush; a callback
-// that closes yet another connection defers that new notification to the next
-// pass, rather than looping inside this one.
+// produce. The per-task flush is what lets a callback's stop() take effect bef-
+// ore the rest of the batch, and keeps a close notification from waiting behin-
+// d unrelated tasks. The final flush is unconditional: a callback run by the e-
+// vent-dispatch flush can synchronously tear down another connection (send_to'-
+// s fast path failing epoll_ctl), and that notification must not wait for the
+// next loop iteration. One batch is delivered per flush; a callback that close-
+// s yet another connection defers that new notification to the next pass, rath-
+// er than looping inside this one.
 inline void reactor::process_pending() noexcept {
     {
         std::lock_guard<std::mutex> lk(pending_mutex_);
@@ -5473,11 +5473,11 @@ inline void reactor::handle_task(send_task& task) noexcept {
     arm_write(c);
 }
 
-// The owner-thread half of send_to(). A message handler already runs on the
-// reactor that owns the connection, so the frame can go into wbuf without the
-// global submission/connection locks, the task queue, its eventfd wakeup, or
-// the frame vector the queued path allocates. The queue is still the only path
-// for application threads and for connections owned by another reactor.
+// The owner-thread half of send_to(). A message handler already runs on the re-
+// actor that owns the connection, so the frame can go into wbuf without the gl-
+// obal submission/connection locks, the task queue, its eventfd wakeup, or the
+// frame vector the queued path allocates. The queue is still the only path for
+// application threads and for connections owned by another reactor.
 inline bool reactor::try_send_local(server* expected,
                                      uint64_t id, const void* data, size_t len,
                                      send_result* out) noexcept {
@@ -5608,11 +5608,11 @@ inline void reactor::handle_task(park_close_task& task) noexcept {
     park_close(keep.get(), "requested");
 }
 
-// The one place that turns the connection's interest state into a backend
-// registration. Every writer goes through it, or a pause can be silently
-// undone: arm_write used to set io_read unconditionally, and resume_read on a
-// peer-FIN'd parked socket would restore the busy-poll the park is there to
-// avoid. fail_reason names the caller for the epoll_ctl_errors close.
+// The one place that turns the connection's interest state into a backend regi-
+// stration. Every writer goes through it, or a pause can be silently undone: a-
+// rm_write used to set io_read unconditionally, and resume_read on a peer-FIN'-
+// d parked socket would restore the busy-poll the park is there to avoid. fail_
+// reason names the caller for the epoll_ctl_errors close.
 inline void reactor::apply_interest(connection* c,
                                         const char* fail_reason) noexcept {
     if (c->fd < 0) return;
@@ -5673,8 +5673,8 @@ inline void reactor::disarm_write(connection* c) noexcept {
 }
 
 // Stop reading from the kernel: the peer has more requests than we are willing
-// to have in flight. Dropping io_read is what applies TCP backpressure; the
-// read side resumes from the drain or from the tick fallback.
+// to have in flight. Dropping io_read is what applies TCP backpressure; the re-
+// ad side resumes from the drain or from the tick fallback.
 inline void reactor::pause_read(connection* c) noexcept {
     state_guard guard(c);
     // The machine refuses when a pause may not happen: already paused, peer
@@ -5692,9 +5692,9 @@ inline void reactor::resume_read(connection* c) noexcept {
     apply_resume(c, c->sm.on_resume(now_ms()));
 }
 
-// The reactor's half of a resume, for both the explicit one above and the one a
-// close implies (the machine resumes a paused connection as it enters closing
-// or draining, because the combination is not a state).
+// The reactor's half of a resume, for both the explicit one above and the one
+// a close implies (the machine resumes a paused connection as it enters closin-
+// g or draining, because the combination is not a state).
 inline void reactor::apply_resume(connection* c,
                                       const read_resume& r) noexcept {
     if (!r.resumed) return;
@@ -5792,9 +5792,9 @@ inline drain_outcome reactor::drain_wbuf(connection* c) noexcept {
     return drain_outcome::drained;
 }
 
-// Reads and parsing interleave under a per-call budget: no single client can
-// own this reactor, and a full rbuf that still holds whole frames is never
-// mistaken for a peer that has gone quiet.
+// Reads and parsing interleave under a per-call budget: no single client can o-
+// wn this reactor, and a full rbuf that still holds whole frames is never mist-
+// aken for a peer that has gone quiet.
 inline int reactor::handle_read(connection* c) noexcept {
     state_guard guard(c);
     unschedule_read(c);
@@ -5924,23 +5924,23 @@ inline int reactor::handle_read(connection* c) noexcept {
 }
 
 // A connection's service window: read what it sent, run its handlers, and put
-// the replies on the wire before the reactor looks at the next ready
-// connection.
+// the replies on the wire before the reactor looks at the next ready connectio-
+// n.
 //
 // Without this the replies waited for io_write: arm_write() cost an epoll_ctl,
-// the write happened one epoll_wait later -- after every other connection in
-// the batch had been read -- and disarm_write() cost another epoll_ctl. A
-// request's service time grew with the number of requests that arrived with it
-// (11 us at 8, 84 us at 64, 368 us at 256, for a few us of work each), and
-// every response paid three extra syscalls.
+// the write happened one epoll_wait later -- after every other connection in t-
+// he batch had been read -- and disarm_write() cost another epoll_ctl. A reque-
+// st's service time grew with the number of requests that arrived with it (11
+// us at 8, 84 us at 64, 368 us at 256, for a few us of work each), and every r-
+// esponse paid three extra syscalls.
 //
-// Here the eager drain is handle_write() itself, run exactly when io_write
-// would have fired for a write interest this window created: the same drain,
-// the same budget, the same FIN and peer-FIN handling. Whatever does not fit in
-// the socket buffer stays armed and io_write resumes it as before. The window
-// defers the backend registration (defer_interest_), and apply_interest() skips
-// a MOD that changes nothing, so a reply that left in one sendmsg costs no
-// epoll_ctl at all.
+// Here the eager drain is handle_write() itself, run exactly when io_write wou-
+// ld have fired for a write interest this window created: the same drain, the
+// same budget, the same FIN and peer-FIN handling. Whatever does not fit in th-
+// e socket buffer stays armed and io_write resumes it as before. The window de-
+// fers the backend registration (defer_interest_), and apply_interest() skips
+// a MOD that changes nothing, so a reply that left in one sendmsg costs no epo-
+// ll_ctl at all.
 inline void reactor::serve_readable(connection* c) noexcept {
     defer_interest_ = c;
     handle_read(c);
@@ -6046,8 +6046,8 @@ inline void reactor::handle_write(connection* c) noexcept {
     }
 }
 
-// Sends FIN and records it. Reads stay armed: the connection is now waiting for
-// the peer's own FIN (or close_linger_ms, enforced by do_tick).
+// Sends FIN and records it. Reads stay armed: the connection is now waiting fo-
+// r the peer's own FIN (or close_linger_ms, enforced by do_tick).
 inline bool reactor::try_begin_write_shutdown(connection* c) noexcept {
     state_guard guard(c);
     if (c->sm.fin_sent() || c->fd < 0) return c->sm.fin_sent();
@@ -6063,13 +6063,12 @@ inline bool reactor::try_begin_write_shutdown(connection* c) noexcept {
     return true;
 }
 
-// The peer has finished sending (recv returned 0). handle_read reaches this
-// only once no complete frame is left unprocessed -- but "every request has
-// run its handler" is NOT the same as "every reply is in wbuf": submit_send
-// queues a task, so the answers produced by this very batch are still behind
-// us in the queue, reserved in pending_bytes but not yet written. Tearing down
-// here sends an orderly FIN over replies nobody ever sees (case E: 0 of 229432
-// bytes).
+// The peer has finished sending (recv returned 0). handle_read reaches this on-
+// ly once no complete frame is left unprocessed -- but "every request has run
+// its handler" is NOT the same as "every reply is in wbuf": submit_send queues
+// a task, so the answers produced by this very batch are still behind us in th-
+// e queue, reserved in pending_bytes but not yet written. Tearing down here se-
+// nds an orderly FIN over replies nobody ever sees (case E: 0 of 229432 bytes).
 //
 // What happens next depends on what is still owed, in the order that keeps the
 // FIN behind every byte:
@@ -6088,12 +6087,12 @@ inline bool reactor::try_begin_write_shutdown(connection* c) noexcept {
 //      connection open forever.
 //   3. nothing outstanding  -- FIN (if we are closing) and tear down now.
 //
-// This is also the last chance to end the connection. Until it ran, an EOF with
-// nothing else outstanding left the socket registered and idle: the read event
-// had already fired, so nothing was going to fire again, and the connection sat
-// in conns_ until do_tick's linger deadline reached it -- which aborts,
-// because a deadline is all it can be sure of. Every half-close initiated by
-// the peer paid for that with an RST it never earned (P0-5).
+// This is also the last chance to end the connection. Until it ran, an EOF wit-
+// h nothing else outstanding left the socket registered and idle: the read eve-
+// nt had already fired, so nothing was going to fire again, and the connection
+// sat in conns_ until do_tick's linger deadline reached it -- which aborts, be-
+// cause a deadline is all it can be sure of. Every half-close initiated by the
+// peer paid for that with an RST it never earned (P0-5).
 inline void reactor::finish_peer_closed(connection* c) noexcept {
     state_guard guard(c);
     if (c->sm.closed()) return;
@@ -6362,14 +6361,15 @@ inline void reactor::parse_frames(connection* c,
     }
 }
 
-// Single teardown path for "this fd must no longer be visible to this reactor".
-// Registration failures used to roll back by hand, and missed pieces: one path
-// closed the descriptor but left the epoll registration behind, so a recycled
-// fd number could arrive with stale interest attached. Every abort/close path
-// goes through here so those three steps can never drift apart again.
+// Single teardown path for "this fd must no longer be visible to this
+// reactor". Registration failures used to roll back by hand, and missed
+// pieces: one path closed the descriptor but left the epoll registration behin-
+// d, so a recycled fd number could arrive with stale interest attached. Every
+// abort/close path goes through here so those three steps can never drift apar-
+// t again.
 //
-// graceful decides one thing only: whether the close asks for an RST. An
-// orderly close relies on the FIN that the caller already sent via
+// graceful decides one thing only: whether the close asks for an RST. An order-
+// ly close relies on the FIN that the caller already sent via
 // shutdown(SHUT_WR).
 inline void reactor::unregister_conn(connection* c,
                                          bool graceful) noexcept {
@@ -6396,15 +6396,14 @@ inline void reactor::unregister_conn(connection* c,
     c->fd = -1;
 }
 
-// A connection that was accepted and then refused by its own registration --
-// the map insert threw, or on_connection_opened said no. unregister_conn()
-// already took the descriptor and the epoll registration, and used to be the
-// whole of the rollback: the conns_ entry survived it as a
-// conn with fd == -1, not closed and not closing. do_tick then read it as idle
-// and parked a graceful close whose try_begin_write_shutdown() cannot even
-// start (fd < 0), so it died only when the linger expired -- idle_timeout_ms +
-// close_linger_ms after it was already dead -- holding a map entry and an
-// admission slot meanwhile.
+// A connection that was accepted and then refused by its own registration -- t-
+// he map insert threw, or on_connection_opened said no. unregister_conn() alre-
+// ady took the descriptor and the epoll registration, and used to be the whole
+// of the rollback: the conns_ entry survived it as a conn with fd == -1, not c-
+// losed and not closing. do_tick then read it as idle and parked a graceful cl-
+// ose whose try_begin_write_shutdown() cannot even start (fd < 0), so it died
+// only when the linger expired -- idle_timeout_ms + close_linger_ms after it w-
+// as already dead -- holding a map entry and an admission slot meanwhile.
 //
 // Not teardown_closed(): that counts closed (and aborted), and this connection
 // was never accepted, so counting it here would put accepted and closed out of
@@ -6422,17 +6421,18 @@ inline void reactor::discard_rejected_conn(connection* c) noexcept {
     c->admission.reset();
 }
 
-// pending_bytes is reserved when a frame is admitted and released wherever that
-// frame stops being owed: written to the kernel (drain_wbuf), dropped
-// whole (capacity reject, closing connection, refused PONG), or rolled back
-// because the submission failed. The bytes still sitting in wbuf are the case
-// handled here: the connection is going away, so they will never be sent, and
-// the reservation must be subtracted or it leaks for the lifetime of the
-// connection -- and any watermark built on it stays permanently inflated.
+// pending_bytes is reserved when a frame is admitted and released wherever tha-
+// t frame stops being owed: written to the kernel (drain_wbuf), dropped whole (
+// capacity reject, closing connection, refused PONG), or rolled back because t-
+// he submission failed. The bytes still sitting in wbuf are the case handled h-
+// ere: the connection is going away, so they will never be sent, and the reser-
+// vation must be subtracted or it leaks for the lifetime of the connection --
+// and any watermark built on it stays permanently inflated.
 //
-// Bytes still reserved by queued-but-unwritten send tasks are NOT handled here:
-// the send task itself releases them when it runs against a closed connection,
-// so this function must never try to guess at them (it would double-count).
+// Bytes still reserved by queued-but-unwritten send tasks are NOT handled
+// here: the send task itself releases them when it runs against a closed conne-
+// ction, so this function must never try to guess at them (it would double-cou-
+// nt).
 inline void reactor::discard_pending_output(connection* c) noexcept {
     const size_t remaining = c->wbuf.readable();
     if (remaining == 0) return;
@@ -6444,20 +6444,19 @@ inline void reactor::discard_pending_output(connection* c) noexcept {
         remaining, std::memory_order_relaxed);
 }
 
-// Close is split in two on purpose. close_conn() only does the work that is
-// safe to do inside a handler stack frame: unlist, detach the descriptor, drop
-// both maps' references, bump counters. It never destroys the connection (the
-// caller holds a shared_ptr) and never invokes user callbacks. A graceful close
-// is not even that much: it parks the connection and may not unlist it for a
-// while.
+// Close is split in two on purpose. close_conn() only does the work that is sa-
+// fe to do inside a handler stack frame: unlist, detach the descriptor, drop b-
+// oth maps' references, bump counters. It never destroys the connection (the c-
+// aller holds a shared_ptr) and never invokes user callbacks. A graceful close
+// is not even that much: it parks the connection and may not unlist it for a w-
+// hile.
 //
-// USER CALLBACKS ARE DEFERRED. conn_state_handler(false) / close_handler may
-// call stop() (allowed) or release the last external owner of
-// server; if they ran here, the stack frame would resume on a
-// destructed object -- this reactor in particular, since cleanup()/stop()
-// continue running from close_conn.
-// flush_close_callbacks() drains them from a frame that owns no reference to
-// the closed connection, after the caller's keep_alive is gone.
+// USER CALLBACKS ARE DEFERRED. conn_state_handler(false) / close_handler may c-
+// all stop() (allowed) or release the last external owner of server; if they r-
+// an here, the stack frame would resume on a destructed object -- this reactor
+// in particular, since cleanup()/stop() continue running from close_conn. flus-
+// h_close_callbacks() drains them from a frame that owns no reference to the c-
+// losed connection, after the caller's keep_alive is gone.
 //
 // Two ways out of a connection, and the difference is visible on the wire:
 //   close_conn(..., graceful=true)  -- default. Called when the peer, the
@@ -6482,18 +6481,17 @@ inline void reactor::close_conn(connection* c, const char* reason,
 //      is lost for good.
 //   2. close() on a socket whose peer data is unread sends RST and discards the
 //      queued output. The peer's last request is often still unread here.
-// So: drain wbuf into the kernel first, then shutdown(SHUT_WR); the kernel
-// keeps delivering what it already accepted, in order, before the FIN. The
-// socket is closed only after the peer's FIN arrives (do_tick bounds the
-// wait).
+// So: drain wbuf into the kernel first, then shutdown(SHUT_WR); the kernel kee-
+// ps delivering what it already accepted, in order, before the FIN. The socket
+// is closed only after the peer's FIN arrives (do_tick bounds the wait).
 //
 // A graceful close while the connection is still alive on the wire. Until the
-// peer has seen both everything we owed it and our FIN the connection is marked
-// `closing`, so no further submissions are accepted -- but the reply queued
+// peer has seen both everything we owed it and our FIN the connection is marke-
+// d `closing`, so no further submissions are accepted -- but the reply queued
 // just before the close still is (see submit_send).
 //
-// Idempotent: a second close request (or an idle-timeout sweep firing while the
-// first FIN is still in flight) must not restart the drain or skip it.
+// Idempotent: a second close request (or an idle-timeout sweep firing while th-
+// e first FIN is still in flight) must not restart the drain or skip it.
 inline void reactor::park_close(connection* c,
                                     const char* reason) noexcept {
     state_guard guard(c);
@@ -6536,66 +6534,65 @@ inline void reactor::park_close(connection* c,
     if (c->sm.peer_closed()) finish_peer_closed(c);
 }
 
-// close_connection() asked to hang up while the peer's request may still be
-// unread in the socket buffer. Those bytes arrived before this close did, so
-// answers to them are part of what "graceful" promises the peer: read and serve
-// them, then FIN.
+// close_connection() asked to hang up while the peer's request may still be un-
+// read in the socket buffer. Those bytes arrived before this close did, so ans-
+// wers to them are part of what "graceful" promises the peer: read and serve t-
+// hem, then FIN.
 //
-// Skipping this still parses every frame and still runs the handler, so the
-// application believes it answered -- then submit_send refuses the replies
-// because `closing` is set, counts them into bytes_dropped, and the peer
-// receives an orderly FIN over requests nobody ever answered. Nothing says so
-// out loud: frames_recv goes up, the handler ran, and only the byte count hints
-// that a request was taken in and served nothing.
+// Skipping this still parses every frame and still runs the handler, so the ap-
+// plication believes it answered -- then submit_send refuses the replies becau-
+// se `closing` is set, counts them into bytes_dropped, and the peer receives a-
+// n orderly FIN over requests nobody ever answered. Nothing says so out loud:
+// frames_recv goes up, the handler ran, and only the byte count hints that a r-
+// equest was taken in and served nothing.
 //
-// The FIN cannot go out from this frame even though the drain just finished.
-// Those replies are queued as tasks, behind this one, so wbuf reads empty here
-// and park_close would half-close ahead of them. Resuming one queue round later
-// is what puts the answers in front of the FIN. It resumes at most once: a peer
-// that keeps sending would otherwise hold the close open with more input.
+// The FIN cannot go out from this frame even though the drain just finished. T-
+// hose replies are queued as tasks, behind this one, so wbuf reads empty here
+// and park_close would half-close ahead of them. Resuming one queue round late-
+// r is what puts the answers in front of the FIN. It resumes at most once: a p-
+// eer that keeps sending would otherwise hold the close open with more input.
 //
-// "served" is not "the backlog is done". handle_read stops at k_frame_budget
-// frames or k_read_budget bytes per call and reschedules itself for the rest,
-// so a peer that sent more than one budget's worth has input left in rbuf when
-// this returns -- and parking now sets `closing`, which makes submit_send
-// refuse every reply those frames produce. The peer's requests were taken in,
-// handled, and answered into nothing: the exact failure this function exists to
-// prevent, reached through the read budget instead of through queue ordering
-// (measured: 600-frame burst -> 512 answered, 88 dropped; 1200 -> 512
-// answered).
+// "served" is not "the backlog is done". handle_read stops at k_frame_budget f-
+// rames or k_read_budget bytes per call and reschedules itself for the rest, s-
+// o a peer that sent more than one budget's worth has input left in rbuf when
+// this returns -- and parking now sets `closing`, which makes submit_send refu-
+// se every reply those frames produce. The peer's requests were taken in, hand-
+// led, and answered into nothing: the exact failure this function exists to pr-
+// event, reached through the read budget instead of through queue ordering (me-
+// asured: 600-frame burst -> 512 answered, 88 dropped; 1200 -> 512 answered).
 //
 // So when input is still buffered this comes back for another round instead of
-// parking. The rounds are bounded by close_input_bytes, measured once, from
-// what was already buffered when the close was asked for: fresh arrivals do not
+// parking. The rounds are bounded by close_input_bytes, measured once, from wh-
+// at was already buffered when the close was asked for: fresh arrivals do not
 // extend it, so a peer that keeps sending cannot hold the close open.
 //
 // WHAT THE BUDGET DOES NOT COVER. Requests still in the kernel receive buffer
-// when the close was requested are not counted -- close_input_bytes is rbuf
-// occupancy, and at that moment the kernel's copy is invisible. The drain does
-// resume reads, and `conn_state::in_round()` exempts this round from the output
-// watermark, so it pulls up to one read budget (64 KiB / 256 frames) of them
-// into service while `closing` is still false. The connection's ordinary read
-// continuation may serve more before the park lands. Once the park sets
-// `closing`, the watermark no longer applies: further input is still parsed and
-// handed to the handler, with the peer's FIN or close_linger_ms as the only
-// bound. Neither the drain round nor the continuation is a promise. Measured
-// (verify/evidence/probe_close_while_paused.cpp): a
-// read-paused connection with 4000 requests sitting in the kernel answered 256
-// of them -- one round -- and then FIN. All 4000 were parsed and handed to the
-// handler; the replies past the prefix were refused once `closing` was set, and
-// the peer received an orderly FIN over them. frames_recv said 4000, the wire
-// said 256, and only the wire is what the peer can rely on.
+// when the close was requested are not counted -- close_input_bytes is rbuf oc-
+// cupancy, and at that moment the kernel's copy is invisible. The drain does r-
+// esume reads, and `conn_state::in_round()` exempts this round from the output
+// watermark, so it pulls up to one read budget (64 KiB / 256 frames) of them i-
+// nto service while `closing` is still false. The connection's ordinary read c-
+// ontinuation may serve more before the park lands. Once the park sets `closin-
+// g`, the watermark no longer applies: further input is still parsed and hande-
+// d to the handler, with the peer's FIN or close_linger_ms as the only bound.
+// Neither the drain round nor the continuation is a promise. Measured (verify/-
+// evidence/probe_close_while_paused.cpp): a read-paused connection with 4000 r-
+// equests sitting in the kernel answered 256 of them -- one round -- and then
+// FIN. All 4000 were parsed and handed to the handler; the replies past the pr-
+// efix were refused once `closing` was set, and the peer received an orderly F-
+// IN over them. frames_recv said 4000, the wire said 256, and only the wire is
+// what the peer can rely on.
 //
 // Widest gap: a connection that was read-paused. The pause exists precisely to
 // leave bytes in the kernel, so at close time most of the backlog is the part
-// that is not counted -- and the close lifts the pause only to spend its own
-// round on it.
+// that is not counted -- and the close lifts the pause only to spend its own r-
+// ound on it.
 //
-// That is the deliberate bound. Counting the kernel buffer would mean
-// FIONREAD on every close; draining it would make the close wait on a pipe the
-// peer controls, with close_linger_ms as the only deadline left. Either turns a
-// local decision ("we are done with this peer") into a remote one, which is the
-// behaviour the budget exists to prevent.
+// That is the deliberate bound. Counting the kernel buffer would mean FIONREAD
+// on every close; draining it would make the close wait on a pipe the peer con-
+// trols, with close_linger_ms as the only deadline left. Either turns a local
+// decision ("we are done with this peer") into a remote one, which is the beha-
+// viour the budget exists to prevent.
 inline void reactor::drain_input_then_close(connection* c) noexcept {
     state_guard guard(c);
     const close_step step = c->sm.on_request(now_ms());
@@ -6682,14 +6679,13 @@ inline void reactor::drain_input_then_close(connection* c) noexcept {
     park_close(c, "requested");
 }
 
-// Unlist -> detach descriptor -> account -> queue deferred callbacks. Shared by
-// the graceful and abort exits so the two can never disagree on counters.
-// parse_frames may lend c->rbuf to a handler. Event dispatch must retain its
-// keep_alive until handle_read returns, and flush_close_callbacks() must stay
-// off the handler stack: those are payload-lifetime requirements.
-// `graceful=false` closes with SO_LINGER{on,0}: an explicit RST instead of the
-// FIN default, so a peer is never handed a truncated stream that looks
-// complete.
+// Unlist -> detach descriptor -> account -> queue deferred callbacks. Shared b-
+// y the graceful and abort exits so the two can never disagree on counters. pa-
+// rse_frames may lend c->rbuf to a handler. Event dispatch must retain its kee-
+// p_alive until handle_read returns, and flush_close_callbacks() must stay off
+// the handler stack: those are payload-lifetime requirements. `graceful=false`
+// closes with SO_LINGER{on,0}: an explicit RST instead of the FIN default, so
+// a peer is never handed a truncated stream that looks complete.
 inline void reactor::teardown_closed(connection* c, const char* reason,
                                        bool graceful) noexcept {
     state_guard guard(c);
@@ -6743,18 +6739,17 @@ inline void reactor::teardown_closed(connection* c, const char* reason,
     }
 }
 
-// Release our reference before running the callbacks: after this the connection
-// may be fully destroyed, which is exactly the state a deferred callback
-// expects.
-// Takes a mutable reference on purpose: reset() cannot be called through const,
-// and the caller's slot must be emptied rather than merely read.
+// Release our reference before running the callbacks: after this the connectio-
+// n may be fully destroyed, which is exactly the state a deferred callback exp-
+// ects. Takes a mutable reference on purpose: reset() cannot be called through
+// const, and the caller's slot must be emptied rather than merely read.
 inline void reactor::finish_close(std::shared_ptr<connection>& c) noexcept {
     c.reset();
 }
 
 // Runs the deferred conn_state_handler(false) / close_handler pairs. The batch
-// is swapped out first, so a callback that closes more connections (or enqueues
-// work) lands in a fresh batch instead of invalidating this loop.
+// is swapped out first, so a callback that closes more connections (or enqueue-
+// s work) lands in a fresh batch instead of invalidating this loop.
 inline void reactor::flush_close_callbacks() noexcept {
     if (pending_closes_.empty()) return;
     close_batch_.clear();
@@ -6813,36 +6808,35 @@ inline void reactor::unschedule_read(connection* c) noexcept {
 // One slice of the deadline sweep.
 //
 // The sweep used to visit every connection in one pass, on the reactor thread,
-// every tick_ms. It costs about 0.3 us per connection (each is its own heap
-// object, so it is cache-miss bound): 2.5 ms with 9,000 connections, measured.
-// Every request that arrived during it waited for it, which is what made the
-// p99 of a server with many idle connections ~30x worse than the same server
-// with none, while the median did not move.
+// every tick_ms. It costs about 0.3 us per connection (each is its own heap ob-
+// ject, so it is cache-miss bound): 2.5 ms with 9,000 connections, measured. E-
+// very request that arrived during it waited for it, which is what made the p9-
+// 9 of a server with many idle connections ~30x worse than the same server wit-
+// h none, while the median did not move.
 //
-// The rule is unchanged -- every connection is classified by classify_sweep
-// exactly as before -- only the work is divided: sweep_cursor starts a cycle
-// every tick_ms and walks the populated buckets in slices of at least
-// k_slice connections (raised, up to k_slice_max, when the tick has too few
-// 1 ms slots to space that many slices; a cap-bound cycle keeps the planned
-// slice count and shares the millisecond slots, a bounded group per ms),
-// spaced across the period. A bit per
-// bucket is maintained on insert and erase, so a table pre-sized for
-// max_connections far above the live count does not cost a cycle proportional
-// to its bucket array; without the index the walk falls back to scanning
-// k_scan_buckets at a time. When the reactor keeps
-// up with its event batches, every connection is visited once per tick_ms and
-// a deadline fires within one tick of its due time. When it does not -- a long
-// handler batch, or more simultaneous expiries than the catch-up budget can
-// absorb -- a cycle spans several ticks and deadlines can be correspondingly
-// late: the sweep bounds the work done per loop iteration, not the lateness.
-// The walk resumes by bucket index, so no iterator outlives a slice; the
-// connections that act are collected and acted on at the end of the slice, as
-// before, so nothing is erased under the walk. A server with few connections
-// has one slice per cycle: the old behavior exactly.
+// The rule is unchanged -- every connection is classified by classify_sweep ex-
+// actly as before -- only the work is divided: sweep_cursor starts a cycle eve-
+// ry tick_ms and walks the populated buckets in slices of at least k_slice con-
+// nections (raised, up to k_slice_max, when the tick has too few 1 ms slots to
+// space that many slices; a cap-bound cycle keeps the planned slice count and
+// shares the millisecond slots, a bounded group per ms), spaced across the per-
+// iod. A bit per bucket is maintained on insert and erase, so a table pre-size-
+// d for max_connections far above the live count does not cost a cycle proport-
+// ional to its bucket array; without the index the walk falls back to scanning
+// k_scan_buckets at a time. When the reactor keeps up with its event batches,
+// every connection is visited once per tick_ms and a deadline fires within one
+// tick of its due time. When it does not -- a long handler batch, or more simu-
+// ltaneous expiries than the catch-up budget can absorb -- a cycle spans sever-
+// al ticks and deadlines can be correspondingly late: the sweep bounds the wor-
+// k done per loop iteration, not the lateness. The walk resumes by bucket inde-
+// x, so no iterator outlives a slice; the connections that act are collected a-
+// nd acted on at the end of the slice, as before, so nothing is erased under t-
+// he walk. A server with few connections has one slice per cycle: the old beha-
+// vior exactly.
 //
-// A rehash would renumber the buckets under a cycle in progress; the map is
-// reserved at start so that does not happen in practice, and if it does the
-// cycle simply begins again.
+// A rehash would renumber the buckets under a cycle in progress; the map is re-
+// served at start so that does not happen in practice, and if it does the cycl-
+// e simply begins again.
 inline void reactor::do_tick() noexcept {
     try {
         do_tick_impl();
@@ -7338,9 +7332,9 @@ inline bool server::validate_start_config() noexcept {
 }
 
 // Deadline granularity: these timeouts only fire on tick boundaries, so a tick
-// coarser than the deadline silently stretches it by up to a full tick. Warn
-// rather than refuse -- a coarse tick with long deadlines is a legitimate
-// choice; a coarse tick with a 200ms promise is a surprise.
+// coarser than the deadline silently stretches it by up to a full tick. Warn r-
+// ather than refuse -- a coarse tick with long deadlines is a legitimate choic-
+// e; a coarse tick with a 200ms promise is a surprise.
 inline void server::warn_deadline_granularity() noexcept {
     if (cfg_.tick_ms > cfg_.close_linger_ms ||
         cfg_.tick_ms > cfg_.idle_timeout_ms ||
@@ -7357,12 +7351,12 @@ inline void server::warn_deadline_granularity() noexcept {
 }
 
 // ---- fd ceiling: raise it if we can, and say how far it goes if we
-// cannot ----
-// Warning and starting anyway hands operations a server that accepts the first
-// thousand connections and then refuses everything without a word, which is
-// worse than refusing to boot: it looks healthy until it isn't. Raising the
-// soft limit is the one action here that cannot make things worse -- the hard
-// ceiling stays where the environment put it -- so try it before reporting.
+// cannot ---- Warning and starting anyway hands operations a server that accep-
+// ts the first thousand connections and then refuses everything without a
+// word, which is worse than refusing to boot: it looks healthy until it isn't.
+// Raising the soft limit is the one action here that cannot make things worse
+// -- the hard ceiling stays where the environment put it -- so try it before r-
+// eporting.
 inline void server::warn_fd_ceiling() noexcept {
     struct rlimit rl{};
     if (getrlimit(RLIMIT_NOFILE, &rl) == 0) {
@@ -7409,9 +7403,9 @@ inline void server::warn_fd_ceiling() noexcept {
     }
 }
 
-// Starts every reactor. A partial set is left in place for the caller's
-// rollback guard, which is the single owner of teardown; a reactor that never
-// made it into the vector is cleaned by its own destructor.
+// Starts every reactor. A partial set is left in place for the caller's rollba-
+// ck guard, which is the single owner of teardown; a reactor that never made i-
+// t into the vector is cleaned by its own destructor.
 //
 // The whole set is built before any thread starts. The accept thread reaps and
 // pick_reactor() scans reactors_, and neither takes a lock; growing the vector
@@ -7442,11 +7436,11 @@ inline bool server::start_reactors(int n_reactors) noexcept {
     return true;
 }
 
-// Startup handshake: returns once the accept thread reports in. Success means
-// "the accept loop is armed, no component has failed, and the handler pool is
-// up", not "the lifecycle counter is still false". A component that died
-// during bring-up raises failed_ instead of rewriting the lifecycle state, so
-// the verdict returned here cannot be flipped out from under the caller.
+// Startup handshake: returns once the accept thread reports in. Success means "
+// the accept loop is armed, no component has failed, and the handler pool is u-
+// p", not "the lifecycle counter is still false". A component that died during
+// bring-up raises failed_ instead of rewriting the lifecycle state, so the ver-
+// dict returned here cannot be flipped out from under the caller.
 inline bool server::start_threads() noexcept {
     accepting_.store(true, std::memory_order_release);
     try {
@@ -7466,9 +7460,9 @@ inline bool server::start_threads() noexcept {
 
 // Undo every resource phase start() may have reached. Safe at any point after
 // start() publishes `starting`: fields that were never created are -1 or
-// empty. The wake makes a parked accept thread leave epoll_wait(...,500)
-// immediately; the join still happens before any descriptor is touched, and
-// its own guard has normally closed them already.
+// empty. The wake makes a parked accept thread leave epoll_wait(...,500) immed-
+// iately; the join still happens before any descriptor is touched, and its own
+// guard has normally closed them already.
 inline void server::rollback_start() noexcept {
     accepting_.store(false, std::memory_order_release);
     wake_accept_loop();
@@ -8099,8 +8093,8 @@ inline int server::accept_wait_ms() const noexcept {
 }
 
 // Opens everything the accept thread owns. The caller's accept_cleanup closes
-// whatever was opened before a failure, so this may return early without
-// unwinding by hand.
+// whatever was opened before a failure, so this may return early without unwin-
+// ding by hand.
 inline bool server::open_accept_fds() noexcept {
     std::lock_guard<std::mutex> descriptors(accept_fd_mutex_);
     try {
@@ -8131,18 +8125,18 @@ inline void server::close_accept_fds() noexcept {
     close_listen_socket();
 }
 
-// The rescue returns to the accept round when the victim accept was
-// interrupted or the queued peer aborted: neither says the backlog was empty.
-// Any other failure (notably EAGAIN) means nothing was waiting, so the round
-// should stop rather than spend its remaining budget.
+// The rescue returns to the accept round when the victim accept was interrupte-
+// d or the queued peer aborted: neither says the backlog was empty. Any other
+// failure (notably EAGAIN) means nothing was waiting, so the round should stop
+// rather than spend its remaining budget.
 inline bool accept_salvage_retries(int victim_errno) noexcept {
     return victim_errno == EINTR || victim_errno == ECONNABORTED;
 }
 
-// EMFILE and ENFILE, answered without giving up the accept round. progress
-// means a client was turned away or the round can retry immediately; backoff
-// means the table is full and nothing local can change that; stop means the
-// wake was stale and the caller should return to epoll_wait.
+// EMFILE and ENFILE, answered without giving up the accept round. progress mea-
+// ns a client was turned away or the round can retry immediately; backoff mean-
+// s the table is full and nothing local can change that; stop means the wake w-
+// as stale and the caller should return to epoll_wait.
 inline server::accept_salvage
 server::salvage_fd_exhaustion(
         int accept_errno) noexcept {
@@ -8200,9 +8194,9 @@ server::salvage_fd_exhaustion(
     return accept_salvage::progress;
 }
 
-// Admission, options, peer keys and ticket for one accepted socket. The
-// entry's fd_guard owns the socket until it is moved into out; every failure
-// path leaves it to close and releases any ticket through its destructor.
+// Admission, options, peer keys and ticket for one accepted socket. The entry'-
+// s fd_guard owns the socket until it is moved into out; every failure path le-
+// aves it to close and releases any ticket through its destructor.
 inline bool server::prepare_accept(
         accept_pending& entry, reactor*& target,
         reactor::new_conn_task& out) noexcept {
@@ -8292,10 +8286,10 @@ inline bool server::prepare_accept(
     }
 }
 
-// Dispatches one drained accept round. Bursts of consecutive sockets go to
-// one reactor through the batch enqueue, so a burst costs one mutex and one
-// wake per chunk; rounds shorter than a burst keep per-connection round-robin
-// so light load still spreads across reactors.
+// Dispatches one drained accept round. Bursts of consecutive sockets go to one
+// reactor through the batch enqueue, so a burst costs one mutex and one wake p-
+// er chunk; rounds shorter than a burst keep per-connection round-robin so lig-
+// ht load still spreads across reactors.
 inline void server::flush_accept_batch(
         accept_pending* batch, int count) noexcept {
     if (count <= 0) return;
