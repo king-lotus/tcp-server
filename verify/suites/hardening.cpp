@@ -348,7 +348,7 @@ int main() {
         const int l = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
         int one = 1;
         ::setsockopt(l, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-        industrial::apply_accept_socket_options(l);
+        industrial::apply_accept_options(l);
         struct sockaddr_in addr{};
         addr.sin_family = AF_INET;
         addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -362,10 +362,10 @@ int main() {
         harness::expect(l >= 0 && c >= 0 && s >= 0,
                         "socket-option probe setup succeeded");
         if (s >= 0) {
-            const bool inherited = industrial::accept_socket_options_inherited(s);
-            if (!inherited) industrial::apply_accept_socket_options(s);
+            const bool inherited = industrial::accept_options_inherited(s);
+            if (!inherited) industrial::apply_accept_options(s);
             harness::expect(
-                industrial::accept_socket_options_inherited(s),
+                industrial::accept_options_inherited(s),
                 "accepted socket carries the listener options (inherited or "
                 "fallback)");
 
@@ -374,7 +374,7 @@ int main() {
             ::getpeername(s, reinterpret_cast<struct sockaddr*>(&peer_addr),
                           &peer_len);
             std::string peer, ip_key;
-            industrial::peer_strings_from_sockaddr(peer_addr, peer_len,
+            industrial::format_peer(peer_addr, peer_len,
                                                    &peer, &ip_key);
             const auto* sin =
                 reinterpret_cast<const struct sockaddr_in*>(&peer_addr);
@@ -386,7 +386,7 @@ int main() {
                             "format",
                             peer + " / " + ip_key);
             std::string peer_no_key;
-            industrial::peer_strings_from_sockaddr(peer_addr, peer_len,
+            industrial::format_peer(peer_addr, peer_len,
                                                    &peer_no_key, nullptr);
             harness::expect(peer_no_key == expected,
                             "omitting the per-IP key keeps the peer string "

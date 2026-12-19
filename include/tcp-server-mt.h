@@ -3241,7 +3241,7 @@ class conn_machine {
 struct connection;
 
 namespace detail {
-void release_connection_buffers(connection* c) noexcept;
+void release_buffers(connection* c) noexcept;
 }
 
 struct connection {
@@ -3346,7 +3346,7 @@ struct connection {
         // own destructors. detach() leaves them empty, so nothing is freed
         // twice. The pool accepts returns from any thread: the last shared_ptr
         // can be dropped by a caller thread.
-        detail::release_connection_buffers(this);
+        detail::release_buffers(this);
         // Backstop: close at most once. The normal path already leaves fd at
         // -1.
         if (fd >= 0) {
@@ -4086,7 +4086,7 @@ class sub_reactor {
     std::vector<uint8_t> frame_scratch_;
 };
 
-inline void detail::release_connection_buffers(connection* c) noexcept {
+inline void detail::release_buffers(connection* c) noexcept {
     if (!c || !c->owner) return;
     c->owner->release_rbuf(c->rbuf.detach());
     c->owner->release_wbuf(c->wbuf.detach());
@@ -4104,7 +4104,7 @@ inline constexpr sub_reactor::dispatch_table sub_reactor::k_task_dispatch = (
 // hot path; POSIX leaves option inheritance implementation-defined, so
 // prepare_accept() probes the first admitted socket and falls back to
 // per-connection calls when the socket did not inherit them.
-inline void apply_accept_socket_options(int fd) noexcept {
+inline void apply_accept_options(int fd) noexcept {
     int one = 1;
     int ka_idle = 30, ka_intvl = 10, ka_cnt = 3;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY,  &one, sizeof(one));
@@ -4117,7 +4117,7 @@ inline void apply_accept_socket_options(int fd) noexcept {
                &ka_cnt, sizeof(ka_cnt));
 }
 
-inline bool accept_socket_options_inherited(int fd) noexcept {
+inline bool accept_options_inherited(int fd) noexcept {
     auto is = [fd](int level, int opt, int want) noexcept {
         int value = 0;
         socklen_t len = sizeof(value);
@@ -4143,7 +4143,7 @@ inline bool accept_socket_options_inherited(int fd) noexcept {
 // Not noexcept on purpose: if resetting the keys after a failed assignment
 // itself throws, the accept loop's catch must see it and reject the connection
 // rather than have std::terminate take every connection with it.
-inline void peer_strings_from_sockaddr(const struct sockaddr_storage& ss,
+inline void format_peer(const struct sockaddr_storage& ss,
                                        socklen_t slen, std::string* peer,
                                        std::string* ip_key) {
     char hbuf[NI_MAXHOST], sbuf[NI_MAXSERV];
@@ -4823,7 +4823,7 @@ class multi_reactor_server {
     void warn_deadline_granularity() noexcept;
     void warn_fd_ceiling() noexcept;
     bool start_reactors(int n_reactors) noexcept;
-    bool start_accept_and_handlers() noexcept;
+    bool start_threads() noexcept;
     void rollback_start() noexcept;
     struct start_rollback {
         explicit start_rollback(multi_reactor_server* s) noexcept
@@ -4854,11 +4854,11 @@ class multi_reactor_server {
         io_event* events, int capacity, int& n) noexcept;
     bool        drain_accept_events(const io_event* events,
                                     int n) noexcept;
-    accept_batch_outcome accept_ready_connections() noexcept;
+    accept_batch_outcome accept_round() noexcept;
     bool        open_accept_descriptors() noexcept;
     void        close_accept_descriptors() noexcept;
     enum class accept_salvage { progress, backoff, stop };
-    accept_salvage salvage_descriptor_exhaustion(int accept_errno) noexcept;
+    accept_salvage salvage_fd_exhaustion(int accept_errno) noexcept;
     // A drained accept round is dispatched in reactor bursts of this many
     // consecutive connections; shorter rounds stay per-connection round-robin
     // so low-rate activity still spreads across reactors.
@@ -4919,7 +4919,7 @@ class multi_reactor_server {
     int listen_fd_ = -1;
     io_backend accept_io_;
     // One descriptor held in reserve so that EMFILE can be answered instead of
-    // waited out (see salvage_descriptor_exhaustion). Created by
+    // waited out (see salvage_fd_exhaustion). Created by
     // open_accept_descriptors() under accept_fd_mutex_, accept-thread-owned
     // after that, and closed with the other two on the way out.
     int spare_fd_  = -1;
@@ -7185,7 +7185,7 @@ inline bool multi_reactor_server::init_listen_socket() noexcept {
             int zero = 0;
             setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof(zero));
         }
-        apply_accept_socket_options(fd);
+        apply_accept_options(fd);
         if (::bind(fd, p->ai_addr, p->ai_addrlen) < 0) {
             ::close(fd); continue;
         }
@@ -7447,7 +7447,7 @@ inline bool multi_reactor_server::start_reactors(int n_reactors) noexcept {
 // up", not "the lifecycle counter is still false". A component that died
 // during bring-up raises failed_ instead of rewriting the lifecycle state, so
 // the verdict returned here cannot be flipped out from under the caller.
-inline bool multi_reactor_server::start_accept_and_handlers() noexcept {
+inline bool multi_reactor_server::start_threads() noexcept {
     accepting_.store(true, std::memory_order_release);
     try {
         auto ready = std::make_shared<std::promise<bool>>();
@@ -7572,7 +7572,7 @@ inline bool multi_reactor_server::start() noexcept {
     life_.store(life::running, std::memory_order_release);
 
     if (!start_reactors(n_reactors)) return false;
-    if (!start_accept_and_handlers()) return false;
+    if (!start_threads()) return false;
 
     rollback.dismiss();
     return true;
@@ -8111,7 +8111,7 @@ inline bool multi_reactor_server::open_accept_descriptors() noexcept {
     if (!accept_io_.open(REACTOR_WAKE_TAG)) return false;
     // Held back for EMFILE. Failure is not fatal: without it the accept loop
     // degrades to the old sleep-and-retry, which is worse but not wrong, and
-    // salvage_descriptor_exhaustion checks for the -1.
+    // salvage_fd_exhaustion checks for the -1.
     spare_fd_ = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
     if (fail_epoll_add_for_test_.load(std::memory_order_relaxed)) {
         fail_epoll_add_for_test_.store(false, std::memory_order_relaxed);
@@ -8144,7 +8144,7 @@ inline bool accept_salvage_retries(int victim_errno) noexcept {
 // means the table is full and nothing local can change that; stop means the
 // wake was stale and the caller should return to epoll_wait.
 inline multi_reactor_server::accept_salvage
-multi_reactor_server::salvage_descriptor_exhaustion(
+multi_reactor_server::salvage_fd_exhaustion(
         int accept_errno) noexcept {
     stats_.accept_errors.fetch_add(1, std::memory_order_relaxed);
     // ENFILE is the system-wide table. Closing our own fd cannot free a slot
@@ -8229,10 +8229,10 @@ inline bool multi_reactor_server::prepare_accept(
     try {
         if (!accept_options_probed_) {
             accept_options_probed_ = true;
-            accept_options_inherited_ = accept_socket_options_inherited(fd.fd);
+            accept_options_inherited_ = accept_options_inherited(fd.fd);
         }
         if (!accept_options_inherited_)
-            apply_accept_socket_options(fd.fd);
+            apply_accept_options(fd.fd);
 
         std::string peer;
         std::optional<std::string> ip_key;
@@ -8241,7 +8241,7 @@ inline bool multi_reactor_server::prepare_accept(
             ip_key.emplace();
             key_ptr = &*ip_key;
         }
-        peer_strings_from_sockaddr(entry.ss, entry.slen, &peer, key_ptr);
+        format_peer(entry.ss, entry.slen, &peer, key_ptr);
         if (!target) {
             target = pick_reactor();
             if (!target) {
@@ -8356,7 +8356,7 @@ inline bool multi_reactor_server::drain_accept_events(
 }
 
 inline multi_reactor_server::accept_batch_outcome
-multi_reactor_server::accept_ready_connections() noexcept {
+multi_reactor_server::accept_round() noexcept {
     // Bounded, so a flood of new connections cannot starve the other fds.
     // Sockets are buffered for the whole round, then dispatched in bursts;
     // errors still flush what was already accepted before they stop or salvage.
@@ -8388,7 +8388,7 @@ multi_reactor_server::accept_ready_connections() noexcept {
         if (accept_errno == EMFILE || accept_errno == ENFILE) {
             flush();
             const accept_salvage action =
-                salvage_descriptor_exhaustion(accept_errno);
+                salvage_fd_exhaustion(accept_errno);
             // Back off on both non-progress outcomes. The listener can stay
             // readable with no descriptor to accept into, so returning to
             // epoll_wait without yielding would spin this thread at full CPU.
@@ -8449,7 +8449,7 @@ inline void multi_reactor_server::accept_loop(
         check_reactor_stalls();
         const bool listen_ready = drain_accept_events(events.data(), n);
         if (listen_ready &&
-            accept_ready_connections() == accept_batch_outcome::round_stopped) {
+            accept_round() == accept_batch_outcome::round_stopped) {
             // Only this round ended. The loop stays alive so the next
             // readable listen event gets another bounded batch.
             continue;
