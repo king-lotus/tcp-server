@@ -24,7 +24,9 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 proj="$(dirname "$(dirname "$here")")"
 cd "$proj"
 
-tmp="$(mktemp -d)"
+out="${VERIFY_OUT_DIR:-$HOME/.cache/tcp-server-verify}"
+mkdir -p "$out"
+tmp="$(mktemp -d "$out/probe-test-hooks.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 
 cat > "$tmp/direct.cpp" <<'EOF'

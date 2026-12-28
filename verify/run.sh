@@ -14,6 +14,11 @@
 #                   proven fixed rather than merely not observed.
 #   ENABLE_TSAN=1   rebuild under ThreadSanitizer, which is what every published
 #                   race in this file ultimately needed.
+#   SKIP_PLAIN=1    skip the plain build and run, for parallel CI jobs where
+#                   each matrix leg runs exactly one configuration on its own
+#                   runner. Requires ENABLE_ASAN=1 and/or ENABLE_TSAN=1.
+#                   Default 0.
+#                   Pre-checks (cpplint, FSM generator, hook privacy) still run.
 #   ENABLE_SLOW=1   also run the EMFILE probe, a separate kernel-behaviour
 #                   assertion with its own timeout. CI calls its script
 #                   directly instead of rerunning the matrix here.
@@ -23,6 +28,10 @@
 # that folding it into the default pass would stop people running it.
 #
 # Idempotent: safe to rerun; the toolchain install is skipped once g++ exists.
+# Parallel invocations on the SAME machine must each set their own
+# VERIFY_OUT_DIR: binaries and gen_conn_fsm share fixed names inside $out, and
+# concurrent suites that pick ports via harness::free_port() can race between
+# its close and re-bind.
 set -euo pipefail
 
 # Directory of this script -> project root (one level up from verify/).
@@ -51,7 +60,7 @@ g++ --version | head -1
 # it. Sources include the header and harness by bare name; the ../.. arithmetic
 # that used to sit in twenty files was the thing that made any move expensive.
 base_flags=(-std=c++17 -Wall -Wextra -Wpedantic -Wshadow -pthread -Iinclude
-            -Iverify/support)
+            -Iverify/support -Itools)
 # The FSM suite links two versions of the header into one binary: the new
 # conn_machine from the working tree and the close_fsm it replaced, kept as a
 # checked-in oracle at the branch point (8d55d8f). #pragma once is path-based,
@@ -82,6 +91,22 @@ build() {
         -o "$out/tcp_server_fsm_test"
     g++ "${base_flags[@]}" "$@" verify/suites/latency_histograms.cpp \
         -o "$out/latency_histograms"
+    g++ "${base_flags[@]}" "$@" verify/suites/sweep_slices.cpp \
+        -o "$out/sweep_slices"
+    g++ "${base_flags[@]}" "$@" verify/suites/sweep_cursor.cpp \
+        -o "$out/sweep_cursor"
+    g++ "${base_flags[@]}" "$@" verify/suites/write_through.cpp \
+        -o "$out/write_through"
+    g++ "${base_flags[@]}" "$@" verify/suites/review_stress.cpp \
+        -o "$out/review_stress"
+    g++ "${base_flags[@]}" "$@" verify/suites/io_backend.cpp \
+        -o "$out/io_backend"
+    g++ "${base_flags[@]}" "$@" verify/suites/io_backend_policy.cpp \
+        -o "$out/io_backend_policy"
+    g++ "${base_flags[@]}" "$@" verify/suites/io_op_model_test.cpp \
+        -o "$out/io_op_model_test"
+    g++ "${base_flags[@]}" "$@" verify/suites/ring_policy_default.cpp \
+        -o "$out/ring_policy_default"
     # The seam suite selects its policy in this TU only; a second
     # policy in the same binary would be an ODR violation.
     g++ "${base_flags[@]}" "$@" \
@@ -126,6 +151,14 @@ run_all() {
                    "frame_codec:$out/frame_codec" \
                    "tcp_server_fsm_test:$out/tcp_server_fsm_test" \
                    "latency_histograms:$out/latency_histograms" \
+                   "sweep_slices:$out/sweep_slices" \
+                   "sweep_cursor:$out/sweep_cursor" \
+                   "write_through:$out/write_through" \
+                   "review_stress:$out/review_stress" \
+                   "io_backend:$out/io_backend" \
+                   "io_backend_policy:$out/io_backend_policy" \
+                   "io_op_model_test:$out/io_op_model_test" \
+                   "ring_policy_default:$out/ring_policy_default" \
                    "syscall_seam:$out/syscall_seam"; do
         local name="${attempt%%:*}"
         local cmd="${attempt#*:}"
@@ -234,8 +267,16 @@ if ! bash verify/evidence/probe_test_hooks_private.sh; then
 fi
 echo
 
-build "plain"
-run_all "plain" || overall=1
+if [ "${SKIP_PLAIN:-0}" = "1" ] && [ "${ENABLE_ASAN:-0}" != "1" ] &&
+   [ "${ENABLE_TSAN:-0}" != "1" ]; then
+    echo "SKIP_PLAIN=1 requires ENABLE_ASAN=1 and/or ENABLE_TSAN=1: refusing to run zero test configurations" >&2
+    exit 1
+fi
+
+if [ "${SKIP_PLAIN:-0}" != "1" ]; then
+    build "plain"
+    run_all "plain" || overall=1
+fi
 
 if [ "${ENABLE_ASAN:-0}" = "1" ]; then
     # -fno-sanitize=vptr: the vptr check false-positives on make_shared's
@@ -312,6 +353,15 @@ cat <<EOF
   - latency_histograms checks the opt-in latency histograms for loop-lag,
     handler-duration and queue-wait, including that they stay empty when the
     config flag is off.
+  - io_op_model_test checks the G1 pure operation-machine oracle and the
+    scripted completion source F against I1-I8, the three frozen close/TX
+    counterexample trajectories, combined guards, and two negative controls.
+    It introduces no real ring and does not change the production backend.
+  - ring_policy_default checks the E-only G3 build without liburing: default
+    and forced epoll, non-enhanced auto landing on E with zero ring-policy
+    calls, strict require_uring refusing before listen, unknown policy and
+    invalid ring depths refused, and no fd leaks. Enhanced ring lifecycle
+    and startup pre-check run in verify/run_ring.sh.
   - A [SKIP] line is a case that asked the machine a question first and did not
     like the answer. It names what it checked. It is not a pass. send_results'
     hup/err case is one of these on hosts that report an aborted connection as

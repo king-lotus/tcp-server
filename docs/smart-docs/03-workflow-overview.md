@@ -39,8 +39,7 @@ sequenceDiagram
     K-->>A: new fd
     A->>A: count, byte budget, per-IP cap?
     Note over A: if over any ceiling, close fd and count rejected
-    A->>K: TCP_NODELAY, SO_KEEPALIVE, keepalive timers
-    A->>A: getnameinfo into peer string and per-IP key
+    Note over A: listener options inherited (probed once); IPv4 peer string formatted directly
     A->>A: pick_reactor, round-robin
     A->>R: new_conn_task with ownership of the fd
     R->>R: build connection, both ring buffers

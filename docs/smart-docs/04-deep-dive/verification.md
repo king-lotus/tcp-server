@@ -29,11 +29,11 @@ flowchart LR
         A["ASan + UBSan"]
         T["TSan under setarch -R"]
     end
-    P --> R["run.sh<br/>17 runs each"]
+    P --> R["run.sh<br/>21 runs each"]
     A --> R
     T --> R
     R --> H["harness.h<br/>peer-side client"]
-    H --> S["15 suites<br/>each with main"]
+    H --> S["19 suites<br/>each with main"]
     R --> L["cpplint<br/>control run, then header"]
 ```
 
@@ -43,10 +43,10 @@ flowchart LR
 |---|---|
 | `verify/run.sh` | The gate: builds each configuration, runs every case with a 180 s (plain) / 300 s (sanitizer) timeout, runs cpplint and the FSM generator check |
 | `verify/support/harness.h` | Peer side shared by all suites: connect, send, split writes, expect a frame, FIN/RST, raw sockets |
-| `verify/suites/*.cpp` | Fifteen suites |
-| `verify/bench/*.cpp` | Four benchmarks |
+| `verify/suites/*.cpp` | Eighteen suites |
+| `verify/bench/*.cpp` | Six benchmarks |
 | `verify/evidence/` | Twenty one-off probes, written to settle a single claim; not part of CI |
-| `CMakeLists.txt` | INTERFACE target plus 17 `ctest` entries mirroring the suite |
+| `CMakeLists.txt` | INTERFACE target plus 20 `ctest` entries mirroring the suite |
 | `.github/workflows/c-cpp.yml` | Runs the same three configurations on every push and PR |
 
 ## The standing suites
@@ -60,7 +60,7 @@ flowchart LR
 | `backpressure` | Reactor queue fan-out, reserved control slots, close queued under a reply flood |
 | `fault_injection` | Worker/accept exceptions, deterministic reactor quarantine and the `reactor failure` close reason, restart after failure, rejected configuration, handler throws, queue-refused close, failed-start rollback, partial reactor set, per-reactor stats (including retired slots after a shrinking reactor count and a failed start), the stall watchdog, and the watchdog/quarantine publish interleaving |
 | `reactor_spread` | Round-robin placement, and that it follows the configured reactor count |
-| `config_budget` | Default buffer budget, new admission/watermark validation, ring buffer commit behaviour |
+| `config_budget` | Default buffer budget, buffer-pool slab slot reuse, new admission/watermark validation, ring buffer commit behaviour |
 | `watermark` | Pausing at the high mark, resuming at the low mark, close overrides the pause, assembly-deadline and idle exemptions |
 | `hardening` | Unique ids under churn, close-callback containment, global byte budget, per-IP cap, opt-in `SO_REUSEPORT` |
 | `harness_selftest` | The harness itself: send, split, FIN, RST, timeout, raw sockets |

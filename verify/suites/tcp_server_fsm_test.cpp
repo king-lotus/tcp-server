@@ -388,7 +388,7 @@ static void test_against_previous() {
           CHECK(conn_sm::on_resume(s, NOW).resumed == lw.resume()); ++compared; }
         { conn_state s = s0; LegacyWorld lw; lw.load(s0);
           for (bool a : {true, false, true}) { CHECK(conn_sm::on_set_write(s, a) == lw.set_write(a)); CHECK(s.write_armed() == lw.armed); } ++compared; }
-        { const uint32_t legacy_interest = (s0.read() == read_mode::active ? uint32_t(EPOLLIN) : 0u) | (s0.write_armed() ? uint32_t(EPOLLOUT) : 0u);
+        { const uint32_t legacy_interest = (s0.read() == read_mode::active ? uint32_t(io_read) : 0u) | (s0.write_armed() ? uint32_t(io_write) : 0u);
           CHECK(conn_sm::interest(s0) == legacy_interest); }
     }
     std::printf("  %zu decisions compared, all agree (modulo test 7)\n", compared);
@@ -528,7 +528,7 @@ static void test_machine_class() {
     CHECK(m.published_phase() == conn_phase::open && !m.closing() && !m.closed() && !m.refuses_sends());
     CHECK(m.on_pause(NOW)); CHECK(m.read_paused()); CHECK(m.state().paused_at_ms() == NOW);
     CHECK(m.interest() == 0);
-    CHECK(m.on_set_write(true)); CHECK(m.interest() == EPOLLOUT);
+    CHECK(m.on_set_write(true)); CHECK(m.interest() == io_write);
     uint8_t b[10] = {}; rb.write(b, 10); wb.write(b, 4); pending.store(3);
     auto st = m.on_request(NOW + 10);
     CHECK(st.action == close_action::drain_input); CHECK(st.resume.resumed); CHECK(st.resume.paused_for_ms == 10);
@@ -536,7 +536,7 @@ static void test_machine_class() {
     CHECK(m.state().paused_at_ms() == 0);
     CHECK(m.published_phase() == conn_phase::draining);
     CHECK(!m.refuses_sends());
-    CHECK(m.interest() == (EPOLLIN | EPOLLOUT));
+    CHECK(m.interest() == (io_read | io_write));
     m.on_round_begin(); CHECK(m.state().in_round()); CHECK(!m.on_pause(NOW + 11)); CHECK(!m.backpressure_applies()); m.on_round_end();
     CHECK(m.backpressure_applies());
     auto g = m.on_graceful(NOW + 20);

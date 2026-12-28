@@ -11,6 +11,8 @@
 //      it again after the first is gone;
 //   E. SO_REUSEPORT is opt-in: a duplicate bind fails by default and succeeds
 //      only when the second server asks for it.
+//   G. the listener's socket options reach an accepted socket (inherited or
+//      applied by the fallback), and IPv4 peer strings keep the exact format.
 //
 // Linux only. Exit code 0 = all cases passed.
 #include <arpa/inet.h>
@@ -22,6 +24,7 @@
 #include <chrono>
 #include <cstdio>
 #include <functional>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -336,6 +339,96 @@ int main() {
                             "the handler installed after stop() is the one running");
         }
         server.stop();
+    }
+
+    // ---- G: listener options and the IPv4 peer-string fast path ------------
+    {
+        std::printf("G. listener options reach accepted sockets; IPv4 peer "
+                    "format\n");
+        const int l = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        int one = 1;
+        ::setsockopt(l, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        industrial::apply_accept_socket_options(l);
+        struct sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        ::bind(l, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr));
+        socklen_t addrlen = sizeof(addr);
+        ::getsockname(l, reinterpret_cast<struct sockaddr*>(&addr), &addrlen);
+        ::listen(l, 8);
+        const int c = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        ::connect(c, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr));
+        const int s = ::accept(l, nullptr, nullptr);
+        harness::expect(l >= 0 && c >= 0 && s >= 0,
+                        "socket-option probe setup succeeded");
+        if (s >= 0) {
+            const bool inherited = industrial::accept_socket_options_inherited(s);
+            if (!inherited) industrial::apply_accept_socket_options(s);
+            harness::expect(
+                industrial::accept_socket_options_inherited(s),
+                "accepted socket carries the listener options (inherited or "
+                "fallback)");
+
+            struct sockaddr_storage peer_addr{};
+            socklen_t peer_len = sizeof(peer_addr);
+            ::getpeername(s, reinterpret_cast<struct sockaddr*>(&peer_addr),
+                          &peer_len);
+            std::string peer, ip_key;
+            industrial::peer_strings_from_sockaddr(peer_addr, peer_len,
+                                                   &peer, &ip_key);
+            const auto* sin =
+                reinterpret_cast<const struct sockaddr_in*>(&peer_addr);
+            const std::string expected =
+                "127.0.0.1:" +
+                std::to_string(static_cast<unsigned>(ntohs(sin->sin_port)));
+            harness::expect(peer == expected && ip_key == "127.0.0.1",
+                            "IPv4 peer string and per-IP key match getnameinfo "
+                            "format",
+                            peer + " / " + ip_key);
+            std::string peer_no_key;
+            industrial::peer_strings_from_sockaddr(peer_addr, peer_len,
+                                                   &peer_no_key, nullptr);
+            harness::expect(peer_no_key == expected,
+                            "omitting the per-IP key keeps the peer string "
+                            "format",
+                            peer_no_key);
+        }
+        if (s >= 0) ::close(s);
+        if (c >= 0) ::close(c);
+        if (l >= 0) ::close(l);
+    }
+
+    // ---- H: admission ticket move/release accounting -----------------------
+    {
+        std::printf("H. admission ticket moves and releases once\n");
+        std::atomic<size_t> count{0};
+        std::atomic<size_t> bytes{0};
+        std::shared_ptr<industrial::ip_admission> table =
+            std::make_shared<industrial::ip_admission>();
+        {
+            industrial::admission_ticket first(
+                count, bytes, 4096, table, "127.0.0.1");
+            harness::expect(first.acquire_ip(1), "the IP slot was acquired");
+            industrial::admission_ticket moved(std::move(first));
+            industrial::admission_ticket assigned;
+            assigned = std::move(moved);
+            industrial::admission_ticket rival(
+                count, bytes, 4096, table, "127.0.0.1");
+            harness::expect(!rival.acquire_ip(1),
+                            "the moved ticket still holds the IP slot");
+            harness::expect(count.load() == 2 && bytes.load() == 8192,
+                            "moving keeps one reservation per live ticket");
+        }
+        harness::expect(count.load() == 0 && bytes.load() == 0,
+                        "every reservation was released exactly once");
+        {
+            industrial::admission_ticket again(
+                count, bytes, 4096, table, "127.0.0.1");
+            harness::expect(again.acquire_ip(1),
+                            "moving the ticket did not leak the IP slot");
+        }
+        harness::expect(count.load() == 0 && bytes.load() == 0,
+                        "the reacquired reservation was also released");
     }
 
     return harness::finish();

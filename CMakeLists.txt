@@ -27,6 +27,11 @@ if(TCP_SANITIZE)
     # ASan and TSan cannot share a binary, which is why the shell runner builds
     # one configuration at a time and so does this option.
     add_compile_options(-g -fsanitize=${TCP_SANITIZE} -fno-omit-frame-pointer)
+    if(NOT MSVC AND TCP_SANITIZE MATCHES "address|undefined")
+        # Keep the CMake configuration equivalent to verify/run.sh: UBSan's
+        # vptr check false-positives on make_shared's in-place control blocks.
+        add_compile_options(-fno-sanitize=vptr)
+    endif()
     add_link_options(-fsanitize=${TCP_SANITIZE})
 endif()
 
@@ -45,7 +50,15 @@ if(TCP_BUILD_SUITES)
         watermark
         hardening
         frame_codec
-        latency_histograms)
+        latency_histograms
+        sweep_slices
+        sweep_cursor
+        write_through
+        review_stress
+        io_backend
+        io_backend_policy
+        io_op_model_test
+        ring_policy_default)
 
     # The seam suite selects a policy type at compile time. It is a separate
     # target because that macro must not leak into the other suites: one
@@ -61,7 +74,8 @@ if(TCP_BUILD_SUITES)
         add_executable(${suite} verify/suites/${suite}.cpp)
         target_link_libraries(${suite} PRIVATE tcp_server_mt)
         target_include_directories(${suite} PRIVATE
-            "${CMAKE_CURRENT_SOURCE_DIR}/verify/support")
+            "${CMAKE_CURRENT_SOURCE_DIR}/verify/support"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tools")
     endforeach()
 
     # No test-only define any more. The fault switches are unconditional
@@ -79,8 +93,12 @@ if(TCP_BUILD_SUITES)
     target_link_libraries(tcp_server_fsm_test PRIVATE tcp_server_mt)
     target_include_directories(tcp_server_fsm_test PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/verify/support")
+    # The escaped quotes are deliberate: CMake passes them through to the
+    # compiler, which needs a string literal for `#include NEWH`. The old
+    # single-quoted form was re-quoted by newer CMake versions and expanded to
+    # a value the preprocessor rejected.
     target_compile_definitions(tcp_server_fsm_test PRIVATE
-        NEWH='"tcp-server-mt.h"' OLDH='"tcp-server-mt.prev.h"')
+        NEWH=\"tcp-server-mt.h\" OLDH=\"tcp-server-mt.prev.h\")
 
     # TSan reserves a fixed shadow region and dies on kernels that hand out
     # high vm.mmap_rnd_bits. verify/run.sh wraps those runs in `setarch -R`,
@@ -93,8 +111,8 @@ if(TCP_BUILD_SUITES)
         endif()
     endif()
 
-    # The same seventeen runs run.sh performs: fifteen suites, plus the two
-    # that run a second time at a different reactor count.
+    # The same twenty-five runs run.sh performs: twenty-three suites, plus the
+    # two that run a second time at a different reactor count.
     add_test(NAME close_semantics
              COMMAND ${TCP_TEST_PREFIX} $<TARGET_FILE:close_semantics>)
     add_test(NAME close_semantics_1_reactor
@@ -129,6 +147,22 @@ if(TCP_BUILD_SUITES)
              COMMAND ${TCP_TEST_PREFIX} $<TARGET_FILE:syscall_seam>)
     add_test(NAME latency_histograms
              COMMAND ${TCP_TEST_PREFIX} $<TARGET_FILE:latency_histograms>)
+    add_test(NAME sweep_slices
+             COMMAND ${TCP_TEST_PREFIX} $<TARGET_FILE:sweep_slices>)
+    add_test(NAME sweep_cursor
+             COMMAND ${TCP_TEST_PREFIX} $<TARGET_FILE:sweep_cursor>)
+    add_test(NAME write_through
+             COMMAND ${TCP_TEST_PREFIX} $<TARGET_FILE:write_through>)
+    add_test(NAME review_stress
+             COMMAND ${TCP_TEST_PREFIX} $<TARGET_FILE:review_stress>)
+    add_test(NAME io_backend
+             COMMAND ${TCP_TEST_PREFIX} $<TARGET_FILE:io_backend>)
+    add_test(NAME io_backend_policy
+             COMMAND ${TCP_TEST_PREFIX} $<TARGET_FILE:io_backend_policy>)
+    add_test(NAME io_op_model_test
+             COMMAND ${TCP_TEST_PREFIX} $<TARGET_FILE:io_op_model_test>)
+    add_test(NAME ring_policy_default
+             COMMAND ${TCP_TEST_PREFIX} $<TARGET_FILE:ring_policy_default>)
     add_test(NAME frame_codec
              COMMAND ${TCP_TEST_PREFIX} $<TARGET_FILE:frame_codec>)
     add_test(NAME tcp_server_fsm_test
@@ -143,11 +177,45 @@ if(TCP_BUILD_SUITES)
                          reactor_spread_2_reactors config_budget
                          harness_selftest watermark hardening frame_codec
                          tcp_server_fsm_test syscall_seam latency_histograms
+                         sweep_slices sweep_cursor write_through review_stress
+                         io_backend io_backend_policy io_op_model_test
+                         ring_policy_default
                          PROPERTIES TIMEOUT 300)
+
+    # Optional G3/G4/G5 enhanced suites link liburing. G3 suites submit zero
+    # business SQEs; G4 suites exercise T-mode (sync RX + io_uring TX) and G5
+    # suites exercise H-mode (io_uring single-shot RX + TX).
+    # Off by default so the default build and CTest stay zero-dependency.
+    option(TCP_BUILD_IO_URING_TESTS
+           "Build optional liburing G3/G4/G5 ring tests" OFF)
+    if(TCP_BUILD_IO_URING_TESTS)
+        find_path(TCP_LIBURING_INCLUDE_DIR liburing.h)
+        find_library(TCP_LIBURING_LIBRARY uring)
+        if(NOT TCP_LIBURING_INCLUDE_DIR OR NOT TCP_LIBURING_LIBRARY)
+            message(FATAL_ERROR
+                "TCP_BUILD_IO_URING_TESTS requires liburing-dev (liburing.h and -luring)")
+        endif()
+        foreach(rs ring_startup_matrix ring_lifecycle
+                   ring_tx_accept ring_tx_lifecycle
+                   ring_rx_accept ring_rx_lifecycle)
+            add_executable(${rs} verify/suites/${rs}.cpp)
+            target_link_libraries(${rs} PRIVATE tcp_server_mt
+                                 "${TCP_LIBURING_LIBRARY}")
+            target_include_directories(${rs} PRIVATE
+                "${CMAKE_CURRENT_SOURCE_DIR}/verify/support")
+            target_include_directories(${rs} SYSTEM PRIVATE
+                "${TCP_LIBURING_INCLUDE_DIR}")
+            target_compile_definitions(${rs} PRIVATE
+                TCP_SERVER_ENABLE_IO_URING=1)
+            add_test(NAME ${rs}
+                     COMMAND ${TCP_TEST_PREFIX} $<TARGET_FILE:${rs}>)
+            set_tests_properties(${rs} PROPERTIES TIMEOUT 300)
+        endforeach()
+    endif()
 endif()
 
 if(TCP_BUILD_BENCH)
-    foreach(bench rss rx send floor)
+    foreach(bench rss rx send floor latency busy_sweep cache_walk)
         add_executable(bench_${bench} verify/bench/${bench}.cpp)
         target_link_libraries(bench_${bench} PRIVATE tcp_server_mt)
         if(NOT MSVC)

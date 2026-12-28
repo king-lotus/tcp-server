@@ -177,35 +177,104 @@ void case_sendmsg_short_write() {
 }
 
 void case_shutdown_failure() {
-    std::printf("D. shutdown failure ends a parked close with a reset\n");
+    std::printf("D. shutdown failure aborts; EINTR retries to a clean FIN\n");
     seam_policy::reset();
-    harness::fixture f(base_config());
+    auto cfg = base_config();
+    cfg.close_linger_ms = 5000;
+    std::atomic<bool> saw_shutdown_failed{false};
+    harness::fixture f(cfg, {},
+        [&](uint64_t, const std::string&, const char* reason) {
+            if (reason != nullptr &&
+                std::strcmp(reason, "shutdown failed") == 0)
+                saw_shutdown_failed.store(true, std::memory_order_relaxed);
+        });
     harness::expect(f.started(), "server started");
     harness::peer p;
     harness::expect(!!p.connect(f.port()), "peer connected");
+    harness::expect(wait_for(2000, [&] {
+        return f.server().connection_count() >= 1;
+    }), "connection registered before close");
+    const auto ids = f.server().connection_ids();
+    const uint64_t id = ids.empty() ? 0 : ids[0];
 
     const uint64_t before_calls = counter(seam_policy::shutdown_calls);
     const uint64_t before_aborted = counter(f.stats().aborted);
-    // Graceful close needs a peer FIN before the server sends its own: the FSM
-    // sends FIN only from closing, and a public close parks first. Half-close
-    // the peer's write side so handle_read sees EOF while the close is parked.
     seam_policy::shutdown_errno.store(ENOTCONN, std::memory_order_release);
-    (void)f.server().stop_gracefully(2000);
-
+    harness::expect(ids.size() == 1 && f.server().close_connection(id),
+                    "close accepted");
     harness::expect(wait_for(2000, [&] {
         return counter(seam_policy::shutdown_calls) > before_calls;
     }), "shutdown was attempted through the seam");
     harness::expect(wait_for(2000, [&] {
         return counter(f.stats().aborted) > before_aborted;
-    }), "failed shutdown aborted the connection");
+    }), "failed shutdown aborted promptly");
+    harness::expect(wait_for(2000, [&] {
+        return saw_shutdown_failed.load(std::memory_order_relaxed);
+    }), "failed shutdown reports the shutdown failed reason");
     harness::expect(!!p.expect_close(harness::close_kind::rst),
                     "the peer saw a reset, not an unearned FIN");
+    p.close();
+    harness::expect(wait_for(2000, [&] {
+        return f.server().connection_count() == 0;
+    }), "failed-shutdown connection reclaimed");
+
+    // EINTR is transient: the retry must send a clean FIN, not reset.
+    harness::peer p2;
+    harness::expect(!!p2.connect(f.port()), "second peer connected");
+    harness::expect(wait_for(2000, [&] {
+        return f.server().connection_count() >= 1;
+    }), "second connection registered");
+    const auto ids2 = f.server().connection_ids();
+    const uint64_t id2 = ids2.empty() ? 0 : ids2[0];
+    const uint64_t before_calls2 = counter(seam_policy::shutdown_calls);
+    const uint64_t before_aborted2 = counter(f.stats().aborted);
+    seam_policy::shutdown_errno.store(EINTR, std::memory_order_release);
+    harness::expect(ids2.size() == 1 && f.server().close_connection(id2),
+                    "second close accepted");
+    harness::expect(wait_for(2000, [&] {
+        return counter(seam_policy::shutdown_calls) > before_calls2 + 1;
+    }), "EINTR shutdown was retried");
+    harness::close_kind end = harness::close_kind::any;
+    const harness::status st = p2.read_to_end(nullptr, &end, 2000);
+    harness::expect(static_cast<bool>(st) && end == harness::close_kind::fin,
+                    "EINTR retry ended with a clean FIN");
+    harness::expect(counter(f.stats().aborted) == before_aborted2,
+                    "EINTR retry did not abort");
+    p2.close();
+    harness::expect(wait_for(2000, [&] {
+        return f.server().connection_count() == 0;
+    }), "EINTR connection reclaimed");
 }
 
 void case_epoll_ctl_mod_failure() {
-    std::printf("E. epoll_ctl MOD failure during a park is counted and aborts\n");
+    std::printf("E. epoll_ctl MOD failure on a stalled write is counted "
+                "and aborts\n");
     seam_policy::reset();
-    harness::fixture f(base_config());
+
+    // Write-through drains a reply that fits in one sendmsg without ever
+    // arming EPOLLOUT, so the MOD this case needs only happens when the reply
+    // cannot leave: a 64 KiB reply against a 1 KiB socket send buffer leaves
+    // the write interest armed, and the service window's closing
+    // apply_interest() issues the MOD.
+    auto cfg = base_config();
+    cfg.socket_send_buffer_bytes = 1024;
+    cfg.wbuf_capacity = 2 << 20;
+    cfg.max_pending_bytes = 2 << 20;
+    std::atomic<industrial::multi_reactor_server*> running{nullptr};
+    harness::fixture f(cfg, [&](uint64_t id, const uint8_t*, size_t) {
+        static const std::vector<uint8_t> big(65536, 0x5a);
+        industrial::multi_reactor_server* s =
+            running.load(std::memory_order_acquire);
+        if (s != nullptr) {
+            // One frame fits the peer's receive buffer; the handler queues
+            // several so the write interest cannot be drained and the MOD is
+            // actually issued when the service window closes.
+            for (int i = 0; i < 8; ++i) {
+                (void)s->send_to(id, big.data(), big.size());
+            }
+        }
+    });
+    running.store(&f.server(), std::memory_order_release);
     harness::expect(f.started(), "server started");
     harness::peer p;
     harness::expect(!!p.connect(f.port()), "peer connected");
@@ -216,7 +285,7 @@ void case_epoll_ctl_mod_failure() {
     // otherwise the failure would be indistinguishable from a start() failure.
     seam_policy::epoll_ctl_op.store(EPOLL_CTL_MOD, std::memory_order_release);
     seam_policy::epoll_ctl_errno.store(EPERM, std::memory_order_release);
-    (void)p.send(frame_type::PING, nullptr, 0);
+    (void)p.send(frame_type::DATA, "x", 1);
 
     harness::expect(wait_for(2000, [&] {
         return counter(f.stats().epoll_ctl_errors) > before_errors;

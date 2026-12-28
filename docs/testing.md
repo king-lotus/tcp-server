@@ -1,6 +1,6 @@
 # Testing
 
-Fifteen suites, seventeen runs, three configurations. `verify/run.sh` is the
+Twenty-three suites, twenty-five runs, three configurations. `verify/run.sh` is the
 authority; `CMakeLists.txt` mirrors it for `ctest`. What follows is how a suite
 is written, and why the client half of every one of them now lives in a single
 file.
@@ -9,13 +9,50 @@ file.
 
 ```
 bash verify/run.sh                               # plain only
-ENABLE_ASAN=1 ENABLE_TSAN=1 bash verify/run.sh   # 51 configurations
+ENABLE_ASAN=1 ENABLE_TSAN=1 bash verify/run.sh   # 75 configurations
+SKIP_PLAIN=1 ENABLE_ASAN=1 bash verify/run.sh    # asan+ubsan only (CI matrix leg)
+SKIP_PLAIN=1 ENABLE_TSAN=1 bash verify/run.sh    # tsan only (CI matrix leg)
 ```
 
 Each run is a separate build: ASan and TSan cannot be linked into one binary, and
 a suite that only passes under a sanitizer is a different claim from one that
 passes without. A hang is bounded by `timeout 180` (plain) or `timeout 300` (sanitizers); a failure is a non-zero exit,
 which is the only thing the runner reads.
+
+`SKIP_PLAIN=1` skips only the plain build/run so a CI matrix leg runs exactly one
+configuration; it requires `ENABLE_ASAN=1` and/or `ENABLE_TSAN=1` and exits 1
+without running tests otherwise (never a zero-configuration green). cpplint, the
+FSM generator check and the test-hook privacy probe still run in every leg.
+
+CI (`.github/workflows/c-cpp.yml`) runs `plain`, `asan+ubsan` and `tsan` as three
+parallel matrix jobs on three separate GitHub-hosted `ubuntu-latest` VMs
+(`fail-fast: false`, distinct `verify-run-log-<slug>` artifacts). Separate VMs
+avoid same-machine interference; if you run configurations concurrently on
+**one** machine yourself, give each process its **own `VERIFY_OUT_DIR`**. Sharing
+the default `$out` races on fixed binary names and `gen_conn_fsm`, and concurrent
+suites using `harness::free_port()` (17 sites in `fault_injection` and
+`hardening`) can race between its close and re-bind (`EADDRINUSE`). CPU contention
+between concurrent ASan and TSan processes on one small host can also squeeze
+wall-clock latency budgets such as `review_stress`'s `<500 ms` delivery bound —
+that is load-induced scheduling delay, not a lost wakeup, and not how CI runs.
+
+The default gate is zero-dependency and never links liburing. G3's optional
+liburing enhanced suites (`ring_startup_matrix`, `ring_lifecycle`) run through
+a separate script that also runs the external `nm`/`ldd`/`strace` V01 proof:
+
+```
+bash verify/run_ring.sh                          # plain, needs liburing-dev
+ENABLE_ASAN=1 ENABLE_TSAN=1 bash verify/run_ring.sh
+```
+
+`ctest` matches `run.sh` by default; `-DTCP_BUILD_IO_URING_TESTS=ON` adds the
+two liburing targets when `liburing.h` and `-luring` are present. On a host
+whose kernel lacks `CONFIG_IO_URING` (for example the WSL2 5.10 kernel, which
+returns `ENOSYS` from `io_uring_setup`), `ring_startup_matrix` verifies real
+`auto` fallback and `require_uring` refusal against real liburing, and uses a
+scripted ring policy with real loopback sockets, real eventfd and real epoll
+for the pre-check matrix; that is downgrade and simulated-pre-check coverage,
+not a real-ring pass.
 
 The suites live in `verify/suites/`. Most probes under `verify/evidence/` are not part
 of this: each settles one claim against a history that has since changed. The
@@ -46,6 +83,25 @@ receive buffer.
 the byte order the reactor used before it, and drives 200000 deterministic
 inputs through the fuzz entry point. `verify/fuzz/decode_header.dict` is the
 word list for running that same entry point under clang's libFuzzer.
+
+### Latency and sweep suites
+
+Four suites cover the tail-latency changes directly. `sweep_slices.cpp`
+asserts that 3000 idle connections (and a 600-connection two-reactor case) are
+closed no earlier than their timeout and no later than one tick plus slack,
+that one slice never visits the whole table, and that churn and a connect burst
+past the pre-sized map leave no unclosed connection. `sweep_cursor.cpp` drives
+the cursor directly over a real `conn_table`: one cycle visits every connection
+exactly once in the planned slices, due times are spaced across the tick, a
+slice's overshoot is bounded by one bucket chain, and a rehash restarts the
+cycle without losing a connection. `write_through.cpp` covers
+a FIN behind a request, replies that cannot be written at once, frames split
+across segments, and simultaneous bursts. `review_stress.cpp` checks zero-copy
+payload integrity across the ring wrap and coalesced eventfd wakeups against an
+idle reactor. The measurements behind the sweep constants — including why
+`k_sweep_catchup_ms` is 8 ms and what changes at 16/32/64 — are in
+[deadline-sweep.md](deadline-sweep.md); `verify/bench/latency.cpp` and
+`verify/bench/busy_sweep.cpp` reproduce them.
 
 The machine is generated. `tools/conn_fsm_spec.h` holds the rules;
 `tools/gen_conn_fsm.cpp` derives the table and rewrites the header's generated
@@ -96,6 +152,19 @@ linked into a binary must see the same `syscall_policy` alias; `run.sh` and
 CMake compile this suite as its own target for that reason. Each case asserts
 both that its policy knob was consumed and that the observable result changed,
 so the suite tests the injection path rather than the loopback socket.
+
+### The I/O backend seam
+
+Readiness and wakeups go through `io_backend`, selected at compile time before
+the header is included. The default `epoll_io_backend` forwards `epoll_ctl` and
+the wake write through `syscall_policy`, while `epoll_create1`, `eventfd`,
+`epoll_wait` and the wake read stay inside the backend. `io_event` carries
+backend-neutral `io_read` / `io_write` / `io_error` / `io_hangup` bits and a
+64-bit tag. `verify/suites/io_backend.cpp` tests the default backend directly
+(neutral read/write flags, hangup, tag preservation, wake and close);
+`verify/suites/io_backend_policy.cpp` defines `TCP_SERVER_IO_BACKEND` before the
+header and runs a server on a recording backend, asserting that every open,
+registration, wait, wake, removal and close passed through the replacement.
 
 ### Latency histograms
 
@@ -194,7 +263,7 @@ after a reset has been reported once, `recv()` returns 0, which is
 indistinguishable from an orderly FIN, so a second `expect_close(fin)` relabelled a
 reset connection as a clean one. `peer` now remembers what it observed.
 
-running the full 51 configurations -- not only the suites that were touched --
+running the full 69 configurations -- not only the suites that were touched --
 caught the other: `port_is_listening` closed its probe descriptor twice when the
 connect succeeded, and the second close could land on a descriptor number the
 accept loop had just handed out. TSan reported it once, in a suite the change had

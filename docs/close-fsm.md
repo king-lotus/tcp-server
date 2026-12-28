@@ -183,10 +183,11 @@ Each action maps to one reactor effect. The FSM decides **which**; the reactor d
 | `close_abort` | `teardown_closed(..., graceful=false)` (RST via `SO_LINGER{1,0}`) |
 
 **Request delivery.** `close_connection` counts the request first, then tries
-the reactor queue. If the queue refuses it, `close_wanted` records the request
-on the FSM and `do_tick` performs the same drain-then-close one tick later; the
-close is delayed, not lost. A connection that is already `closing` needs no
-retry. Read-side backpressure is overridden by a close: `drain_input_then_close`
+the reactor queue. If a full queue refuses it, `close_wanted` records the
+request on the FSM and `do_tick` performs the same drain-then-close one tick
+later; the close is delayed, not lost. If the reactor or server has stopped
+accepting instead, the call returns `false` and shutdown cleanup owns the
+teardown. A connection that is already `closing` needs no retry. Read-side backpressure is overridden by a close: `drain_input_then_close`
 and `park_close` resume reading, the drain round sets `draining_input` so the
 high-water pause cannot reapply before the first buffered frame is served. The
 existing `close_input_bytes` budget bounds the drain rounds; after the park,

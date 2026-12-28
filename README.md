@@ -48,11 +48,16 @@ This project has no "just run it and see" position. Everything is settled by
 building and running it on Linux:
 
 ```bash
-# Fifteen suites, seventeen runs per configuration -- two of them run twice, at
-# different reactor counts -- over {plain, asan+ubsan, tsan}: 51 configurations,
-# cpplint included.
+# Twenty-three suites, twenty-five runs per configuration -- two of them run
+# twice, at different reactor counts -- over {plain, asan+ubsan, tsan}: 75
+# configurations, cpplint included.
 ENABLE_ASAN=1 ENABLE_TSAN=1 bash verify/run.sh
 ```
+
+That gate is zero-dependency and never links liburing. The optional G3 enhanced
+build (ring lifecycle, CQ eventfd, startup pre-check) is gated separately by
+`bash verify/run_ring.sh` (needs `liburing-dev` and `strace`; add
+`ENABLE_ASAN=1 ENABLE_TSAN=1` for sanitizer configurations).
 
 Each configuration is a separate build: ASan and TSan cannot be linked into the
 same binary, and a run under either is slow enough that folding it into the
@@ -74,12 +79,12 @@ because the three configurations, cpplint and the ordering live there.
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
-ctest --test-dir build --output-on-failure     # the same seventeen runs
+ctest --test-dir build --output-on-failure     # the same twenty-five runs
 ```
 
 `-DTCP_SANITIZE=address,undefined` (or `thread`) rebuilds the suites under one
 sanitizer set; the tsan configuration wraps every test in `setarch -R` for the
-same reason `run.sh` does. `-DTCP_BUILD_BENCH=ON` adds the four benchmarks.
+same reason `run.sh` does. `-DTCP_BUILD_BENCH=ON` adds the seven benchmarks.
 
 `verify/bench/run.sh` is the third kind of check, and it is deliberately not in CI:
 it measures resident memory per idle connection, ingest rate at one, two and
