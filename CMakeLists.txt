@@ -56,7 +56,9 @@ if(TCP_BUILD_SUITES)
         write_through
         review_stress
         io_backend
-        io_backend_policy)
+        io_backend_policy
+        io_op_model_test
+        ring_policy_default)
 
     # The seam suite selects a policy type at compile time. It is a separate
     # target because that macro must not leak into the other suites: one
@@ -72,7 +74,8 @@ if(TCP_BUILD_SUITES)
         add_executable(${suite} verify/suites/${suite}.cpp)
         target_link_libraries(${suite} PRIVATE tcp_server_mt)
         target_include_directories(${suite} PRIVATE
-            "${CMAKE_CURRENT_SOURCE_DIR}/verify/support")
+            "${CMAKE_CURRENT_SOURCE_DIR}/verify/support"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tools")
     endforeach()
 
     # No test-only define any more. The fault switches are unconditional
@@ -108,7 +111,7 @@ if(TCP_BUILD_SUITES)
         endif()
     endif()
 
-    # The same twenty-three runs run.sh performs: twenty-one suites, plus the
+    # The same twenty-five runs run.sh performs: twenty-three suites, plus the
     # two that run a second time at a different reactor count.
     add_test(NAME close_semantics
              COMMAND ${TCP_TEST_PREFIX} $<TARGET_FILE:close_semantics>)
@@ -156,6 +159,10 @@ if(TCP_BUILD_SUITES)
              COMMAND ${TCP_TEST_PREFIX} $<TARGET_FILE:io_backend>)
     add_test(NAME io_backend_policy
              COMMAND ${TCP_TEST_PREFIX} $<TARGET_FILE:io_backend_policy>)
+    add_test(NAME io_op_model_test
+             COMMAND ${TCP_TEST_PREFIX} $<TARGET_FILE:io_op_model_test>)
+    add_test(NAME ring_policy_default
+             COMMAND ${TCP_TEST_PREFIX} $<TARGET_FILE:ring_policy_default>)
     add_test(NAME frame_codec
              COMMAND ${TCP_TEST_PREFIX} $<TARGET_FILE:frame_codec>)
     add_test(NAME tcp_server_fsm_test
@@ -171,8 +178,40 @@ if(TCP_BUILD_SUITES)
                          harness_selftest watermark hardening frame_codec
                          tcp_server_fsm_test syscall_seam latency_histograms
                          sweep_slices sweep_cursor write_through review_stress
-                         io_backend io_backend_policy
+                         io_backend io_backend_policy io_op_model_test
+                         ring_policy_default
                          PROPERTIES TIMEOUT 300)
+
+    # Optional G3/G4/G5 enhanced suites link liburing. G3 suites submit zero
+    # business SQEs; G4 suites exercise T-mode (sync RX + io_uring TX) and G5
+    # suites exercise H-mode (io_uring single-shot RX + TX).
+    # Off by default so the default build and CTest stay zero-dependency.
+    option(TCP_BUILD_IO_URING_TESTS
+           "Build optional liburing G3/G4/G5 ring tests" OFF)
+    if(TCP_BUILD_IO_URING_TESTS)
+        find_path(TCP_LIBURING_INCLUDE_DIR liburing.h)
+        find_library(TCP_LIBURING_LIBRARY uring)
+        if(NOT TCP_LIBURING_INCLUDE_DIR OR NOT TCP_LIBURING_LIBRARY)
+            message(FATAL_ERROR
+                "TCP_BUILD_IO_URING_TESTS requires liburing-dev (liburing.h and -luring)")
+        endif()
+        foreach(rs ring_startup_matrix ring_lifecycle
+                   ring_tx_accept ring_tx_lifecycle
+                   ring_rx_accept ring_rx_lifecycle)
+            add_executable(${rs} verify/suites/${rs}.cpp)
+            target_link_libraries(${rs} PRIVATE tcp_server_mt
+                                 "${TCP_LIBURING_LIBRARY}")
+            target_include_directories(${rs} PRIVATE
+                "${CMAKE_CURRENT_SOURCE_DIR}/verify/support")
+            target_include_directories(${rs} SYSTEM PRIVATE
+                "${TCP_LIBURING_INCLUDE_DIR}")
+            target_compile_definitions(${rs} PRIVATE
+                TCP_SERVER_ENABLE_IO_URING=1)
+            add_test(NAME ${rs}
+                     COMMAND ${TCP_TEST_PREFIX} $<TARGET_FILE:${rs}>)
+            set_tests_properties(${rs} PROPERTIES TIMEOUT 300)
+        endforeach()
+    endif()
 endif()
 
 if(TCP_BUILD_BENCH)

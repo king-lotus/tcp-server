@@ -1,6 +1,6 @@
 # Testing
 
-Twenty-one suites, twenty-three runs, three configurations. `verify/run.sh` is the
+Twenty-three suites, twenty-five runs, three configurations. `verify/run.sh` is the
 authority; `CMakeLists.txt` mirrors it for `ctest`. What follows is how a suite
 is written, and why the client half of every one of them now lives in a single
 file.
@@ -9,13 +9,50 @@ file.
 
 ```
 bash verify/run.sh                               # plain only
-ENABLE_ASAN=1 ENABLE_TSAN=1 bash verify/run.sh   # 69 configurations
+ENABLE_ASAN=1 ENABLE_TSAN=1 bash verify/run.sh   # 75 configurations
+SKIP_PLAIN=1 ENABLE_ASAN=1 bash verify/run.sh    # asan+ubsan only (CI matrix leg)
+SKIP_PLAIN=1 ENABLE_TSAN=1 bash verify/run.sh    # tsan only (CI matrix leg)
 ```
 
 Each run is a separate build: ASan and TSan cannot be linked into one binary, and
 a suite that only passes under a sanitizer is a different claim from one that
 passes without. A hang is bounded by `timeout 180` (plain) or `timeout 300` (sanitizers); a failure is a non-zero exit,
 which is the only thing the runner reads.
+
+`SKIP_PLAIN=1` skips only the plain build/run so a CI matrix leg runs exactly one
+configuration; it requires `ENABLE_ASAN=1` and/or `ENABLE_TSAN=1` and exits 1
+without running tests otherwise (never a zero-configuration green). cpplint, the
+FSM generator check and the test-hook privacy probe still run in every leg.
+
+CI (`.github/workflows/c-cpp.yml`) runs `plain`, `asan+ubsan` and `tsan` as three
+parallel matrix jobs on three separate GitHub-hosted `ubuntu-latest` VMs
+(`fail-fast: false`, distinct `verify-run-log-<slug>` artifacts). Separate VMs
+avoid same-machine interference; if you run configurations concurrently on
+**one** machine yourself, give each process its **own `VERIFY_OUT_DIR`**. Sharing
+the default `$out` races on fixed binary names and `gen_conn_fsm`, and concurrent
+suites using `harness::free_port()` (17 sites in `fault_injection` and
+`hardening`) can race between its close and re-bind (`EADDRINUSE`). CPU contention
+between concurrent ASan and TSan processes on one small host can also squeeze
+wall-clock latency budgets such as `review_stress`'s `<500 ms` delivery bound —
+that is load-induced scheduling delay, not a lost wakeup, and not how CI runs.
+
+The default gate is zero-dependency and never links liburing. G3's optional
+liburing enhanced suites (`ring_startup_matrix`, `ring_lifecycle`) run through
+a separate script that also runs the external `nm`/`ldd`/`strace` V01 proof:
+
+```
+bash verify/run_ring.sh                          # plain, needs liburing-dev
+ENABLE_ASAN=1 ENABLE_TSAN=1 bash verify/run_ring.sh
+```
+
+`ctest` matches `run.sh` by default; `-DTCP_BUILD_IO_URING_TESTS=ON` adds the
+two liburing targets when `liburing.h` and `-luring` are present. On a host
+whose kernel lacks `CONFIG_IO_URING` (for example the WSL2 5.10 kernel, which
+returns `ENOSYS` from `io_uring_setup`), `ring_startup_matrix` verifies real
+`auto` fallback and `require_uring` refusal against real liburing, and uses a
+scripted ring policy with real loopback sockets, real eventfd and real epoll
+for the pre-check matrix; that is downgrade and simulated-pre-check coverage,
+not a real-ring pass.
 
 The suites live in `verify/suites/`. Most probes under `verify/evidence/` are not part
 of this: each settles one claim against a history that has since changed. The

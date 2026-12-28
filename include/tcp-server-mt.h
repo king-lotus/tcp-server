@@ -18,6 +18,7 @@
 #include <netdb.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <cerrno>
 #include <cassert>
 #include <climits>
@@ -49,6 +50,10 @@
 #include <vector>
 #include <array>
 #include <shared_mutex>
+
+#if defined(TCP_SERVER_ENABLE_IO_URING) && TCP_SERVER_ENABLE_IO_URING
+#include <liburing.h>
+#endif
 
 namespace industrial {
 
@@ -246,6 +251,276 @@ using io_backend = TCP_SERVER_IO_BACKEND;
 using io_backend = epoll_io_backend;
 #endif
 
+// ==================== Optional io_uring seam (G3) ====================
+// Present in every build so type and class layout never depend on the macro.
+// In an E-only build (TCP_SERVER_ENABLE_IO_URING unset or 0), the default
+// ring policy
+// compiles without <liburing.h> and references no io_uring_* symbol; production
+// code never calls it in that mode. Methods return 0 on success or a POSITIVE
+// errno on failure (liburing's negative -errno is negated inside the policy).
+struct ring_cqe {
+    uint64_t user_data = 0;
+    int      res = 0;
+    unsigned flags = 0;
+};
+
+struct default_ring_policy {
+    static int open_ring(unsigned entries, unsigned flags, void** handle,
+                         int* ring_fd, unsigned* sq_entries,
+                         unsigned* cq_entries,
+                         unsigned* features) noexcept {
+        if (handle) *handle = nullptr;
+        if (ring_fd) *ring_fd = -1;
+        if (sq_entries) *sq_entries = 0;
+        if (cq_entries) *cq_entries = 0;
+        if (features) *features = 0;
+#if defined(TCP_SERVER_ENABLE_IO_URING) && TCP_SERVER_ENABLE_IO_URING
+        if (!handle || !ring_fd || !sq_entries || !cq_entries)
+            return EINVAL;
+        auto* r = new (std::nothrow) io_uring();
+        if (!r) return ENOMEM;
+        struct io_uring_params p{};
+        p.flags = flags;
+        const int ret = io_uring_queue_init_params(entries, r, &p);
+        if (ret < 0) {
+            delete r;
+            return -ret;
+        }
+        *handle = r;
+        *ring_fd = r->ring_fd;
+        *sq_entries = r->sq.kring_entries ? *r->sq.kring_entries
+                                          : p.sq_entries;
+        *cq_entries = r->cq.kring_entries ? *r->cq.kring_entries
+                                          : p.cq_entries;
+        if (features) *features = p.features;
+        return 0;
+#else
+        (void)entries;
+        (void)flags;
+        return ENOSYS;
+#endif
+    }
+
+    static void close_ring(void* handle) noexcept {
+#if defined(TCP_SERVER_ENABLE_IO_URING) && TCP_SERVER_ENABLE_IO_URING
+        if (!handle) return;
+        auto* r = static_cast<io_uring*>(handle);
+        io_uring_queue_exit(r);
+        delete r;
+#else
+        (void)handle;
+#endif
+    }
+
+    static int probe_opcodes(void* handle, bool* sendmsg_ok, bool* recv_ok,
+                             bool* cancel_ok) noexcept {
+        if (sendmsg_ok) *sendmsg_ok = false;
+        if (recv_ok) *recv_ok = false;
+        if (cancel_ok) *cancel_ok = false;
+#if defined(TCP_SERVER_ENABLE_IO_URING) && TCP_SERVER_ENABLE_IO_URING
+        if (!handle || !sendmsg_ok || !recv_ok || !cancel_ok) return EINVAL;
+        auto* r = static_cast<io_uring*>(handle);
+        struct io_uring_probe* p = io_uring_get_probe_ring(r);
+        if (!p) return errno != 0 ? errno : EIO;
+        *sendmsg_ok = io_uring_opcode_supported(p, IORING_OP_SENDMSG) != 0;
+        *recv_ok = io_uring_opcode_supported(p, IORING_OP_RECV) != 0;
+        *cancel_ok =
+            io_uring_opcode_supported(p, IORING_OP_ASYNC_CANCEL) != 0;
+        io_uring_free_probe(p);
+        // Probe runs on a ring with zero user SQEs outstanding. Some liburing
+        // builds leave probe CQEs on the CQ after unregister/free; bounded
+        // drain of those leftovers keeps the CQ clean before pre-check.
+        for (int pass = 0; pass < 8; ++pass) {
+            struct io_uring_cqe* cqes[32];
+            const unsigned n = io_uring_peek_batch_cqe(r, cqes, 32);
+            if (n == 0) break;
+            for (unsigned i = 0; i < n; ++i) io_uring_cqe_seen(r, cqes[i]);
+        }
+        return 0;
+#else
+        (void)handle;
+        return ENOSYS;
+#endif
+    }
+
+    static int create_eventfd() noexcept {
+#if defined(TCP_SERVER_ENABLE_IO_URING) && TCP_SERVER_ENABLE_IO_URING
+        return ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+#else
+        errno = ENOSYS;
+        return -1;
+#endif
+    }
+
+    static int register_cq_eventfd(void* handle, int efd) noexcept {
+#if defined(TCP_SERVER_ENABLE_IO_URING) && TCP_SERVER_ENABLE_IO_URING
+        if (!handle) return EINVAL;
+        const int ret = io_uring_register_eventfd(
+            static_cast<io_uring*>(handle), efd);
+        return ret < 0 ? -ret : 0;
+#else
+        (void)handle;
+        (void)efd;
+        return ENOSYS;
+#endif
+    }
+
+    static void unregister_cq_eventfd(void* handle) noexcept {
+#if defined(TCP_SERVER_ENABLE_IO_URING) && TCP_SERVER_ENABLE_IO_URING
+        if (!handle) return;
+        (void)io_uring_unregister_eventfd(static_cast<io_uring*>(handle));
+#else
+        (void)handle;
+#endif
+    }
+
+    static void* get_sqe(void* handle) noexcept {
+#if defined(TCP_SERVER_ENABLE_IO_URING) && TCP_SERVER_ENABLE_IO_URING
+        if (!handle) return nullptr;
+        return static_cast<void*>(
+            io_uring_get_sqe(static_cast<io_uring*>(handle)));
+#else
+        (void)handle;
+        return nullptr;
+#endif
+    }
+
+    static void prep_sendmsg(void* sqe, int fd, const struct msghdr* msg,
+                             int flags, uint64_t user_data) noexcept {
+#if defined(TCP_SERVER_ENABLE_IO_URING) && TCP_SERVER_ENABLE_IO_URING
+        if (!sqe || !msg) return;
+        auto* s = static_cast<io_uring_sqe*>(sqe);
+        io_uring_prep_sendmsg(s, fd, msg, static_cast<unsigned>(flags));
+        s->user_data = user_data;
+#else
+        (void)sqe;
+        (void)fd;
+        (void)msg;
+        (void)flags;
+        (void)user_data;
+#endif
+    }
+
+    static void prep_recv(void* sqe, int fd, void* buf, size_t len,
+                          uint64_t user_data) noexcept {
+#if defined(TCP_SERVER_ENABLE_IO_URING) && TCP_SERVER_ENABLE_IO_URING
+        if (!sqe) return;
+        auto* s = static_cast<io_uring_sqe*>(sqe);
+        io_uring_prep_recv(s, fd, buf, len, 0);
+        s->user_data = user_data;
+#else
+        (void)sqe;
+        (void)fd;
+        (void)buf;
+        (void)len;
+        (void)user_data;
+#endif
+    }
+
+    static void prep_cancel(void* sqe, uint64_t target_user_data,
+                            uint64_t cancel_user_data) noexcept {
+#if defined(TCP_SERVER_ENABLE_IO_URING) && TCP_SERVER_ENABLE_IO_URING
+        if (!sqe) return;
+        auto* s = static_cast<io_uring_sqe*>(sqe);
+        // liburing 2.1 has io_uring_prep_cancel, not io_uring_prep_cancel64.
+        io_uring_prep_cancel(s, reinterpret_cast<void*>(target_user_data), 0);
+        s->user_data = cancel_user_data;
+#else
+        (void)sqe;
+        (void)target_user_data;
+        (void)cancel_user_data;
+#endif
+    }
+
+    static int submit(void* handle, unsigned* submitted) noexcept {
+        if (submitted) *submitted = 0;
+#if defined(TCP_SERVER_ENABLE_IO_URING) && TCP_SERVER_ENABLE_IO_URING
+        if (!handle || !submitted) return EINVAL;
+        const int ret = io_uring_submit(static_cast<io_uring*>(handle));
+        if (ret < 0) return -ret;
+        *submitted = static_cast<unsigned>(ret);
+        return 0;
+#else
+        (void)handle;
+        return ENOSYS;
+#endif
+    }
+
+    static unsigned reap(void* handle, ring_cqe* out,
+                         unsigned max_count) noexcept {
+#if defined(TCP_SERVER_ENABLE_IO_URING) && TCP_SERVER_ENABLE_IO_URING
+        if (!handle || !out || max_count == 0) return 0;
+        auto* r = static_cast<io_uring*>(handle);
+        struct io_uring_cqe* cqes[64];
+        const unsigned cap = max_count < 64 ? max_count : 64;
+        const unsigned n = io_uring_peek_batch_cqe(r, cqes, cap);
+        for (unsigned i = 0; i < n; ++i) {
+            out[i].user_data = cqes[i]->user_data;
+            out[i].res = cqes[i]->res;
+            out[i].flags = cqes[i]->flags;
+            io_uring_cqe_seen(r, cqes[i]);
+        }
+        return n;
+#else
+        (void)handle;
+        (void)out;
+        (void)max_count;
+        return 0;
+#endif
+    }
+};
+
+#ifdef TCP_SERVER_RING_POLICY
+using ring_policy = TCP_SERVER_RING_POLICY;
+#else
+using ring_policy = default_ring_policy;
+#endif
+
+struct ring_status {
+    std::string  requested = "epoll";
+    std::string  effective = "E";
+    bool         ring_active = false;
+    std::string  reason;
+    std::string  stage = "none";
+    int          raw_errno = 0;
+    int          failed_owner = -1;
+    unsigned     features = 0;
+    unsigned     sq_entries = 0;
+    unsigned     cq_entries = 0;
+    std::string  liburing_version = "none";
+    uint64_t     unexpected_cqes = 0;
+    uint64_t     live_rings = 0;
+    uint64_t     live_cq_eventfds = 0;
+    uint64_t     total_ring_opens = 0;
+    uint64_t     total_ring_closes = 0;
+    // G4 business T counters. Per-run totals: reset to 0 on every start(),
+    // then incremented by owner threads via note_business_tx_stats().
+    uint64_t     business_tx_submitted = 0;
+    uint64_t     business_tx_cqes = 0;
+    uint64_t     business_cancel_submitted = 0;
+    uint64_t     business_cancel_cqes = 0;
+    // G5 business RX counters (same per-run reset rules as business_tx_*).
+    uint64_t     business_rx_submitted = 0;
+    uint64_t     business_rx_cqes = 0;
+    uint64_t     business_rx_cancel_submitted = 0;
+    uint64_t     business_rx_cancel_cqes = 0;
+};
+
+namespace detail {
+// Per-owner pre-check report carried from owner threads to start() across
+// the startup barrier. Declared unconditionally (ODR class layout rule).
+struct ring_precheck_result {
+    bool ok = false;
+    bool reported = false;
+    bool unprovable = false;
+    std::string stage = "none";
+    int raw_errno = 0;
+    unsigned features = 0;
+    unsigned sq_entries = 0;
+    unsigned cq_entries = 0;
+};
+}  // namespace detail
+
 // ==================== Frame protocol ====================
 constexpr uint16_t FRAME_MAGIC       = 0xEB90;
 constexpr size_t   FRAME_HEADER_SIZE = 8;
@@ -266,6 +541,9 @@ constexpr size_t   MAX_FRAME_SIZE = FRAME_HEADER_SIZE + MAX_FRAME_PAYLOAD;
 // own backend and uses ACCEPT_LISTEN_TAG for the listener.
 constexpr uint64_t REACTOR_WAKE_TAG = 0;
 constexpr uint64_t ACCEPT_LISTEN_TAG = 1;
+// Separate tag for the ring CQ eventfd. Skipped by the connection id allocator
+// alongside REACTOR_WAKE_TAG so it can never name a connection.
+constexpr uint64_t REACTOR_CQ_TAG = ~uint64_t{0};
 
 enum class frame_type : uint16_t {
     DATA = 0x0001,
@@ -696,6 +974,26 @@ class buffer_pool {
 
     size_t free_count() const noexcept {
         return free_count_.load(std::memory_order_relaxed);
+    }
+
+    // Quarantine-only escape: remove the slab chunk containing p from the
+    // pool WITHOUT freeing its pages, so neither pool.clear() nor a future
+    // release() can free or hand out storage the kernel may still reference.
+    // Intentionally leaks that one chunk for process lifetime.
+    void leak_chunk_containing(const void* p) noexcept {
+        if (!p) return;
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = chunks_.upper_bound(reinterpret_cast<uintptr_t>(p));
+        if (it == chunks_.begin()) return;
+        --it;
+        slab_chunk* ch = it->second;
+        const uintptr_t off = reinterpret_cast<uintptr_t>(p) -
+                              reinterpret_cast<uintptr_t>(ch->base);
+        if (off >= chunk_bytes_) return;
+        unlink_partial(ch);
+        chunks_.erase(it);
+        free_count_.fetch_sub(ch->free_n, std::memory_order_relaxed);
+        (void)ch;  // Intentionally never freed.
     }
 
  private:
@@ -3337,9 +3635,41 @@ struct connection {
     // backend for the fd: the ADD at accept and apply_interest().
     // Reactor-thread-only.
     uint32_t registered_events = 0;
+    // True when apply_interest() removed this fd from epoll via EPOLL_CTL_DEL
+    // instead of leaving a MOD events=0 registration that still reports HUP.
+    bool epoll_detached = false;
+    // H-mode only: EPOLLHUP observed while an RX slot was in flight, so fd
+    // stays detached from epoll until release_rx_slot() re-arms interest.
+    bool epoll_hup_quiesced = false;
     connection* read_next = nullptr;
     connection* read_prev = nullptr;
     admission_ticket admission;
+    // G4 T-mode TX slot / retire bookkeeping (owner reactor thread only;
+    // always present so class layout is independent of build macros).
+    int32_t     tx_slot_index = -1;       // active TX slot, -1 = Idle
+    // Connection-level close barrier covering both TX and RX slots (G4/G5).
+    bool        tx_retiring = false;      // close deferred for slot settle
+    bool        tx_close_graceful = false;  // saved graceful flag for teardown
+    char        tx_close_reason[64] = {0};  // saved close cause for final close
+    uint8_t     tx_eintr_retries = 0;     // bounded -EINTR re-applies in window
+    connection* retire_next = nullptr;
+    connection* retire_prev = nullptr;
+    connection* tx_def_next = nullptr;
+    connection* tx_def_prev = nullptr;
+    bool        tx_deferred = false;      // on sub_reactor tx_deferred list
+    // G5 H-mode RX slot / deferral / close-fold bookkeeping (owner thread).
+    int32_t     rx_slot_index = -1;       // active RX slot, -1 = none
+    bool        rx_deferred = false;      // on sub_reactor rx_deferred list
+    connection* rx_def_next = nullptr;
+    connection* rx_def_prev = nullptr;
+    int         rx_win_bytes_left = 65536;
+    int         rx_win_frames_left = 256;
+    bool        rx_fold_active = false;   // close round folding 1 in-flight RX
+    size_t      rx_fold_queued_before = 0;
+    int         rx_fold_served_base = 0;
+    int         rx_fold_frames_left = 256;
+    int         rx_fold_bytes_left = 65536;
+    uint8_t     rx_eagain_streak = 0;
 
     ~connection() noexcept {
         // Return pooled ring storage before the ring_buffer members run their
@@ -3824,6 +4154,50 @@ class sub_reactor {
     void wakeup() noexcept;
     void drain_wakeup() noexcept;
     void process_pending() noexcept;
+    // G3 ring lifecycle. Runs on the owner thread except teardown_ring(),
+    // which stop() also calls once after joining the owner thread.
+    void teardown_ring() noexcept;
+    void handle_ring_cq_event() noexcept;
+    void drain_cq_eventfd() noexcept;
+    bool run_ring_precheck_and_barrier() noexcept;
+    void run_ring_precheck(detail::ring_precheck_result& out) noexcept;
+    // Settlement of one RX/TX operation result, independent of how that result
+    // was obtained (synchronous syscall now, async completion later).
+    enum class rx_settle_action {
+        retry,   // -EINTR: re-issue within the same budget
+        more,    // positive bytes committed; served frames may be parsed
+        stop,    // EOF, EAGAIN, or fatal error already settled
+    };
+    enum class tx_settle_action {
+        retry,      // -EINTR: re-issue within the same budget
+        stalled,    // -EAGAIN: io_write will resume it
+        dead,       // -EPIPE: write direction finished permanently
+        error,      // zero write or other fatal error
+        progressed,  // positive bytes committed and accounted
+    };
+    // Serve frames already in rbuf and check every gate that precedes a read
+    // (pause, backpressure, budgets, full rbuf). False means the caller's
+    // settlement loop is done; true means a read may be issued.
+    bool settle_rx_buffered(connection* c, int& frames_left,
+                            int& bytes_left) noexcept;
+    // Settle one RX result without a syscall: verify the offered lease bound,
+    // commit exactly n bytes, update receive progress, and record EOF once.
+    // err is the positive errno when n < 0, else 0. Complete frames are
+    // parsed by settle_rx_buffered at the top of the settlement loop.
+    rx_settle_action settle_rx_result(connection* c, ssize_t n, int err,
+                                      size_t want, int& bytes_left,
+                                      int frames_left, bool& short_read)
+        noexcept;
+    // Settle one TX result without a syscall: frame-boundary send_frame_remain
+    // accounting, consume(n), pending decrement, low watermark, and error
+    // classification. budget is the caller's fair-share byte budget; err is
+    // the positive errno when k < 0, else 0.
+    tx_settle_action settle_tx_result(connection* c, ssize_t k, int err,
+                                      size_t& budget) noexcept;
+    // Close read-round accounting: bytes served from the snapshot plus bytes
+    // read this round, minus what remains buffered; charged only on progress.
+    int64_t settle_close_round_debt(connection* c, size_t queued_before,
+                                    int served) noexcept;
     // Returns the number of frames this call parsed and served (PING and PONG
     // included, since a PING produces a PONG). Zero means the read produced no
     // work at all, which drain_input_then_close() uses to tell "the peer asked
@@ -3850,12 +4224,16 @@ class sub_reactor {
                     bool graceful = true) noexcept;
     void teardown_closed(connection* c, const char* reason,
                          bool graceful) noexcept;
+    void teardown_closed_final(connection* c, const char* reason,
+                               bool graceful) noexcept;
     void park_close(connection* c, const char* reason) noexcept;
     bool try_begin_write_shutdown(connection* c) noexcept;
     // A graceful close asked for while the peer's request is still unread:
     // reads and answers it before the FIN goes out. See the definition for why
     // the FIN has to wait a queue round, and why it waits at most one.
     void drain_input_then_close(connection* c) noexcept;
+    void finish_close_round_tail(connection* c, int served,
+                                 int64_t dealt) noexcept;
     // Precondition: parse_frames has already drained every complete frame, so
     // any reply it triggered is queued ahead of the FIN this may send.
     // handle_read establishes that before calling in; it is not checked here.
@@ -3899,6 +4277,11 @@ class sub_reactor {
     // state machine derives (conn_sm::interest) from its read mode and write
     // flag.
     void apply_interest(connection* c, const char* fail_reason) noexcept;
+    uint32_t compute_interest_mask(connection* c) const noexcept;
+    void detach_epoll(connection* c, const char* fail_reason) noexcept;
+    void attach_or_mod_epoll(connection* c, uint32_t want,
+                             const char* fail_reason) noexcept;
+    void dispatch_h_event(connection* c, uint32_t ev) noexcept;
     void pause_read(connection* c) noexcept;
     void resume_read(connection* c) noexcept;
     void apply_resume(connection* c, const read_resume& r) noexcept;
@@ -3906,6 +4289,110 @@ class sub_reactor {
     void do_tick() noexcept;
     void do_tick_impl();
     drain_outcome drain_wbuf_to_socket(connection* c) noexcept;
+    // G4 T-mode business TX driver, CQ settlement, retire and quarantine.
+    // All state and methods exist in every build; they only run when t_tx_mode_
+    // is true (io_uring_tx=true and the ring pre-check passed).
+    struct precheck_probe_buffers;
+    bool ensure_precheck_probes(detail::ring_precheck_result& out) noexcept;
+    struct tx_slot {
+        bool active = false;            // non-Idle (lease owned)
+        bool sq_submitted = false;      // target SQE entered into kernel
+        bool target_done = false;       // target CQE received and settled
+        bool cancel_issued = false;     // business cancel SQE prepared
+        bool cancel_submitted = false;  // business cancel SQE entered kernel
+        bool cancel_done = false;       // business cancel CQE received
+        bool gen_exhausted = false;     // generation wrapped: never reuse slot
+        uint32_t generation = 1;        // generation of current/next lease
+        uint64_t token = 0;             // target user_data of current lease
+        uint64_t cancel_token = 0;      // cancel control user_data
+        uint64_t conn_id = 0;           // full owner connection id (I2)
+        connection* conn = nullptr;     // owner-thread-only backpointer
+        int fd = -1;                    // fd snapshot for this lease
+        size_t offered = 0;             // leased byte count (max res)
+        iovec iov[2]{};                 // embedded stable iovec
+        msghdr msg{};                   // embedded stable msghdr
+    };
+    void flush_tx_submit() noexcept;
+    void push_unsub_tx(uint32_t entry) noexcept;
+    void release_tx_slot(size_t idx) noexcept;
+    bool t_drive_tx(connection* c) noexcept;
+    void t_handle_write(connection* c) noexcept;
+    void t_drive_continuation(connection* c) noexcept;
+    template <typename Slot>
+    static Slot* checked_target_slot(Slot* slots, size_t cap, size_t idx,
+                                     uint64_t user_data) noexcept;
+    template <typename Slot>
+    static Slot* checked_cancel_slot(Slot* slots, size_t cap, size_t idx,
+                                     uint64_t user_data) noexcept;
+    void handle_business_tx_cqe(const ring_cqe& cqe) noexcept;
+    void handle_retire_tx_cqe(connection* c, size_t idx, int r,
+                              size_t offered) noexcept;
+    void handle_tx_progress_or_stall(connection* c, size_t idx,
+                                     bool progressed) noexcept;
+    void handle_tx_retry_or_close(connection* c, size_t idx,
+                                  tx_settle_action action) noexcept;
+    void handle_business_cancel_cqe(const ring_cqe& cqe) noexcept;
+    void handle_t_cqe(const ring_cqe& cqe) noexcept;
+    void try_cancel_tx_slot(size_t idx) noexcept;
+    void defer_tx_conn(connection* c) noexcept;
+    void undefer_tx_conn(connection* c) noexcept;
+    void drive_deferred_tx(size_t max_count) noexcept;
+    void enter_tx_retire(connection* c, const char* reason,
+                         bool graceful) noexcept;
+    void unlink_retire_conn(connection* c) noexcept;
+    void maybe_finalize_tx_retire(connection* c) noexcept;
+    void process_tx_retirements() noexcept;
+    void pump_t_cleanup(const char* reason) noexcept;
+    void quarantine_remaining_tx() noexcept;
+    void flush_tx_stats() noexcept;
+    static const char* intern_close_reason(const char* reason) noexcept;
+    // G5 H-mode business RX driver, CQ settlement, deferral and cancel.
+    // POD slot layout exists in every build; it only runs when h_rx_mode_.
+    struct rx_slot {
+        bool active = false;
+        bool sq_submitted = false;
+        bool target_done = false;
+        bool cancel_issued = false;
+        bool cancel_submitted = false;
+        bool cancel_done = false;
+        bool gen_exhausted = false;
+        uint32_t generation = 1;
+        uint64_t token = 0;
+        uint64_t cancel_token = 0;
+        uint64_t conn_id = 0;
+        connection* conn = nullptr;
+        int fd = -1;
+        size_t offered = 0;
+        uint8_t* buf = nullptr;      // absolute offered rbuf pointer
+    };
+    void release_rx_slot(size_t idx) noexcept;
+    void defer_rx_conn(connection* c) noexcept;
+    void undefer_rx_conn(connection* c) noexcept;
+    void drive_deferred_rx(size_t max_count) noexcept;
+    void offer_h_rx(connection* c, int bytes_left) noexcept;
+    void h_serve_readable(connection* c) noexcept;
+    void handle_business_rx_cqe(const ring_cqe& cqe) noexcept;
+    void handle_rx_fold_frag2_cqe(connection* c, size_t idx, int r,
+                                  size_t offered) noexcept;
+    void commit_rx_fold_result(connection* c, int r, size_t offered,
+                               int& bytes_left, int frames_left) noexcept;
+    void handle_retire_rx_cqe(connection* c, size_t idx, int r,
+                              size_t offered) noexcept;
+    void handle_live_rx_positive(connection* c, int r,
+                                 size_t offered) noexcept;
+    bool handle_rx_flow_stop(connection* c) noexcept;
+    void rearm_after_live_rx(connection* c) noexcept;
+    void handle_live_rx_eof(connection* c, size_t offered) noexcept;
+    void handle_live_rx_error(connection* c, int r, size_t offered) noexcept;
+    void handle_business_rx_cancel_cqe(const ring_cqe& cqe) noexcept;
+    void try_cancel_rx_slot(size_t idx) noexcept;
+    void h_close_round_no_slot(connection* c, size_t queued_before) noexcept;
+    void h_close_round_fold_slot(connection* c,
+                                 size_t queued_before) noexcept;
+    void e_close_round_drain(connection* c) noexcept;
+    void h_finish_close_round(connection* c, size_t queued_before,
+                              int served) noexcept;
+    void flush_rx_stats() noexcept;
     // Typed queue tasks. Sends and closes are inline (no std::function
     // allocation). New connections travel in their own value queue so a burst
     // can move in under one lock without growing this variant and its send
@@ -4084,6 +4571,58 @@ class sub_reactor {
     buffer_pool wbuf_pool_;
 
     std::vector<uint8_t> frame_scratch_;
+
+    // G3 ring state: POD handles only so layout never depends on liburing
+    // types or on TCP_SERVER_ENABLE_IO_URING.
+    void* ring_handle_ = nullptr;
+    int   ring_fd_ = -1;
+    int   cq_efd_ = -1;
+    bool  ring_registered_efd_ = false;
+    bool  cq_added_to_epoll_ = false;
+    bool  ring_quarantined_ = false;
+    bool  cq_runnable_ = false;
+    // Heap-owned pre-check probe buffers. Released (leaked intentionally)
+    // whenever ring_quarantined_ is set so sub_reactor destruction can never
+    // free memory the quarantined ring/kernel may still access (C4/D01).
+    std::unique_ptr<precheck_probe_buffers> precheck_probes_;
+
+    // G4 T-mode data plane state (unconditional for ODR layout consistency).
+    bool t_tx_mode_ = false;
+    std::unique_ptr<tx_slot[]> tx_slots_;
+    size_t tx_slot_cap_ = 0;
+    size_t tx_slot_cursor_ = 0;
+    size_t tx_inflight_count_ = 0;     // active slots with target not done
+    size_t tx_max_inflight_ = 0;       // CQ-pressure bound on in-flight targets
+    std::unique_ptr<uint32_t[]> unsub_ring_;  // SQEs awaiting confirmed enter
+    size_t unsub_head_ = 0;
+    size_t unsub_count_ = 0;
+    size_t unsub_cap_ = 0;             // 4 * slot cap (unified TX/RX FIFO)
+    connection* tx_retiring_head_ = nullptr;
+    connection* tx_deferred_head_ = nullptr;
+    connection* tx_deferred_tail_ = nullptr;
+    bool tx_retire_actionable_ = false;  // local retire work pending this loop
+    int64_t tx_defer_next_retry_ms = 0;  // backoff timer for deferred TX list
+    std::unique_ptr<std::vector<std::shared_ptr<connection>>> tx_quarantined_;
+    // Batched business ring_status counters (flushed once per loop batch).
+    uint64_t tx_stats_sub_ = 0;
+    uint64_t tx_stats_cqe_ = 0;
+    uint64_t tx_stats_csub_ = 0;
+    uint64_t tx_stats_ccqe_ = 0;
+
+    // G5 H-mode RX data plane state (unconditional for ODR layout).
+    bool h_rx_mode_ = false;
+    std::unique_ptr<rx_slot[]> rx_slots_;
+    size_t rx_slot_cap_ = 0;
+    size_t rx_slot_cursor_ = 0;
+    size_t rx_inflight_count_ = 0;     // active RX slots with target not done
+    size_t rx_max_inflight_ = 0;
+    connection* rx_deferred_head_ = nullptr;
+    connection* rx_deferred_tail_ = nullptr;
+    int64_t rx_defer_next_retry_ms = 0;
+    uint64_t rx_stats_sub_ = 0;
+    uint64_t rx_stats_cqe_ = 0;
+    uint64_t rx_stats_csub_ = 0;
+    uint64_t rx_stats_ccqe_ = 0;
 };
 
 inline void detail::release_connection_buffers(connection* c) noexcept {
@@ -4386,6 +4925,19 @@ class multi_reactor_server {
         // Opt-in latency histograms: adds clock reads and atomic increments to
         // the reactor hot path. Off by default.
         bool        latency_histograms = false;
+        // G3 ring policy: "epoll" (default, no probing, 0 ring calls), "auto"
+        // (pre-check then fall back to E on clean failure) or "require_uring"
+        // (strict). Requires TCP_SERVER_ENABLE_IO_URING=1 for any ring use.
+        std::string io_uring_policy = "epoll";
+        // G4 T mode: async TX via io_uring SENDMSG, sync RX on E.
+        // Requires io_uring_policy != "epoll"; default false keeps E.
+        bool        io_uring_tx = false;
+        // Requests H data plane (async single-shot RX on cold LT plus async
+        // TX). Default false keeps E (or T when io_uring_tx=true). Requires
+        // io_uring_policy != "epoll" and a successful ring pre-check.
+        bool        io_uring_rx = false;
+        unsigned    io_uring_entries = 256;
+        int         io_uring_precheck_timeout_ms = 2000;
 
         // Ceiling on reactors. Beyond a handful past the core count the only
         // thing extra workers buy is more cross-thread hand-off.
@@ -4656,6 +5208,24 @@ class multi_reactor_server {
         return latency_histograms_;
     }
 
+    // Consistent snapshot of ring selection, pre-check diagnostics and live
+    // ring counters. Guarded by ring_status_mutex_ (never held across
+    // syscalls, epoll waits or CV waits).
+    industrial::ring_status ring_status() const noexcept {
+        std::lock_guard<std::mutex> lk(ring_status_mutex_);
+        industrial::ring_status out;
+        try {
+            out = ring_status_;
+#if defined(TCP_SERVER_ENABLE_IO_URING) && TCP_SERVER_ENABLE_IO_URING
+            out.liburing_version = "2.1";
+#else
+            out.liburing_version = "none";
+#endif
+        } catch (...) {
+        }
+        return out;
+    }
+
  private:
     friend class sub_reactor;
 
@@ -4820,6 +5390,28 @@ class multi_reactor_server {
     // resource phases are undone by rollback_start(); start_rollback runs that
     // undo on any exit between the first acquired resource and success.
     bool validate_start_config() noexcept;
+    // G3 ring status, lifecycle accounting and startup barrier helpers.
+    void note_ring_opened(unsigned sq, unsigned cq,
+                          unsigned features) noexcept;
+    void note_ring_closed() noexcept;
+    void note_cq_eventfd_opened() noexcept;
+    void note_cq_eventfd_closed() noexcept;
+    void note_unexpected_cqes(uint64_t n) noexcept;
+    void note_business_tx_stats(uint64_t sub, uint64_t cqe, uint64_t csub,
+                                uint64_t ccqe) noexcept;
+    void note_business_rx_stats(uint64_t rsub, uint64_t rcqe, uint64_t rcsub,
+                                uint64_t rccqe) noexcept;
+    void publish_ring_base_status(const char* reason, const char* stage,
+                                  int raw_errno) noexcept;
+    void publish_ring_outcome(const char* reason, const char* stage,
+                              int raw_errno, int failed_owner,
+                              bool active,
+                              const char* effective = "E") noexcept;
+    void report_ring_precheck(int owner_idx,
+                              detail::ring_precheck_result&& res) noexcept;
+    void signal_ring_barrier_abort() noexcept;
+    bool e_resource_recheck(size_t run_reactors, int* err_out) noexcept;
+    int  run_ring_startup_phase(int n_reactors) noexcept;
     void warn_deadline_granularity() noexcept;
     void warn_fd_ceiling() noexcept;
     bool start_reactors(int n_reactors) noexcept;
@@ -4959,6 +5551,21 @@ class multi_reactor_server {
     // only until queued. stop releases it before joining so worker callbacks
     // can finish.
     std::mutex lifecycle_mutex_;
+    // G3 ring status snapshot and startup barrier state. All fields exist in
+    // every build so class layout is independent of the macro. Barrier mutex
+    // and status mutex are never held together, nor across syscalls.
+    mutable std::mutex ring_status_mutex_;
+    industrial::ring_status ring_status_;
+    std::mutex ring_barrier_mutex_;
+    std::condition_variable ring_barrier_cv_;
+    std::atomic<bool> ring_barrier_active_{false};
+    // Sticky for object lifetime once pre-check retirement is unprovable:
+    // start() refuses permanently (C4, design.md §3, ADR 0004).
+    std::atomic<bool> ring_quarantine_latched_{false};
+    int ring_barrier_decision_ = 0;  // 0 = wait, 1 = proceed, 2 = abort
+    size_t ring_barrier_expected_ = 0;
+    size_t ring_barrier_reported_ = 0;
+    std::vector<detail::ring_precheck_result> ring_barrier_results_;
     // Covers publication, wake writes, and fd teardown.
     std::mutex accept_fd_mutex_;
     inline static thread_local multi_reactor_server* callback_server_ = nullptr;
@@ -5075,6 +5682,59 @@ inline bool sub_reactor::start() noexcept {
         // reactor's fair share, so a moderately uneven spread does not reach
         // it.
         conns_.reserve(std::max<size_t>(1024, share + share / 2));
+        // G4/G5 preallocated slot tables and quarantine holder. Allocated
+        // before the owner thread exists; steady-state T/H never allocates.
+        t_tx_mode_ = false;
+        h_rx_mode_ = false;
+        tx_slot_cap_ = 0;
+        tx_slot_cursor_ = 0;
+        tx_inflight_count_ = 0;
+        rx_slot_cap_ = 0;
+        rx_slot_cursor_ = 0;
+        rx_inflight_count_ = 0;
+        rx_max_inflight_ = 0;
+        unsub_head_ = unsub_count_ = unsub_cap_ = 0;
+        tx_retiring_head_ = tx_deferred_head_ = tx_deferred_tail_ = nullptr;
+        rx_deferred_head_ = rx_deferred_tail_ = nullptr;
+        tx_retire_actionable_ = false;
+        tx_defer_next_retry_ms = 0;
+        rx_defer_next_retry_ms = 0;
+        tx_stats_sub_ = tx_stats_cqe_ = tx_stats_csub_ = tx_stats_ccqe_ = 0;
+        rx_stats_sub_ = rx_stats_cqe_ = rx_stats_csub_ = rx_stats_ccqe_ = 0;
+#if defined(TCP_SERVER_ENABLE_IO_URING) && TCP_SERVER_ENABLE_IO_URING
+        if ((server_->cfg_.io_uring_tx || server_->cfg_.io_uring_rx) &&
+            server_->cfg_.io_uring_policy != "epoll") {
+            const size_t cap =
+                std::min<size_t>(65536, std::max<size_t>(1024, share));
+            tx_slots_.reset(new tx_slot[cap]);
+            for (size_t i = 0; i < cap; ++i) {
+                // Reactor salt in high byte keeps tokens distinct across
+                // reactor rings; low 24 bits increment on each slot reuse.
+                tx_slots_[i].generation =
+                    (static_cast<uint32_t>(idx_ + 1) << 24) | 1u;
+            }
+            tx_slot_cap_ = cap;
+            tx_max_inflight_ = std::min<size_t>(
+                cap, std::max<size_t>(64, server_->cfg_.io_uring_entries));
+            if (server_->cfg_.io_uring_rx) {
+                rx_slots_.reset(new rx_slot[cap]);
+                for (size_t i = 0; i < cap; ++i) {
+                    rx_slots_[i].generation =
+                        (static_cast<uint32_t>(idx_ + 1) << 24) | 1u;
+                }
+                rx_slot_cap_ = cap;
+                rx_max_inflight_ = tx_max_inflight_;
+            }
+            // Unified SQ submission ledger shared by TX target/cancel and RX
+            // target/cancel entries (4 kinds per slot cap).
+            unsub_ring_.reset(new uint32_t[cap * 4]);
+            unsub_cap_ = cap * 4;
+            tx_quarantined_.reset(
+                new std::vector<std::shared_ptr<connection>>());
+            tx_quarantined_->reserve(server_->cfg_.io_uring_rx ? 2 * cap
+                                                               : cap);
+        }
+#endif
     } catch (...) {
         io_.close();
         running_.store(false); return false;
@@ -5098,8 +5758,16 @@ inline void sub_reactor::stop() noexcept {
         running_.store(false);
         wakeup();
     }
+    // Wake any owner thread parked on the ring startup barrier.
+    {
+        std::lock_guard<std::mutex> blk(server_->ring_barrier_mutex_);
+        if (server_->ring_barrier_active_)
+            server_->ring_barrier_decision_ = 2;
+    }
+    server_->ring_barrier_cv_.notify_all();
     if (thread_.joinable()) thread_.join();
     cleanup();
+    teardown_ring();
     std::lock_guard<std::mutex> lk(pending_mutex_);
     io_.close();
 }
@@ -5126,13 +5794,32 @@ inline void sub_reactor::cleanup(const char* reason) noexcept {
         pending_conns_.clear();
     }
 
-    while (!conns_.empty()) {
-        // Shutdown cannot wait out anyone's half-close -- the reactor is
-        // leaving and there is no thread left to deliver a parked connection's
-        // last bytes. Abort explicitly, and account the undelivered bytes as
-        // drops rather than pretending they went out.
-        std::shared_ptr<connection> c = conns_.begin()->second;
-        close_conn(c.get(), reason, false);
+    if (!t_tx_mode_) {
+        while (!conns_.empty()) {
+            // Shutdown cannot wait out anyone's half-close -- the reactor is
+            // leaving and there is no thread left to deliver a parked
+            // connection's last bytes. Abort explicitly, and account the
+            // undelivered bytes as drops rather than pretending they went out.
+            std::shared_ptr<connection> c = conns_.begin()->second;
+            close_conn(c.get(), reason, false);
+        }
+    } else {
+        // T mode: connections with outstanding TX slots defer teardown into
+        // tx_retiring until targets and cancels settle, so a naive
+        // `while (!conns_.empty())` would spin on a deferred entry.
+        for (auto it = conns_.begin(); it != conns_.end();) {
+            auto cur = it++;
+            std::shared_ptr<connection> c = cur->second;
+            if (!c->tx_retiring) close_conn(c.get(), reason, false);
+        }
+        pump_t_cleanup(reason);
+        quarantine_remaining_tx();
+        while (!conns_.empty()) {
+            std::shared_ptr<connection> c = conns_.begin()->second;
+            teardown_closed_final(c.get(), reason, false);
+        }
+        flush_tx_stats();
+        flush_rx_stats();
     }
     flush_close_callbacks();
     active_tasks_.clear();
@@ -5149,6 +5836,2153 @@ inline void sub_reactor::wakeup() noexcept {
 
 inline void sub_reactor::drain_wakeup() noexcept {
     io_.drain_wake();
+}
+
+// ==================== G3 ring lifecycle ====================
+
+inline void sub_reactor::drain_cq_eventfd() noexcept {
+    if (cq_efd_ < 0) return;
+    for (;;) {
+        uint64_t v = 0;
+        ssize_t r = ::read(cq_efd_, &v, sizeof(v));
+        if (r == static_cast<ssize_t>(sizeof(v))) continue;
+        if (r < 0 && errno == EINTR) continue;
+        break;
+    }
+}
+
+inline void sub_reactor::teardown_ring() noexcept {
+    // Quarantined rings (unprovable retirement) are intentionally never
+    // closed, never reused, and never restarted on this sub_reactor. Kernel
+    // or mock may still access probe buffers, so keep memory and fds alive.
+    if (ring_quarantined_) return;
+    if (cq_efd_ >= 0) {
+        if (cq_added_to_epoll_) {
+            (void)io_.del(cq_efd_);
+            cq_added_to_epoll_ = false;
+        }
+        if (ring_registered_efd_ && ring_handle_) {
+            ring_policy::unregister_cq_eventfd(ring_handle_);
+            ring_registered_efd_ = false;
+        }
+        ::close(cq_efd_);
+        cq_efd_ = -1;
+        server_->note_cq_eventfd_closed();
+    }
+    ring_registered_efd_ = false;
+    if (ring_handle_) {
+        ring_policy::close_ring(ring_handle_);
+        ring_handle_ = nullptr;
+        ring_fd_ = -1;
+        cq_runnable_ = false;
+        server_->note_ring_closed();
+    }
+}
+
+inline void sub_reactor::handle_ring_cq_event() noexcept {
+    drain_cq_eventfd();
+    if (!ring_handle_) {
+        cq_runnable_ = false;
+        return;
+    }
+    // Bounded steady-state reap (256 CQEs / 2ms). In T mode business TX target
+    // and cancel control tokens route to their slot ledgers; unknown, stale or
+    // duplicate tokens (and everything in non-T G3 mode) count unexpected and
+    // never touch conns_.
+    uint64_t reaped = 0;
+    uint64_t unexpected = 0;
+    unsigned count_budget = 256;
+    const auto start = std::chrono::steady_clock::now();
+    bool budget_exhausted = false;
+    ring_cqe batch[64];
+    while (count_budget > 0) {
+        if (std::chrono::steady_clock::now() - start >=
+            std::chrono::milliseconds(2)) {
+            budget_exhausted = true;
+            break;
+        }
+        const unsigned want = count_budget < 64 ? count_budget : 64;
+        const unsigned n = ring_policy::reap(ring_handle_, batch, want);
+        reaped += n;
+        count_budget -= n;
+        for (unsigned i = 0; i < n; ++i) {
+            if (t_tx_mode_) handle_t_cqe(batch[i]);
+            else ++unexpected;
+        }
+        if (n < want) break;
+    }
+    if (count_budget == 0) budget_exhausted = true;
+    if (!t_tx_mode_) unexpected = reaped;
+    if (unexpected > 0) server_->note_unexpected_cqes(unexpected);
+    cq_runnable_ = budget_exhausted;
+    if (t_tx_mode_) {
+        if (h_rx_mode_) drive_deferred_rx(32);
+        drive_deferred_tx(32);
+        process_tx_retirements();
+        flush_tx_stats();
+        flush_rx_stats();
+    }
+}
+
+// ==================== G4 T-mode business TX ====================
+
+inline void sub_reactor::flush_tx_stats() noexcept {
+    if (tx_stats_sub_ == 0 && tx_stats_cqe_ == 0 && tx_stats_csub_ == 0 &&
+        tx_stats_ccqe_ == 0)
+        return;
+    server_->note_business_tx_stats(tx_stats_sub_, tx_stats_cqe_,
+                                    tx_stats_csub_, tx_stats_ccqe_);
+    tx_stats_sub_ = tx_stats_cqe_ = tx_stats_csub_ = tx_stats_ccqe_ = 0;
+}
+
+inline void sub_reactor::push_unsub_tx(uint32_t entry) noexcept {
+    if (unsub_count_ >= unsub_cap_ || unsub_cap_ == 0) return;
+    unsub_ring_[(unsub_head_ + unsub_count_) % unsub_cap_] = entry;
+    ++unsub_count_;
+}
+
+inline void sub_reactor::flush_tx_submit() noexcept {
+    if (!ring_handle_ || unsub_count_ == 0 || unsub_cap_ == 0) return;
+    // submit() pushes every business SQE obtained via get_sqe (TX target/cancel
+    // and RX target/cancel in preparation order). Counts preps via the
+    // stats counters, never submit retries. Short submit or a failed enter
+    // keeps unsubmitted SQEs queued for a later pump pass instead of dropping
+    // or duplicating them. Entry high bits: 0x0 TX target, 0x8 TX cancel,
+    // 0x4 RX target, 0xC RX cancel; idx in low 16 bits.
+    for (int pass = 0; pass < 4 && unsub_count_ > 0; ++pass) {
+        unsigned n = 0;
+        const int rc = ring_policy::submit(ring_handle_, &n);
+        if (rc != 0) return;   // SQ ring tail kept by liburing; retry later
+        size_t done = static_cast<size_t>(n);
+        // rc == 0 with n == 0 means liburing/kernel already consumed all SQEs.
+        if (done == 0 || done > unsub_count_) done = unsub_count_;
+        for (size_t i = 0; i < done; ++i) {
+            const uint32_t e = unsub_ring_[unsub_head_];
+            unsub_head_ = (unsub_head_ + 1) % unsub_cap_;
+            --unsub_count_;
+            const size_t idx = static_cast<size_t>(e & 0xFFFFu);
+            if ((e & 0x40000000u) != 0) {
+                if (idx >= rx_slot_cap_ || !rx_slots_ ||
+                    !rx_slots_[idx].active)
+                    continue;
+                rx_slot& rs = rx_slots_[idx];
+                if ((e & 0x80000000u) != 0) rs.cancel_submitted = true;
+                else rs.sq_submitted = true;
+            } else {
+                if (idx >= tx_slot_cap_ || !tx_slots_ ||
+                    !tx_slots_[idx].active)
+                    continue;
+                tx_slot& s = tx_slots_[idx];
+                if ((e & 0x80000000u) != 0) s.cancel_submitted = true;
+                else s.sq_submitted = true;
+            }
+        }
+    }
+}
+
+inline void sub_reactor::release_tx_slot(size_t idx) noexcept {
+    tx_slot& s = tx_slots_[idx];
+    // A slot returns to Idle only once its target CQE arrived (proving kernel
+    // finished with SQE/iovec/wbuf lease) AND any issued cancel CQE settled.
+    if (!s.active || !s.target_done ||
+        (s.cancel_issued && !s.cancel_done))
+        return;
+    connection* c = s.conn;
+    s.active = false;
+    s.sq_submitted = false;
+    s.target_done = false;
+    s.cancel_issued = false;
+    s.cancel_submitted = false;
+    s.cancel_done = false;
+    s.conn = nullptr;
+    s.conn_id = 0;
+    s.fd = -1;
+    s.offered = 0;
+    s.token = 0;
+    s.cancel_token = 0;
+    s.generation += 1;
+    if (s.generation == 0) s.gen_exhausted = true;  // never wrap
+    if (c && c->tx_slot_index == static_cast<int32_t>(idx))
+        c->tx_slot_index = -1;
+    if (tx_slot_cap_ > 0) tx_slot_cursor_ = (idx + 1) % tx_slot_cap_;
+}
+
+inline void sub_reactor::defer_tx_conn(connection* c) noexcept {
+    if (!c || c->tx_deferred || c->tx_retiring) return;
+    c->tx_deferred = true;
+    c->tx_def_prev = tx_deferred_tail_;
+    c->tx_def_next = nullptr;
+    if (tx_deferred_tail_) tx_deferred_tail_->tx_def_next = c;
+    else tx_deferred_head_ = c;
+    tx_deferred_tail_ = c;
+}
+
+inline void sub_reactor::undefer_tx_conn(connection* c) noexcept {
+    if (!c || !c->tx_deferred) return;
+    if (c->tx_def_prev) c->tx_def_prev->tx_def_next = c->tx_def_next;
+    else tx_deferred_head_ = c->tx_def_next;
+    if (c->tx_def_next) c->tx_def_next->tx_def_prev = c->tx_def_prev;
+    else tx_deferred_tail_ = c->tx_def_prev;
+    c->tx_def_next = c->tx_def_prev = nullptr;
+    c->tx_deferred = false;
+}
+
+inline void sub_reactor::drive_deferred_tx(size_t max_count) noexcept {
+    size_t n = 0;
+    while (n < max_count && tx_deferred_head_ != nullptr) {
+        connection* c = tx_deferred_head_;
+        ++n;
+        undefer_tx_conn(c);
+        if (c->tx_retiring || c->sm.closed() || c->wbuf.empty()) continue;
+        if (t_drive_tx(c)) continue;   // submitted a lease; moved to in-flight
+        // t_drive_tx either re-deferred at tail (round-robin on capacity) or
+        // finished without work; both stay non-blocking and write-disarmed.
+    }
+}
+
+// ==================== G5 H-mode business RX helpers ====================
+
+inline void sub_reactor::flush_rx_stats() noexcept {
+    if (rx_stats_sub_ == 0 && rx_stats_cqe_ == 0 && rx_stats_csub_ == 0 &&
+        rx_stats_ccqe_ == 0)
+        return;
+    server_->note_business_rx_stats(rx_stats_sub_, rx_stats_cqe_,
+                                    rx_stats_csub_, rx_stats_ccqe_);
+    rx_stats_sub_ = rx_stats_cqe_ = rx_stats_csub_ = rx_stats_ccqe_ = 0;
+}
+
+inline void sub_reactor::release_rx_slot(size_t idx) noexcept {
+    if (!rx_slots_ || idx >= rx_slot_cap_) return;
+    rx_slot& s = rx_slots_[idx];
+    // Idle only once target CQE arrived (kernel done with rbuf lease) and any
+    // issued cancel CQE also settled. rx_inflight_count_ was decremented on
+    // the target_done transition, never here (mirrors release_tx_slot).
+    if (!s.active || !s.target_done ||
+        (s.cancel_issued && !s.cancel_done))
+        return;
+    connection* c = s.conn;
+    s.active = false;
+    s.sq_submitted = false;
+    s.target_done = false;
+    s.cancel_issued = false;
+    s.cancel_submitted = false;
+    s.cancel_done = false;
+    s.conn = nullptr;
+    s.conn_id = 0;
+    s.fd = -1;
+    s.offered = 0;
+    s.buf = nullptr;
+    s.token = 0;
+    s.cancel_token = 0;
+    s.generation += 1;
+    if (s.generation == 0) s.gen_exhausted = true;  // never wrap
+    if (c && c->rx_slot_index == static_cast<int32_t>(idx)) {
+        c->rx_slot_index = -1;
+        if (c->epoll_hup_quiesced) {
+            c->epoll_hup_quiesced = false;
+            if (!c->tx_retiring && !c->sm.closed() && c->fd >= 0 &&
+                running_.load(std::memory_order_acquire)) {
+                apply_interest(c, "epoll interest registration failed");
+            }
+        }
+    }
+    if (rx_slot_cap_ > 0) rx_slot_cursor_ = (idx + 1) % rx_slot_cap_;
+}
+
+inline void sub_reactor::defer_rx_conn(connection* c) noexcept {
+    if (!c || c->rx_deferred || c->tx_retiring || c->sm.closed()) return;
+    c->rx_deferred = true;
+    c->rx_def_prev = rx_deferred_tail_;
+    c->rx_def_next = nullptr;
+    if (rx_deferred_tail_) rx_deferred_tail_->rx_def_next = c;
+    else rx_deferred_head_ = c;
+    rx_deferred_tail_ = c;
+    const int64_t retry_at = now_ms() + 20;
+    if (rx_defer_next_retry_ms == 0 || retry_at < rx_defer_next_retry_ms)
+        rx_defer_next_retry_ms = retry_at;
+}
+
+inline void sub_reactor::undefer_rx_conn(connection* c) noexcept {
+    if (!c || !c->rx_deferred) return;
+    if (c->rx_def_prev) c->rx_def_prev->rx_def_next = c->rx_def_next;
+    else rx_deferred_head_ = c->rx_def_next;
+    if (c->rx_def_next) c->rx_def_next->rx_def_prev = c->rx_def_prev;
+    else rx_deferred_tail_ = c->rx_def_prev;
+    c->rx_def_next = c->rx_def_prev = nullptr;
+    c->rx_deferred = false;
+    if (rx_deferred_head_ == nullptr) rx_defer_next_retry_ms = 0;
+}
+
+inline void sub_reactor::drive_deferred_rx(size_t max_count) noexcept {
+    size_t n = 0;
+    while (n < max_count && rx_deferred_head_ != nullptr) {
+        connection* c = rx_deferred_head_;
+        ++n;
+        undefer_rx_conn(c);
+        if (c->tx_retiring || c->sm.closed() || c->fd < 0 ||
+            c->sm.read_paused() || c->rx_slot_index >= 0) {
+            if (!c->sm.closed() && c->fd >= 0)
+                apply_interest(c, "epoll interest registration failed");
+            continue;
+        }
+        if (c->sm.peer_closed()) {
+            finish_peer_closed(c);
+            continue;
+        }
+        const int budget =
+            c->rx_win_bytes_left > 0 ? c->rx_win_bytes_left : 65536;
+        offer_h_rx(c, budget);
+    }
+    if (rx_deferred_head_ == nullptr) rx_defer_next_retry_ms = 0;
+}
+
+// Lease up to one write-budget segment of wbuf and prepare one business TX
+// SENDMSG SQE. At most ONE non-empty TX slot per connection (I1); while a slot
+// is non-Idle, io_write stays disarmed so LT readiness never spins or submits
+// a second segment concurrently. Bytes stay in wbuf until the target CQE
+// settles them via settle_tx_result (I3/I4).
+inline bool sub_reactor::t_drive_tx(connection* c) noexcept {
+    if (!t_tx_mode_ || !c || c->tx_retiring || c->sm.closed() ||
+        c->fd < 0 || c->sm.fin_sent()) {
+        if (c && !c->tx_retiring && !c->sm.closed() && c->fd >= 0)
+            disarm_write(c);
+        return false;
+    }
+    if (c->tx_slot_index >= 0) {
+        disarm_write(c);
+        return false;
+    }
+    undefer_tx_conn(c);
+    if (c->wbuf.empty()) {
+        disarm_write(c);
+        return false;
+    }
+    if (tx_inflight_count_ >= tx_max_inflight_) {
+        defer_tx_conn(c);
+        disarm_write(c);   // CQ release + bounded retry wake, never LT spin
+        return false;
+    }
+    const size_t cap = tx_slot_cap_;
+    if (cap == 0 || !ring_handle_) {
+        defer_tx_conn(c);
+        disarm_write(c);
+        return false;
+    }
+    size_t idx = cap;
+    for (size_t scanned = 0; scanned < cap; ++scanned) {
+        const size_t i = (tx_slot_cursor_ + scanned) % cap;
+        if (!tx_slots_[i].active && !tx_slots_[i].gen_exhausted) {
+            idx = i;
+            break;
+        }
+    }
+    if (idx == cap) {
+        defer_tx_conn(c);
+        disarm_write(c);   // waker: slot release or bounded retry timer
+        return false;
+    }
+    const size_t budget = server_->cfg_.write_budget_bytes;
+    const auto sp = c->wbuf.spans();
+    tx_slot& s = tx_slots_[idx];
+    s.iov[0].iov_base = const_cast<uint8_t*>(sp.p1);
+    s.iov[0].iov_len = std::min(sp.n1, budget);
+    s.iov[1].iov_base = const_cast<uint8_t*>(sp.p2);
+    s.iov[1].iov_len = std::min(sp.n2, budget - s.iov[0].iov_len);
+    const size_t offered = s.iov[0].iov_len + s.iov[1].iov_len;
+    if (offered == 0) {
+        disarm_write(c);
+        return false;
+    }
+    void* sqe = ring_policy::get_sqe(ring_handle_);
+    if (!sqe) {
+        // SQ full (or fail_get_sqe): no synchronous fallback on same segment.
+        // Keep io_write OFF while deferred: on a writable socket LT io_write
+        // would otherwise spin epoll every iteration. CQ events (slot space
+        // frees when SQEs enter kernel and complete) and a bounded 20ms timer
+        // backoff drive deferred retries (I7).
+        defer_tx_conn(c);
+        disarm_write(c);
+        return false;
+    }
+    s.msg = msghdr{};
+    s.msg.msg_iov = s.iov;
+    s.msg.msg_iovlen = s.iov[1].iov_len ? 2 : 1;
+    s.offered = offered;
+    s.fd = c->fd;
+    s.conn = c;
+    s.conn_id = c->id;
+    const uint32_t gen = s.generation;
+    s.token = (uint64_t{0x1000} << 48) |
+              (static_cast<uint64_t>(idx) << 32) |
+              static_cast<uint64_t>(gen);
+    s.cancel_token = (uint64_t{0x1001} << 48) |
+                     (static_cast<uint64_t>(idx) << 32) |
+                     static_cast<uint64_t>(gen);
+    s.active = true;
+    s.sq_submitted = false;
+    s.target_done = false;
+    s.cancel_issued = false;
+    s.cancel_submitted = false;
+    s.cancel_done = false;
+    c->tx_slot_index = static_cast<int32_t>(idx);
+    ++tx_inflight_count_;
+    ring_policy::prep_sendmsg(sqe, c->fd, &s.msg, MSG_NOSIGNAL, s.token);
+    push_unsub_tx(static_cast<uint32_t>(idx));
+    ++tx_stats_sub_;
+    flush_tx_submit();
+    disarm_write(c);
+    return true;
+}
+
+inline void sub_reactor::t_handle_write(connection* c) noexcept {
+    if (c->tx_retiring || c->sm.closed()) return;
+    if (c->sm.fin_sent()) {
+        disarm_write(c);
+        if (c->sm.peer_closed()) finish_peer_closed(c);
+        return;
+    }
+    if (c->tx_slot_index >= 0) {
+        disarm_write(c);
+        return;
+    }
+    if (c->wbuf.empty()) {
+        disarm_write(c);
+        if (c->sm.peer_closed()) finish_peer_closed(c);
+        else if (c->sm.closing() && !try_begin_write_shutdown(c))
+            teardown_closed(c, "shutdown failed", false);
+        return;
+    }
+    (void)t_drive_tx(c);
+}
+
+// Continuation after a positive target CQE settled bytes on a live connection:
+// keep writing through immediately while wbuf has data; otherwise disarm write
+// and finish any pending peer-FIN / local close decision exactly once.
+inline void sub_reactor::t_drive_continuation(connection* c) noexcept {
+    if (!c || c->tx_retiring || c->sm.closed() || c->fd < 0) {
+        if (c && c->tx_retiring && !c->sm.closed())
+            maybe_finalize_tx_retire(c);
+        return;
+    }
+    if (c->sm.fin_sent()) {
+        disarm_write(c);
+        if (c->sm.peer_closed()) finish_peer_closed(c);
+        return;
+    }
+    if (!c->wbuf.empty()) {
+        (void)t_drive_tx(c);
+        return;
+    }
+    disarm_write(c);
+    if (c->sm.peer_closed()) finish_peer_closed(c);
+    else if (c->sm.closing() && !try_begin_write_shutdown(c))
+        teardown_closed(c, "shutdown failed", false);
+}
+
+template <typename Slot>
+inline Slot* sub_reactor::checked_target_slot(Slot* slots, size_t cap,
+                                              size_t idx,
+                                              uint64_t user_data) noexcept {
+    if (slots == nullptr || idx >= cap) return nullptr;
+    Slot& s = slots[idx];
+    if (!s.active || s.token != user_data ||
+        s.generation != static_cast<uint32_t>(user_data & 0xFFFFFFFFULL) ||
+        s.target_done) {
+        return nullptr;
+    }
+    return &s;
+}
+
+template <typename Slot>
+inline Slot* sub_reactor::checked_cancel_slot(Slot* slots, size_t cap,
+                                              size_t idx,
+                                              uint64_t user_data) noexcept {
+    if (slots == nullptr || idx >= cap) return nullptr;
+    Slot& s = slots[idx];
+    if (!s.active || !s.cancel_issued || s.cancel_done ||
+        s.cancel_token != user_data ||
+        s.generation != static_cast<uint32_t>(user_data & 0xFFFFFFFFULL)) {
+        return nullptr;
+    }
+    return &s;
+}
+
+inline void sub_reactor::handle_retire_tx_cqe(connection* c, size_t idx, int r,
+                                             size_t offered) noexcept {
+    // Expected cancellation / retire race: positive completions still settle
+    // real bytes (C4); negative results settle 0 and never re-close. Slot
+    // remains non-Idle until its cancel CQE also arrives, if one was sent.
+    if (r > 0) {
+        size_t budget = offered;
+        if (static_cast<size_t>(r) <= offered &&
+            static_cast<size_t>(r) <= c->wbuf.readable()) {
+            (void)settle_tx_result(c, r, 0, budget);
+        } else {
+            server_->note_unexpected_cqes(1);
+            c->tx_close_graceful = false;
+        }
+    }
+    release_tx_slot(idx);
+    if (c->tx_retiring) maybe_finalize_tx_retire(c);
+}
+
+inline void sub_reactor::handle_tx_progress_or_stall(connection* c,
+                                                    size_t idx,
+                                                    bool progressed) noexcept {
+    if (!progressed) c->tx_eintr_retries = 0;
+    release_tx_slot(idx);
+    if (c->tx_retiring) {
+        maybe_finalize_tx_retire(c);
+    } else if (progressed) {
+        t_drive_continuation(c);
+    } else {
+        // -EAGAIN / -EWOULDBLOCK: restore LT io_write (never busy resubmit).
+        arm_write(c);
+    }
+}
+
+inline void sub_reactor::handle_tx_retry_or_close(
+        connection* c, size_t idx, tx_settle_action action) noexcept {
+    if (action == tx_settle_action::retry) {
+        // -EINTR: re-apply with a fresh lease/token, bounded per window.
+        release_tx_slot(idx);
+        if (c->tx_retiring) {
+            maybe_finalize_tx_retire(c);
+        } else if (!c->sm.closed() && c->fd >= 0 &&
+                   !c->sm.fin_sent() && !c->wbuf.empty()) {
+            if (c->tx_eintr_retries < 8) {
+                ++c->tx_eintr_retries;
+                (void)t_drive_tx(c);
+            } else {
+                c->tx_eintr_retries = 0;
+                arm_write(c);
+            }
+        }
+        return;
+    }
+    release_tx_slot(idx);
+    if (action == tx_settle_action::dead) {
+        // -EPIPE: settle_tx_result counted epipe_writes once.
+        if (!c->tx_retiring) close_conn(c, "write side dead", false);
+        else maybe_finalize_tx_retire(c);
+        return;
+    }
+    // res == 0 or fatal negative errno: preserve E's send error abort.
+    if (!c->tx_retiring) close_conn(c, "send error", false);
+    else maybe_finalize_tx_retire(c);
+}
+
+inline void sub_reactor::handle_business_tx_cqe(const ring_cqe& cqe) noexcept {
+    const size_t idx = static_cast<size_t>((cqe.user_data >> 32) & 0xFFFFULL);
+    tx_slot* sp = checked_target_slot(tx_slots_.get(), tx_slot_cap_, idx,
+                                      cqe.user_data);
+    if (sp == nullptr) {
+        server_->note_unexpected_cqes(1);
+        return;
+    }
+    tx_slot& s = *sp;
+    connection* c = s.conn;
+    if (c && c->id != s.conn_id) {
+        server_->note_unexpected_cqes(1);
+        return;
+    }
+    s.target_done = true;
+    if (tx_inflight_count_ > 0) --tx_inflight_count_;
+    ++tx_stats_cqe_;
+    const int r = cqe.res;
+
+    if (c && (c->tx_retiring || s.cancel_issued)) {
+        handle_retire_tx_cqe(c, idx, r, s.offered);
+        return;
+    }
+    if (!c || c->sm.closed()) {
+        s.target_done = true;
+        release_tx_slot(idx);
+        return;
+    }
+    if (r > 0 && (static_cast<size_t>(r) > s.offered ||
+                  static_cast<size_t>(r) > c->wbuf.readable())) {
+        // I3 bound violation: never call settle_tx_result with k > offered.
+        server_->note_unexpected_cqes(1);
+        release_tx_slot(idx);
+        close_conn(c, "send error", false);
+        return;
+    }
+    size_t budget = s.offered;
+    const tx_settle_action a =
+        settle_tx_result(c, r, r < 0 ? -r : 0, budget);
+    switch (a) {
+        case tx_settle_action::progressed:
+            handle_tx_progress_or_stall(c, idx, true);
+            return;
+        case tx_settle_action::stalled:
+            handle_tx_progress_or_stall(c, idx, false);
+            return;
+        default:
+            handle_tx_retry_or_close(c, idx, a);
+            return;
+    }
+}
+
+inline void sub_reactor::handle_business_cancel_cqe(
+        const ring_cqe& cqe) noexcept {
+    const size_t idx = static_cast<size_t>((cqe.user_data >> 32) & 0xFFFFULL);
+    tx_slot* sp = checked_cancel_slot(tx_slots_.get(), tx_slot_cap_, idx,
+                                      cqe.user_data);
+    if (sp == nullptr) {
+        server_->note_unexpected_cqes(1);
+        return;
+    }
+    tx_slot& s = *sp;
+    // Control ledger ONLY (0, -ENOENT, -EALREADY, ...): never finalize target,
+    // never synthesize a result, never touch wbuf or pending_bytes. A cancel
+    // `0` or hit does not mean target CQE was observed; keep waiting for it.
+    s.cancel_done = true;
+    ++tx_stats_ccqe_;
+    connection* c = s.conn;
+    release_tx_slot(idx);   // releases only if target_done is also true
+    if (c && c->tx_retiring) maybe_finalize_tx_retire(c);
+}
+
+inline void sub_reactor::handle_t_cqe(const ring_cqe& cqe) noexcept {
+    const uint64_t kind = cqe.user_data >> 48;
+    if (kind == 0x1000ULL) handle_business_tx_cqe(cqe);
+    else if (kind == 0x1001ULL) handle_business_cancel_cqe(cqe);
+    else if (kind == 0x2000ULL) handle_business_rx_cqe(cqe);
+    else if (kind == 0x2001ULL) handle_business_rx_cancel_cqe(cqe);
+    else server_->note_unexpected_cqes(1);
+}
+
+inline void sub_reactor::try_cancel_tx_slot(size_t idx) noexcept {
+    if (idx >= tx_slot_cap_ || !ring_handle_) return;
+    tx_slot& s = tx_slots_[idx];
+    if (!s.active || s.target_done || s.cancel_issued) return;
+    // Cancel only requests already entered into the kernel: push any SQE still
+    // in SQ ring via submit first (never cancel a PendingEnter local ghost).
+    if (!s.sq_submitted) {
+        flush_tx_submit();
+        if (!s.sq_submitted) return;
+    }
+    void* csqe = ring_policy::get_sqe(ring_handle_);
+    if (!csqe) return;   // SQ full: bounded quota retry next loop pass
+    s.cancel_issued = true;
+    s.cancel_submitted = false;
+    s.cancel_done = false;
+    ring_policy::prep_cancel(csqe, s.token, s.cancel_token);
+    push_unsub_tx(static_cast<uint32_t>(idx) | 0x80000000u);
+    ++tx_stats_csub_;
+    flush_tx_submit();
+}
+
+inline void sub_reactor::try_cancel_rx_slot(size_t idx) noexcept {
+    if (!rx_slots_ || idx >= rx_slot_cap_ || !ring_handle_) return;
+    rx_slot& s = rx_slots_[idx];
+    if (!s.active || s.target_done || s.cancel_issued) return;
+    // Never cancel a target SQE not yet confirmed entered into the kernel.
+    if (!s.sq_submitted) {
+        flush_tx_submit();
+        if (!s.sq_submitted) return;
+    }
+    void* csqe = ring_policy::get_sqe(ring_handle_);
+    if (!csqe) return;   // SQ full: retry next pass under quota
+    s.cancel_issued = true;
+    s.cancel_submitted = false;
+    s.cancel_done = false;
+    ring_policy::prep_cancel(csqe, s.token, s.cancel_token);
+    push_unsub_tx(static_cast<uint32_t>(idx) | 0xC0000000u);
+    ++rx_stats_csub_;
+    flush_tx_submit();
+}
+
+// Submit at most one single-shot RECV from cold-LT readiness or a permitted
+// continuation/backlog drive. On slot/SQ/inflight/unsub cap, defer to the
+// bounded round-robin list and mask io_read (never LT spin, never sync recv).
+inline void sub_reactor::offer_h_rx(connection* c,
+                                    int bytes_left) noexcept {
+    if (!h_rx_mode_ || !c || c->tx_retiring || c->sm.closed() || c->fd < 0 ||
+        c->sm.read_paused()) {
+        if (c && !c->tx_retiring && !c->sm.closed() && c->fd >= 0)
+            apply_interest(c, "epoll interest registration failed");
+        return;
+    }
+    if (c->sm.peer_closed()) {
+        if (c->rx_slot_index < 0) finish_peer_closed(c);
+        if (!c->sm.closed() && c->fd >= 0)
+            apply_interest(c, "epoll interest registration failed");
+        return;
+    }
+    if (c->rx_slot_index >= 0 || c->rbuf.writable() == 0) {
+        apply_interest(c, "epoll interest registration failed");
+        return;
+    }
+    const size_t span = c->rbuf.write_span();
+    size_t offered = span;
+    if (bytes_left > 0 && static_cast<size_t>(bytes_left) < offered)
+        offered = static_cast<size_t>(bytes_left);
+    if (offered == 0) {
+        schedule_read(c);
+        apply_interest(c, "epoll interest registration failed");
+        return;
+    }
+    const size_t cap = rx_slot_cap_;
+    size_t idx = cap;
+    if (cap > 0 && rx_slots_ != nullptr && ring_handle_ != nullptr &&
+        rx_inflight_count_ < rx_max_inflight_ && unsub_cap_ > 0 &&
+        unsub_count_ < unsub_cap_) {
+        for (size_t scanned = 0; scanned < cap; ++scanned) {
+            const size_t i = (rx_slot_cursor_ + scanned) % cap;
+            if (!rx_slots_[i].active && !rx_slots_[i].gen_exhausted) {
+                idx = i;
+                break;
+            }
+        }
+    }
+    void* sqe = nullptr;
+    if (idx != cap) sqe = ring_policy::get_sqe(ring_handle_);
+    if (!sqe) {
+        defer_rx_conn(c);
+        apply_interest(c, "epoll interest registration failed");
+        return;
+    }
+    rx_slot& s = rx_slots_[idx];
+    s.buf = c->rbuf.write_ptr();
+    s.offered = offered;
+    s.fd = c->fd;
+    s.conn = c;
+    s.conn_id = c->id;
+    const uint32_t gen = s.generation;
+    s.token = (uint64_t{0x2000} << 48) | (static_cast<uint64_t>(idx) << 32) |
+              static_cast<uint64_t>(gen);
+    s.cancel_token = (uint64_t{0x2001} << 48) |
+                     (static_cast<uint64_t>(idx) << 32) |
+                     static_cast<uint64_t>(gen);
+    s.active = true;
+    s.sq_submitted = false;
+    s.target_done = false;
+    s.cancel_issued = false;
+    s.cancel_submitted = false;
+    s.cancel_done = false;
+    c->rx_slot_index = static_cast<int32_t>(idx);
+    ++rx_inflight_count_;
+    ring_policy::prep_recv(sqe, s.fd, s.buf, s.offered, s.token);
+    push_unsub_tx(static_cast<uint32_t>(idx) | 0x40000000u);
+    ++rx_stats_sub_;
+    flush_tx_submit();
+    apply_interest(c, "epoll interest registration failed");
+}
+
+// Cold-LT / continuation entry for H RX. Always clears read_pending so the
+// loop continuation list advances, parses already-buffered rbuf frames under
+// a bounded window, and issues at most one async RECV on gates passing.
+inline void sub_reactor::h_serve_readable(connection* c) noexcept {
+    state_guard guard(c);
+    unschedule_read(c);
+    if (!h_rx_mode_ || c->sm.closed() || c->tx_retiring || c->fd < 0) {
+        if (c->fd >= 0 && !c->sm.closed())
+            apply_interest(c, "epoll interest registration failed");
+        return;
+    }
+    if (c->sm.read_paused() || c->rx_slot_index >= 0) {
+        apply_interest(c, "epoll interest registration failed");
+        return;
+    }
+    if (c->sm.peer_closed()) {
+        apply_interest(c, "epoll interest registration failed");
+        finish_peer_closed(c);
+        if (!c->sm.closed() && !c->tx_retiring && c->fd >= 0)
+            apply_interest(c, "epoll interest registration failed");
+        return;
+    }
+    undefer_rx_conn(c);
+    int bytes_left = c->rx_win_bytes_left > 0 ? c->rx_win_bytes_left : 65536;
+    int frames_left =
+        c->rx_win_frames_left > 0 ? c->rx_win_frames_left : 256;
+    const bool may_read =
+        settle_rx_buffered(c, frames_left, bytes_left);
+    if (c->sm.closed() || c->fd < 0) {
+        flush_tx_submit();
+        return;
+    }
+    if (c->tx_retiring) {
+        maybe_finalize_tx_retire(c);
+        flush_tx_submit();
+        return;
+    }
+    if (!may_read) {
+        if (c->sm.read_paused()) unschedule_read(c);
+        c->rx_win_bytes_left = 65536;
+        c->rx_win_frames_left = 256;
+        apply_interest(c, "epoll interest registration failed");
+        if (!c->sm.closed() && !c->tx_retiring && !c->wbuf.empty())
+            (void)t_drive_tx(c);
+        flush_tx_submit();
+        return;
+    }
+    c->rx_win_bytes_left = bytes_left;
+    c->rx_win_frames_left = frames_left;
+    offer_h_rx(c, bytes_left);
+    if (!c->sm.closed() && !c->tx_retiring && c->fd >= 0)
+        apply_interest(c, "epoll interest registration failed");
+    if (!c->sm.closed() && !c->tx_retiring && !c->wbuf.empty())
+        (void)t_drive_tx(c);
+    flush_tx_submit();
+}
+
+inline void sub_reactor::commit_rx_fold_result(
+        connection* c, int r, size_t offered, int& bytes_left,
+        int frames_left) noexcept {
+    if (c->sm.closed() || c->tx_retiring) return;
+    bool short_read = false;
+    int fl_arg = frames_left > 0 ? frames_left : 1;
+    int bl_arg = bytes_left > 0 ? bytes_left : 1;
+    if (r > 0) {
+        if (static_cast<size_t>(r) <= offered &&
+            static_cast<size_t>(r) <= c->rbuf.writable()) {
+            (void)settle_rx_result(c, r, 0, offered, bytes_left,
+                                   fl_arg, short_read);
+        } else {
+            server_->note_unexpected_cqes(1);
+            close_conn(c, "recv error", false);
+        }
+    } else if (r == 0) {
+        (void)settle_rx_result(c, 0, 0, offered, bl_arg, fl_arg,
+                               short_read);
+    } else if (r < 0) {
+        const int err = -r;
+        if (err == ECANCELED) {
+            close_conn(c, "recv error", false);
+        } else {
+            (void)settle_rx_result(c, r, err, offered, bl_arg,
+                                   fl_arg, short_read);
+        }
+    }
+}
+
+inline void sub_reactor::handle_rx_fold_frag2_cqe(connection* c, size_t idx,
+                                                 int r,
+                                                 size_t offered) noexcept {
+    // Clear fold ownership first so deferred close continuations and
+    // every early return below observe a settled fold.
+    c->rx_fold_active = false;
+    release_rx_slot(idx);
+    int bytes_left = c->rx_fold_bytes_left;
+    int frames_left = c->rx_fold_frames_left;
+    const int frames_before2 = frames_left;
+    bool in_r2 = false;
+    if (!c->sm.closed() && !c->sm.read_paused()) {
+        c->sm.on_round_begin();
+        in_r2 = true;
+    }
+    // Commit bytes / deliver EOF even when fragment 2 is paused: commit
+    // does not parse or require in_round, and skipping it would lose
+    // kernel-written bytes or the FIN. Never bracket a paused round.
+    commit_rx_fold_result(c, r, offered, bytes_left, frames_left);
+    if (in_r2) {
+        if (!c->sm.closed() && !c->tx_retiring &&
+            !c->sm.read_paused() && !c->sm.peer_closed() &&
+            frames_left > 0 && bytes_left > 0) {
+            (void)settle_rx_buffered(c, frames_left, bytes_left);
+        }
+        c->sm.on_round_end();
+    }
+    if (c->sm.closed() || c->sm.fin_sent() || c->tx_retiring ||
+        c->sm.peer_closed()) {
+        if (c->tx_retiring && !c->sm.closed())
+            maybe_finalize_tx_retire(c);
+        return;
+    }
+    if (!c->wbuf.empty()) (void)t_drive_tx(c);
+    flush_tx_submit();
+    if (c->sm.closed() || c->tx_retiring) {
+        if (c->tx_retiring) maybe_finalize_tx_retire(c);
+        return;
+    }
+    const int frag2_served = frames_before2 > frames_left
+                                 ? frames_before2 - frames_left : 0;
+    const int served_total = c->rx_fold_served_base + frag2_served;
+    h_finish_close_round(c, c->rx_fold_queued_before, served_total);
+}
+
+inline void sub_reactor::handle_retire_rx_cqe(connection* c, size_t idx, int r,
+                                             size_t offered) noexcept {
+    // Retire or cancel-in-flight: commit positive bytes only (C4 receive fact,
+    // no parse/business call); negative results settle 0 bytes and never
+    // re-enter close. Slot stays until cancel CQE if cancel was issued.
+    if (r > 0) {
+        if (static_cast<size_t>(r) <= offered &&
+            static_cast<size_t>(r) <= c->rbuf.writable()) {
+            int bl = 65536;
+            int fl = 1;
+            bool sr = false;
+            (void)settle_rx_result(c, r, 0, offered, bl, fl, sr);
+        } else {
+            server_->note_unexpected_cqes(1);
+            c->tx_close_graceful = false;
+        }
+    }
+    release_rx_slot(idx);
+    if (c->tx_retiring) {
+        maybe_finalize_tx_retire(c);
+    } else if (!c->sm.closed() && c->fd >= 0) {
+        apply_interest(c, "epoll interest registration failed");
+    }
+}
+
+inline bool sub_reactor::handle_rx_flow_stop(connection* c) noexcept {
+    if (c->sm.read_paused()) {
+        // I5: pause arrived while RX in flight -> never re-arm io_read.
+        apply_interest(c, "epoll interest registration failed");
+        return true;
+    }
+    if (c->sm.peer_closed()) {
+        apply_interest(c, "epoll interest registration failed");
+        finish_peer_closed(c);
+        if (!c->sm.closed() && !c->tx_retiring && c->fd >= 0)
+            apply_interest(c, "epoll interest registration failed");
+        return true;
+    }
+    return false;
+}
+
+inline void sub_reactor::rearm_after_live_rx(connection* c) noexcept {
+    // Return to cold LT after one RECV round: never chain prep_recv
+    // blindly on an unverified-empty socket (S08, S03).
+    c->rx_win_bytes_left = 65536;
+    c->rx_win_frames_left = 256;
+    if (c->sm.read_paused()) {
+        unschedule_read(c);
+        apply_interest(c, "epoll interest registration failed");
+    } else if (c->sm.peer_closed()) {
+        finish_peer_closed(c);
+        if (!c->sm.closed() && !c->tx_retiring && c->fd >= 0)
+            apply_interest(c, "epoll interest registration failed");
+    } else {
+        apply_interest(c, "epoll interest registration failed");
+    }
+}
+
+inline void sub_reactor::handle_live_rx_positive(connection* c, int r,
+                                         size_t offered) noexcept {
+    if (static_cast<size_t>(r) > offered ||
+        static_cast<size_t>(r) > c->rbuf.writable()) {
+        // I3 over-offer bound: never feed r > want to settle_rx_result.
+        server_->note_unexpected_cqes(1);
+        close_conn(c, "recv error", false);
+        if (c->tx_retiring) maybe_finalize_tx_retire(c);
+        return;
+    }
+    int bytes_left = 65536;
+    int frames_left = 256;
+    bool short_read = false;
+    (void)settle_rx_result(c, r, 0, offered, bytes_left, frames_left,
+                           short_read);
+    c->rx_eagain_streak = 0;
+    if (c->sm.closed() || c->fd < 0 || c->tx_retiring) {
+        if (c->tx_retiring && !c->sm.closed())
+            maybe_finalize_tx_retire(c);
+        return;
+    }
+    if (handle_rx_flow_stop(c)) return;
+    (void)settle_rx_buffered(c, frames_left, bytes_left);
+    if (!c->sm.closed() && !c->tx_retiring && !c->wbuf.empty())
+        (void)t_drive_tx(c);
+    flush_tx_submit();
+    if (c->tx_retiring) {
+        if (!c->sm.closed()) maybe_finalize_tx_retire(c);
+        return;
+    }
+    if (c->sm.closed() || c->fd < 0) return;
+    rearm_after_live_rx(c);
+}
+
+inline void sub_reactor::handle_live_rx_eof(connection* c,
+                                            size_t offered) noexcept {
+    int bl = 65536;
+    int fl = 1;
+    bool sr = false;
+    (void)settle_rx_result(c, 0, 0, offered, bl, fl, sr);
+    if (c->tx_retiring && !c->sm.closed())
+        maybe_finalize_tx_retire(c);
+    else if (!c->sm.closed() && c->fd >= 0)
+        apply_interest(c, "epoll interest registration failed");
+    flush_tx_submit();
+}
+
+inline void sub_reactor::handle_live_rx_error(connection* c, int r,
+                                      size_t offered) noexcept {
+    // r < 0 error results (slot already released).
+    const int err = -r;
+    if (err == EINTR) {
+        c->rx_eagain_streak = 0;
+        apply_interest(c, "epoll interest registration failed");
+        return;
+    }
+    if (err == EAGAIN || err == EWOULDBLOCK) {
+        if (c->rx_eagain_streak < 255) ++c->rx_eagain_streak;
+        if (c->rx_eagain_streak >= 2) defer_rx_conn(c);
+        apply_interest(c, "epoll interest registration failed");
+        return;
+    }
+    if (err == ECANCELED) {
+        // Unexpected cancellation on a non-cancelled live RX is a fault.
+        close_conn(c, "recv error", false);
+        if (c->tx_retiring) maybe_finalize_tx_retire(c);
+        return;
+    }
+    int bl = 65536;
+    int fl = 1;
+    bool sr = false;
+    (void)settle_rx_result(c, r, err, offered, bl, fl, sr);
+    if (c->tx_retiring && !c->sm.closed())
+        maybe_finalize_tx_retire(c);
+    else if (!c->sm.closed() && c->fd >= 0)
+        apply_interest(c, "epoll interest registration failed");
+}
+
+inline void sub_reactor::handle_business_rx_cqe(
+        const ring_cqe& cqe) noexcept {
+    if (!h_rx_mode_) {
+        server_->note_unexpected_cqes(1);
+        return;
+    }
+    const size_t idx = static_cast<size_t>((cqe.user_data >> 32) & 0xFFFFULL);
+    rx_slot* sp = checked_target_slot(rx_slots_.get(), rx_slot_cap_, idx,
+                                      cqe.user_data);
+    if (sp == nullptr) {
+        server_->note_unexpected_cqes(1);
+        return;
+    }
+    rx_slot& s = *sp;
+    connection* c = s.conn;
+    auto it = conns_.find(s.conn_id);
+    if (!c || c->id != s.conn_id || it == conns_.end() ||
+        it->second.get() != c) {
+        s.target_done = true;
+        if (rx_inflight_count_ > 0) --rx_inflight_count_;
+        ++rx_stats_cqe_;
+        release_rx_slot(idx);
+        server_->note_unexpected_cqes(1);
+        return;
+    }
+    // Hold a reference across settlement/finalize: CQEs arrive outside the
+    // per-connection epoll keep_alive scope (C4/I8).
+    std::shared_ptr<connection> keep = it->second;
+    s.target_done = true;
+    if (rx_inflight_count_ > 0) --rx_inflight_count_;
+    ++rx_stats_cqe_;
+    const int r = cqe.res;
+    const size_t offered = s.offered;
+
+    // Folded close round fragment 2: in_round brackets ONLY this synchronous
+    // serving fragment and never spanned the CQE wait (I8, C1).
+    if (c->rx_fold_active && !c->tx_retiring && !s.cancel_issued) {
+        handle_rx_fold_frag2_cqe(c, idx, r, offered);
+        return;
+    }
+    if (c->tx_retiring || s.cancel_issued) {
+        handle_retire_rx_cqe(c, idx, r, offered);
+        return;
+    }
+
+    // Live connection without cancel: slot has no remaining kernel writer,
+    // release exclusivity now (also before any close_conn/EOF handling).
+    release_rx_slot(idx);
+    c->rx_win_bytes_left = 65536;
+    c->rx_win_frames_left = 256;
+    if (r > 0) handle_live_rx_positive(c, r, offered);
+    else if (r == 0) handle_live_rx_eof(c, offered);
+    else handle_live_rx_error(c, r, offered);
+}
+
+inline void sub_reactor::handle_business_rx_cancel_cqe(
+        const ring_cqe& cqe) noexcept {
+    if (!h_rx_mode_) {
+        server_->note_unexpected_cqes(1);
+        return;
+    }
+    const size_t idx = static_cast<size_t>((cqe.user_data >> 32) & 0xFFFFULL);
+    rx_slot* sp = checked_cancel_slot(rx_slots_.get(), rx_slot_cap_, idx,
+                                      cqe.user_data);
+    if (sp == nullptr) {
+        server_->note_unexpected_cqes(1);
+        return;
+    }
+    rx_slot& s = *sp;
+    // Control ledger ONLY: never synthesize or touch target result/rbuf.
+    s.cancel_done = true;
+    ++rx_stats_ccqe_;
+    std::shared_ptr<connection> keep;
+    connection* c = nullptr;
+    if (s.conn && s.conn->id == s.conn_id) {
+        auto it = conns_.find(s.conn_id);
+        if (it != conns_.end() && it->second.get() == s.conn) {
+            keep = it->second;
+            c = s.conn;
+        }
+    }
+    release_rx_slot(idx);   // releases only if target_done is also true
+    if (c) {
+        if (c->tx_retiring) {
+            maybe_finalize_tx_retire(c);
+        } else if (!c->sm.closed() && c->rx_slot_index < 0 && c->fd >= 0) {
+            apply_interest(c, "epoll interest registration failed");
+        }
+    }
+}
+
+inline const char* sub_reactor::intern_close_reason(
+    const char* reason) noexcept {
+    // closed_conn.reason is a borrowed pointer read after entry.conn.reset(),
+    // so it must outlive the connection object. Intern the small set of close
+    // reason strings once into a process-lifetime table (cold close path only).
+    static std::mutex mu;
+    static std::unordered_set<std::string>* pool =
+        new std::unordered_set<std::string>();
+    std::lock_guard<std::mutex> lk(mu);
+    const char* key = reason != nullptr ? reason : "closed";
+    const auto it = pool->find(key);
+    if (it != pool->end()) return it->c_str();
+    try {
+        return pool->emplace(key).first->c_str();
+    } catch (...) {
+        return "server shutdown";
+    }
+}
+
+inline void sub_reactor::enter_tx_retire(connection* c, const char* reason,
+                                         bool graceful) noexcept {
+    if (c->tx_retiring || c->sm.closed()) return;
+    c->tx_retiring = true;
+    c->tx_close_graceful = graceful;
+    std::snprintf(c->tx_close_reason, sizeof(c->tx_close_reason), "%s",
+                  reason != nullptr ? reason : "closed");
+    // Freeze business read/TX continuation and withdraw epoll interest (fd
+    // stays open and detached from epoll via EPOLL_CTL_DEL so CQEs can settle
+    // against stable memory without level-triggered EPOLLHUP spinning).
+    unschedule_read(c);
+    undefer_tx_conn(c);
+    undefer_rx_conn(c);
+    c->rx_fold_active = false;
+    c->epoll_hup_quiesced = false;
+    if (c->fd >= 0)
+        apply_interest(c, "epoll retire interest registration failed");
+    c->retire_prev = nullptr;
+    c->retire_next = tx_retiring_head_;
+    if (tx_retiring_head_) tx_retiring_head_->retire_prev = c;
+    tx_retiring_head_ = c;
+}
+
+inline void sub_reactor::unlink_retire_conn(connection* c) noexcept {
+    if (!c || (c->retire_prev == nullptr && tx_retiring_head_ != c)) return;
+    if (c->retire_prev) c->retire_prev->retire_next = c->retire_next;
+    else tx_retiring_head_ = c->retire_next;
+    if (c->retire_next) c->retire_next->retire_prev = c->retire_prev;
+    c->retire_prev = c->retire_next = nullptr;
+}
+
+inline void sub_reactor::maybe_finalize_tx_retire(connection* c) noexcept {
+    if (!c->tx_retiring || c->sm.closed()) return;
+    if (c->tx_slot_index >= 0) {
+        const size_t idx = static_cast<size_t>(c->tx_slot_index);
+        if (idx >= tx_slot_cap_) return;
+        const tx_slot& s = tx_slots_[idx];
+        if (s.active && (!s.target_done ||
+                         (s.cancel_issued && !s.cancel_done)))
+            return;
+        release_tx_slot(idx);
+        if (c->tx_slot_index >= 0) return;
+    }
+    if (c->rx_slot_index >= 0) {
+        const size_t idx = static_cast<size_t>(c->rx_slot_index);
+        if (!rx_slots_ || idx >= rx_slot_cap_) return;
+        const rx_slot& rs = rx_slots_[idx];
+        if (rs.active && (!rs.target_done ||
+                          (rs.cancel_issued && !rs.cancel_done)))
+            return;
+        release_rx_slot(idx);
+        if (c->rx_slot_index >= 0) return;
+    }
+    const char* saved_reason = intern_close_reason(c->tx_close_reason);
+    const bool saved_graceful = c->tx_close_graceful;
+    unlink_retire_conn(c);
+    teardown_closed_final(c, saved_reason, saved_graceful);
+    // Do not touch c after teardown_closed_final: its last external owner may
+    // have moved into pending_closes_ and it is detached and closed.
+}
+
+inline void sub_reactor::process_tx_retirements() noexcept {
+    if (!t_tx_mode_ || tx_retiring_head_ == nullptr) {
+        tx_retire_actionable_ = false;
+        return;
+    }
+    unsigned cancel_quota = 64;   // per-loop business TX cancel budget
+    unsigned rx_cancel_quota = 64;  // separate RX cancel budget per loop
+    bool actionable = false;
+    for (connection* c = tx_retiring_head_; c != nullptr;) {
+        connection* next = c->retire_next;
+        if (c->tx_slot_index >= 0) {
+            const size_t idx = static_cast<size_t>(c->tx_slot_index);
+            if (idx < tx_slot_cap_) {
+                const tx_slot& s = tx_slots_[idx];
+                if (!s.target_done && !s.cancel_issued && cancel_quota > 0) {
+                    --cancel_quota;
+                    try_cancel_tx_slot(idx);
+                }
+                if (!s.target_done &&
+                    (!s.cancel_issued || !s.cancel_submitted))
+                    actionable = true;
+            }
+        }
+        if (h_rx_mode_ && c->rx_slot_index >= 0) {
+            const size_t idx = static_cast<size_t>(c->rx_slot_index);
+            if (idx < rx_slot_cap_ && rx_slots_) {
+                const rx_slot& rs = rx_slots_[idx];
+                if (!rs.target_done && !rs.cancel_issued &&
+                    rx_cancel_quota > 0) {
+                    --rx_cancel_quota;
+                    try_cancel_rx_slot(idx);
+                }
+                if (!rs.target_done &&
+                    (!rs.cancel_issued || !rs.cancel_submitted))
+                    actionable = true;
+            }
+        }
+        maybe_finalize_tx_retire(c);
+        c = next;
+    }
+    if (unsub_count_ > 0) flush_tx_submit();
+    tx_retire_actionable_ = actionable || unsub_count_ > 0;
+}
+
+inline void sub_reactor::pump_t_cleanup(const char* reason) noexcept {
+    (void)reason;
+    if (!t_tx_mode_ || tx_retiring_head_ == nullptr) return;
+    // Bounded active retirement pump on the owner thread (~500 ms max).
+    // Never sleeps on epoll_wait: nonblocking submit/reap + short yield.
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(500);
+    while (tx_retiring_head_ != nullptr &&
+           std::chrono::steady_clock::now() < deadline) {
+        flush_tx_submit();
+        handle_ring_cq_event();
+        process_tx_retirements();
+        flush_close_callbacks();
+        flush_tx_stats();
+        flush_rx_stats();
+        if (tx_retiring_head_ == nullptr) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+
+inline void sub_reactor::quarantine_remaining_tx() noexcept {
+    if (tx_retiring_head_ == nullptr) return;
+    // Unprovable retirement (e.g. lost target completion after cancel): ring,
+    // CQ eventfd, slots (with embedded msghdr/iovec) and connection buffers/fds
+    // never closed, freed or reused. Keep them alive until process exit.
+    ring_quarantined_ = true;
+    (void)precheck_probes_.release();
+    while (tx_retiring_head_ != nullptr) {
+        connection* c = tx_retiring_head_;
+        auto it = conns_.find(c->id);
+        std::shared_ptr<connection> keep;
+        if (it != conns_.end()) keep = it->second;
+        unlink_retire_conn(c);
+        if (tx_quarantined_) {
+            // Pre-reserved capacity covers every retiring slot, and retire
+            // list length never exceeds slot capacity: push_back of a
+            // shared_ptr moves a pointer without allocating, so it cannot
+            // throw on this noexcept path and never frees the connection.
+            assert(tx_quarantined_->size() < tx_quarantined_->capacity());
+            tx_quarantined_->push_back(std::move(keep));
+        }
+        conns_.erase(c->id);
+        server_->on_connection_closed(c->id);
+        c->admission.reset();
+        c->sm.on_closed();
+        c->rx_fold_active = false;
+        // Leak the rbuf slab chunk containing an outstanding RX lease even
+        // when rbuf.readable() == 0: kernel may still write rs.buf pages.
+        if (c->rx_slot_index >= 0 && rx_slots_ &&
+            static_cast<size_t>(c->rx_slot_index) < rx_slot_cap_) {
+            const size_t rxi = static_cast<size_t>(c->rx_slot_index);
+            if (rx_slots_[rxi].buf != nullptr)
+                rbuf_pool_.leak_chunk_containing(rx_slots_[rxi].buf);
+        }
+        if (c->wbuf.readable() > 0 || c->fd >= 0) {
+            // Remove wbuf slab pages from pool reclamation forever before
+            // detaching the ring_buffer handle (leaked intentionally).
+            wbuf_pool_.leak_chunk_containing(
+                c->wbuf.spans().p1 != nullptr ? c->wbuf.spans().p1
+                                              : nullptr);
+        }
+        (void)c->wbuf.detach();
+        (void)c->rbuf.detach();
+        c->send_frame_remain = 0;
+        // fd intentionally left open and never closed; connection kept alive
+        // forever by the leaked tx_quarantined_ vector below.
+    }
+    (void)tx_slots_.release();
+    (void)rx_slots_.release();
+    (void)unsub_ring_.release();
+    (void)tx_quarantined_.release();
+}
+
+struct sub_reactor::precheck_probe_buffers {
+    char seg1[4] = {'t', 'c', 'p', '-'};
+    char seg2[5] = {'p', 'i', 'n', 'g', '!'};
+    struct iovec iov[2]{};
+    struct msghdr mh{};
+    uint8_t recv_rbuf[16]{};
+    uint8_t quiet_buf[8]{};
+    uint8_t race_rbuf[8]{};
+    uint8_t eof_buf[8]{};
+
+    precheck_probe_buffers() noexcept {
+        iov[0].iov_base = seg1;
+        iov[0].iov_len = sizeof(seg1);
+        iov[1].iov_base = seg2;
+        iov[1].iov_len = sizeof(seg2);
+        mh.msg_iov = iov;
+        mh.msg_iovlen = 2;
+    }
+};
+
+inline bool sub_reactor::run_ring_precheck_and_barrier() noexcept {
+    detail::ring_precheck_result res;
+    try {
+        run_ring_precheck(res);
+    } catch (...) {
+        res.ok = false;
+        res.unprovable = true;
+        try {
+            res.stage = "precheck_timeout";
+        } catch (...) {
+        }
+        res.raw_errno = ETIMEDOUT;
+        ring_quarantined_ = true;
+        (void)precheck_probes_.release();
+    }
+    server_->report_ring_precheck(idx_, std::move(res));
+    int decision = 0;
+    {
+        std::unique_lock<std::mutex> lk(server_->ring_barrier_mutex_);
+        server_->ring_barrier_cv_.wait(lk, [this]() {
+            return server_->ring_barrier_decision_ != 0 ||
+                   !running_.load(std::memory_order_acquire);
+        });
+        decision = server_->ring_barrier_decision_;
+    }
+    return decision == 1 &&
+           running_.load(std::memory_order_acquire) &&
+           server_->life_.load(std::memory_order_acquire) ==
+               multi_reactor_server::life::running;
+}
+
+inline bool sub_reactor::ensure_precheck_probes(
+        detail::ring_precheck_result& out) noexcept {
+    precheck_probes_.reset(new (std::nothrow) precheck_probe_buffers());
+    if (precheck_probes_) return true;
+    try {
+        out.stage = "queue_init";
+    } catch (...) {
+    }
+    out.raw_errno = ENOMEM;
+    return false;
+}
+
+inline void sub_reactor::run_ring_precheck(
+        detail::ring_precheck_result& out) noexcept {
+    out.ok = false;
+    out.unprovable = false;
+    out.features = 0;
+    out.sq_entries = 0;
+    out.cq_entries = 0;
+    try {
+        out.stage = "none";
+        out.raw_errno = 0;
+    } catch (...) {
+    }
+
+    const int timeout_ms = server_->cfg_.io_uring_precheck_timeout_ms;
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(timeout_ms);
+
+    static constexpr uint64_t k_ud_send = 0x50520001ULL;
+    static constexpr uint64_t k_ud_recv = 0x50520002ULL;
+    static constexpr uint64_t k_ud_eof  = 0x50520003ULL;
+    static constexpr uint64_t k_ud_ta   = 0x50520004ULL;
+    static constexpr uint64_t k_ud_ca   = 0x50530004ULL;
+    static constexpr uint64_t k_ud_tb   = 0x50520005ULL;
+    static constexpr uint64_t k_ud_cb   = 0x50530005ULL;
+    static constexpr uint64_t k_ud_cln  = 0x5053FFFFULL;
+
+    int lfd = -1;
+    int cfd = -1;
+    int afd = -1;
+    bool cq_notify_seen = false;
+    bool t_out = false;
+    uint64_t t_ud = 0;
+    bool c_out = false;
+    uint64_t c_ud = 0;
+
+    const char* fail_stage = "none";
+    const char* current_stage = "queue_init";
+    int fail_errno = 0;
+    auto fail = [&](const char* st, int err) {
+        fail_stage = st;
+        current_stage = st;
+        fail_errno = err != 0 ? err : EIO;
+    };
+    auto close_probe_fds = [&]() {
+        if (afd >= 0) {
+            ::close(afd);
+            afd = -1;
+        }
+        if (cfd >= 0) {
+            ::close(cfd);
+            cfd = -1;
+        }
+        if (lfd >= 0) {
+            ::close(lfd);
+            lfd = -1;
+        }
+    };
+
+    auto submit_one = [&](bool& did_submit,
+                          std::chrono::steady_clock::time_point until)
+        -> int {
+        unsigned total = 0;
+        while (total < 1) {
+            unsigned n = 0;
+            const int rc = ring_policy::submit(ring_handle_, &n);
+            if (rc != 0) return rc < 0 ? -rc : rc;
+            if (n > 0) {
+                did_submit = true;
+                total += n;
+            }
+            if (total >= 1) return 0;
+            if (std::chrono::steady_clock::now() >= until) return ETIMEDOUT;
+            std::this_thread::yield();
+        }
+        return 0;
+    };
+
+    // Bounded completion pump: reaps CQEs in batches, drives epoll in short
+    // slices so REACTOR_CQ_TAG observation + eventfd drain happen, and never
+    // blocks in unbounded io_uring_wait_cqe. handle_cqe returns 0 or +errno.
+    // Do NOT pre-drain cq_efd_ after reap: the eventfd count is what makes
+    // io_.wait report REACTOR_CQ_TAG; drain only when io_.wait delivers it.
+    auto run_pump = [&](auto&& handle_cqe, auto&& done,
+                        std::chrono::steady_clock::time_point until) -> int {
+        std::array<io_event, 64> ev{};
+        ring_cqe batch[64];
+        for (;;) {
+            if (done()) return 0;
+            const unsigned nr = ring_policy::reap(ring_handle_, batch, 64);
+            for (unsigned i = 0; i < nr; ++i) {
+                const int hrc = handle_cqe(batch[i].user_data, batch[i].res);
+                if (hrc != 0) return hrc;
+            }
+            if (done()) return 0;
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= until) return ETIMEDOUT;
+            const int64_t rem = std::chrono::duration_cast<
+                std::chrono::milliseconds>(until - now).count();
+            int slice = static_cast<int>(rem < 1 ? 1 : (rem > 20 ? 20 : rem));
+            if (nr > 0) slice = nr >= 64 ? 0 : (slice > 1 ? 1 : slice);
+            const int n = io_.wait(ev.data(), static_cast<int>(ev.size()),
+                                   slice);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                return errno != 0 ? errno : EIO;
+            }
+            for (int i = 0; i < n; ++i) {
+                if (ev[i].tag == REACTOR_CQ_TAG) {
+                    cq_notify_seen = true;
+                    drain_cq_eventfd();
+                } else if (ev[i].tag == REACTOR_WAKE_TAG) {
+                    drain_wakeup();
+                }
+            }
+        }
+    };
+
+    auto peer_write = [&](const uint8_t* data, size_t len) -> int {
+        size_t off = 0;
+        while (off < len) {
+            const ssize_t k = ::send(cfd, data + off, len - off,
+                                     MSG_NOSIGNAL | MSG_DONTWAIT);
+            if (k > 0) {
+                off += static_cast<size_t>(k);
+                continue;
+            }
+            if (k < 0 && errno == EINTR) continue;
+            if (k < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                const auto now = std::chrono::steady_clock::now();
+                if (now >= deadline) return ETIMEDOUT;
+                const int64_t rem = std::chrono::duration_cast<
+                    std::chrono::milliseconds>(deadline - now).count();
+                struct pollfd pfd{};
+                pfd.fd = cfd;
+                pfd.events = POLLOUT;
+                const int pr = ::poll(&pfd, 1, rem > 20 ? 20 : 1);
+                if (pr < 0 && errno == EINTR) continue;
+                if (pr < 0) return errno != 0 ? errno : EIO;
+                continue;
+            }
+            return errno != 0 ? errno : EIO;
+        }
+        return 0;
+    };
+
+    // Heap-allocate probe buffers: on unprovable retirement this function
+    // returns while CQEs may never arrive, so nothing on its stack may be
+    // referenced by the quarantined ring (D01).
+    if (!ensure_precheck_probes(out)) return;
+
+    bool steps_ok = false;
+    try {
+        steps_ok = [&]() -> bool {
+            // 1. queue_init
+            current_stage = "queue_init";
+            int rfd = -1;
+            unsigned sq = 0, cq = 0, feat = 0;
+            const int orc = ring_policy::open_ring(
+                server_->cfg_.io_uring_entries, 0, &ring_handle_, &rfd,
+                &sq, &cq, &feat);
+            if (orc != 0 || !ring_handle_) {
+                ring_handle_ = nullptr;
+                fail("queue_init", orc != 0 ? (orc < 0 ? -orc : orc)
+                                             : EIO);
+                return false;
+            }
+            ring_fd_ = rfd;
+            server_->note_ring_opened(sq, cq, feat);
+            out.sq_entries = sq;
+            out.cq_entries = cq;
+            out.features = feat;
+            const unsigned want_entries = server_->cfg_.io_uring_entries;
+            if (sq < want_entries || cq < want_entries) {
+                fail("queue_init", EINVAL);
+                return false;
+            }
+
+            // 2. opcode_probe
+            current_stage = "opcode_probe";
+            bool has_send = false, has_recv = false, has_cancel = false;
+            const int prc = ring_policy::probe_opcodes(
+                ring_handle_, &has_send, &has_recv, &has_cancel);
+            if (prc != 0 || !has_send || !has_recv || !has_cancel) {
+                const int pe = prc != 0 ? (prc < 0 ? -prc : prc)
+                                        : EOPNOTSUPP;
+                fail("opcode_probe", pe);
+                return false;
+            }
+
+            // 3. eventfd_create
+            current_stage = "eventfd_create";
+            errno = 0;
+            cq_efd_ = ring_policy::create_eventfd();
+            if (cq_efd_ < 0) {
+                fail("eventfd_create", errno != 0 ? errno : EIO);
+                return false;
+            }
+            server_->note_cq_eventfd_opened();
+
+            // 4. register_eventfd
+            current_stage = "register_eventfd";
+            const int rrc = ring_policy::register_cq_eventfd(ring_handle_,
+                                                             cq_efd_);
+            if (rrc != 0) {
+                fail("register_eventfd", rrc < 0 ? -rrc : rrc);
+                return false;
+            }
+            ring_registered_efd_ = true;
+
+            // 5. epoll_add_cq
+            current_stage = "epoll_add_cq";
+            errno = 0;
+            if (io_.add(cq_efd_, io_read, REACTOR_CQ_TAG) != 0) {
+                fail("epoll_add_cq", errno != 0 ? errno : EIO);
+                return false;
+            }
+            cq_added_to_epoll_ = true;
+
+            // 6. precheck_socket / precheck_connect: private loopback pair
+            current_stage = "precheck_socket";
+            lfd = ::socket(AF_INET,
+                           SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+            if (lfd < 0) {
+                fail("precheck_socket", errno != 0 ? errno : EIO);
+                return false;
+            }
+            struct sockaddr_in sin{};
+            sin.sin_family = AF_INET;
+            sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            sin.sin_port = htons(0);
+            if (::bind(lfd, reinterpret_cast<struct sockaddr*>(&sin),
+                       sizeof(sin)) != 0 ||
+                ::listen(lfd, 1) != 0) {
+                fail("precheck_socket", errno != 0 ? errno : EIO);
+                return false;
+            }
+            socklen_t slen = sizeof(sin);
+            if (::getsockname(lfd, reinterpret_cast<struct sockaddr*>(&sin),
+                              &slen) != 0) {
+                fail("precheck_socket", errno != 0 ? errno : EIO);
+                return false;
+            }
+            current_stage = "precheck_connect";
+            cfd = ::socket(AF_INET,
+                           SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+            if (cfd < 0) {
+                fail("precheck_socket", errno != 0 ? errno : EIO);
+                return false;
+            }
+            int crc = ::connect(cfd, reinterpret_cast<struct sockaddr*>(&sin),
+                                sizeof(sin));
+            if (crc != 0 && errno != EINPROGRESS && errno != EINTR) {
+                fail("precheck_connect", errno != 0 ? errno : EIO);
+                return false;
+            }
+            while (true) {
+                int soerr = 0;
+                socklen_t olen = sizeof(soerr);
+                if (::getsockopt(cfd, SOL_SOCKET, SO_ERROR, &soerr, &olen) ==
+                        0 && soerr == 0) {
+                    struct pollfd pfd{};
+                    pfd.fd = cfd;
+                    pfd.events = POLLOUT;
+                    int pr = ::poll(&pfd, 1, 0);
+                    if (pr > 0) break;
+                }
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    fail("precheck_timeout", ETIMEDOUT);
+                    return false;
+                }
+                struct pollfd pfd{};
+                pfd.fd = cfd;
+                pfd.events = POLLOUT;
+                const int pr = ::poll(&pfd, 1, 5);
+                if (pr < 0 && errno != EINTR) {
+                    fail("precheck_connect", errno != 0 ? errno : EIO);
+                    return false;
+                }
+            }
+            while (afd < 0) {
+                afd = ::accept4(lfd, nullptr, nullptr,
+                                SOCK_NONBLOCK | SOCK_CLOEXEC);
+                if (afd >= 0) break;
+                if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                    fail("precheck_connect", errno != 0 ? errno : EIO);
+                    return false;
+                }
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    fail("precheck_timeout", ETIMEDOUT);
+                    return false;
+                }
+                struct pollfd pfd{};
+                pfd.fd = lfd;
+                pfd.events = POLLIN;
+                (void)::poll(&pfd, 1, 5);
+            }
+
+            // 7. precheck_sendmsg: two-segment 4B + 5B = 9B
+            current_stage = "precheck_sendmsg";
+            {
+                struct msghdr& mh = precheck_probes_->mh;
+                void* sqe = ring_policy::get_sqe(ring_handle_);
+                if (!sqe) {
+                    fail("precheck_sendmsg", EIO);
+                    return false;
+                }
+                ring_policy::prep_sendmsg(sqe, afd, &mh, MSG_NOSIGNAL,
+                                          k_ud_send);
+                t_ud = k_ud_send;
+                bool did_sub = false;
+                const int src = submit_one(did_sub, deadline);
+                if (did_sub) t_out = true;
+                if (src != 0) {
+                    fail(src == ETIMEDOUT ? "precheck_timeout"
+                                          : "precheck_sendmsg", src);
+                    return false;
+                }
+                bool got = false;
+                int sres = 0;
+                const int wrc = run_pump(
+                    [&](uint64_t ud, int res) -> int {
+                        if (ud != k_ud_send) return 0;
+                        if (got) return EPROTO;
+                        got = true;
+                        sres = res;
+                        t_out = false;
+                        return 0;
+                    }, [&]() { return got; }, deadline);
+                if (wrc != 0) {
+                    fail(wrc == ETIMEDOUT ? "precheck_timeout"
+                                          : "precheck_sendmsg", wrc);
+                    return false;
+                }
+                if (sres != 9) {
+                    fail("precheck_sendmsg", sres < 0 ? -sres : EIO);
+                    return false;
+                }
+            }
+
+            // 8. precheck_recv: peer pre-seeds 9B, expect res == 9 + match
+            current_stage = "precheck_recv";
+            {
+                uint8_t msg9[9] = {'h', 'y', 'b', 'r', 'i', 'd', '-', '0', '1'};
+                uint8_t (&rbuf)[16] = precheck_probes_->recv_rbuf;
+                const int perr = peer_write(msg9, sizeof(msg9));
+                if (perr != 0) {
+                    fail(perr == ETIMEDOUT ? "precheck_timeout"
+                                           : "precheck_recv", perr);
+                    return false;
+                }
+                void* sqe = ring_policy::get_sqe(ring_handle_);
+                if (!sqe) {
+                    fail("precheck_recv", EIO);
+                    return false;
+                }
+                ring_policy::prep_recv(sqe, afd, rbuf, 9, k_ud_recv);
+                t_ud = k_ud_recv;
+                bool did_sub = false;
+                const int src = submit_one(did_sub, deadline);
+                if (did_sub) t_out = true;
+                if (src != 0) {
+                    fail(src == ETIMEDOUT ? "precheck_timeout"
+                                          : "precheck_recv", src);
+                    return false;
+                }
+                bool got = false;
+                int rres = 0;
+                const int wrc = run_pump(
+                    [&](uint64_t ud, int res) -> int {
+                        if (ud != k_ud_recv) return 0;
+                        if (got) return EPROTO;
+                        got = true;
+                        rres = res;
+                        t_out = false;
+                        return 0;
+                    }, [&]() { return got; }, deadline);
+                if (wrc != 0) {
+                    fail(wrc == ETIMEDOUT ? "precheck_timeout"
+                                          : "precheck_recv", wrc);
+                    return false;
+                }
+                if (rres != 9 ||
+                    std::memcmp(rbuf, msg9, sizeof(msg9)) != 0) {
+                    fail("precheck_recv", rres < 0 ? -rres : EIO);
+                    return false;
+                }
+            }
+
+            // precheck_cancel (run before precheck_eof so peer write side is
+            // still open for quiet/race reads; all tokens below are exact
+            // contract stage names). Stage 10a: quiet recv + cancel pair.
+            current_stage = "precheck_cancel";
+            {
+                uint8_t (&qbuf)[8] = precheck_probes_->quiet_buf;
+                void* sqe = ring_policy::get_sqe(ring_handle_);
+                if (!sqe) {
+                    fail("precheck_cancel", EIO);
+                    return false;
+                }
+                ring_policy::prep_recv(sqe, afd, qbuf, sizeof(qbuf), k_ud_ta);
+                t_ud = k_ud_ta;
+                bool sub_t = false;
+                const int src = submit_one(sub_t, deadline);
+                if (sub_t) t_out = true;
+                if (src != 0) {
+                    fail(src == ETIMEDOUT ? "precheck_timeout"
+                                          : "precheck_cancel", src);
+                    return false;
+                }
+                void* csqe = ring_policy::get_sqe(ring_handle_);
+                if (!csqe) {
+                    fail("precheck_cancel", EIO);
+                    return false;
+                }
+                ring_policy::prep_cancel(csqe, k_ud_ta, k_ud_ca);
+                c_ud = k_ud_ca;
+                bool sub_c = false;
+                const int crc2 = submit_one(sub_c, deadline);
+                if (sub_c) c_out = true;
+                if (crc2 != 0) {
+                    fail(crc2 == ETIMEDOUT ? "precheck_timeout"
+                                           : "precheck_cancel", crc2);
+                    return false;
+                }
+                bool got_t = false, got_c = false;
+                int tres = 0, cres = 0;
+                const int wrc = run_pump(
+                    [&](uint64_t ud, int res) -> int {
+                        if (ud == k_ud_ta) {
+                            if (got_t) return EPROTO;
+                            got_t = true;
+                            tres = res;
+                            t_out = false;
+                            return 0;
+                        }
+                        if (ud == k_ud_ca) {
+                            if (got_c) return EPROTO;
+                            got_c = true;
+                            cres = res;
+                            c_out = false;
+                            return 0;
+                        }
+                        return EPROTO;  // unknown token in cancel window
+                    }, [&]() { return got_t && got_c; }, deadline);
+                if (wrc != 0) {
+                    fail(wrc == ETIMEDOUT ? "precheck_timeout"
+                                          : "precheck_cancel", wrc);
+                    return false;
+                }
+                // Bounded extra reap: catch a duplicate emitted separately.
+                ring_cqe extra[64];
+                for (int pass = 0; pass < 4; ++pass) {
+                    const unsigned en =
+                        ring_policy::reap(ring_handle_, extra, 64);
+                    if (en == 0) break;
+                    for (unsigned e = 0; e < en; ++e) {
+                        (void)extra[e];
+                        fail("precheck_cancel", EPROTO);
+                        return false;
+                    }
+                }
+                const bool c_ok = (cres == 0 || cres == -ENOENT ||
+                                   cres == -EALREADY);
+                if (tres != -ECANCELED || !c_ok) {
+                    fail("precheck_cancel", EPROTO);
+                    return false;
+                }
+            }
+
+            // Stage 10b: race between 8-byte peer write and cancel.
+            {
+                uint8_t (&rbuf)[8] = precheck_probes_->race_rbuf;
+                const uint8_t wbuf[8] = {'r', 'a', 'c', 'e',
+                                         '0', '0', '0', '1'};
+                void* sqe = ring_policy::get_sqe(ring_handle_);
+                if (!sqe) {
+                    fail("precheck_cancel", EIO);
+                    return false;
+                }
+                ring_policy::prep_recv(sqe, afd, rbuf, sizeof(rbuf), k_ud_tb);
+                t_ud = k_ud_tb;
+                bool sub_t = false;
+                const int src = submit_one(sub_t, deadline);
+                if (sub_t) t_out = true;
+                if (src != 0) {
+                    fail(src == ETIMEDOUT ? "precheck_timeout"
+                                          : "precheck_cancel", src);
+                    return false;
+                }
+                const int perr = peer_write(wbuf, sizeof(wbuf));
+                if (perr != 0) {
+                    fail(perr == ETIMEDOUT ? "precheck_timeout"
+                                           : "precheck_cancel", perr);
+                    return false;
+                }
+                void* csqe = ring_policy::get_sqe(ring_handle_);
+                if (!csqe) {
+                    fail("precheck_cancel", EIO);
+                    return false;
+                }
+                ring_policy::prep_cancel(csqe, k_ud_tb, k_ud_cb);
+                c_ud = k_ud_cb;
+                bool sub_c = false;
+                const int crc2 = submit_one(sub_c, deadline);
+                if (sub_c) c_out = true;
+                if (crc2 != 0) {
+                    fail(crc2 == ETIMEDOUT ? "precheck_timeout"
+                                           : "precheck_cancel", crc2);
+                    return false;
+                }
+                bool got_t = false, got_c = false;
+                int tres = 0, cres = 0;
+                const int wrc = run_pump(
+                    [&](uint64_t ud, int res) -> int {
+                        if (ud == k_ud_tb) {
+                            if (got_t) return EPROTO;
+                            got_t = true;
+                            tres = res;
+                            t_out = false;
+                            return 0;
+                        }
+                        if (ud == k_ud_cb) {
+                            if (got_c) return EPROTO;
+                            got_c = true;
+                            cres = res;
+                            c_out = false;
+                            return 0;
+                        }
+                        return EPROTO;
+                    }, [&]() { return got_t && got_c; }, deadline);
+                if (wrc != 0) {
+                    fail(wrc == ETIMEDOUT ? "precheck_timeout"
+                                          : "precheck_cancel", wrc);
+                    return false;
+                }
+                ring_cqe extra[64];
+                for (int pass = 0; pass < 4; ++pass) {
+                    const unsigned en =
+                        ring_policy::reap(ring_handle_, extra, 64);
+                    if (en == 0) break;
+                    for (unsigned e = 0; e < en; ++e) {
+                        (void)extra[e];
+                        fail("precheck_cancel", EPROTO);
+                        return false;
+                    }
+                }
+                const bool combo_a = (tres == -ECANCELED &&
+                                      (cres == 0 || cres == -EALREADY));
+                const bool combo_b = (tres == 8 &&
+                                      (cres == -ENOENT || cres == -EALREADY ||
+                                       cres == 0));
+                if (!combo_a && !combo_b) {
+                    fail("precheck_cancel", EPROTO);
+                    return false;
+                }
+                // If cancel won while 8B were already queued on afd, drain
+                // the unread bytes synchronously before the EOF probe so
+                // EOF observes res == 0 rather than leftover bytes.
+                for (;;) {
+                    uint8_t tmp[32];
+                    const ssize_t k = ::recv(afd, tmp, sizeof(tmp),
+                                             MSG_DONTWAIT);
+                    if (k > 0) continue;
+                    if (k < 0 && errno == EINTR) continue;
+                    break;
+                }
+            }
+
+            // Stage 9 precheck_eof: peer shutdown(SHUT_WR) -> recv res == 0.
+            current_stage = "precheck_eof";
+            if (::shutdown(cfd, SHUT_WR) != 0) {
+                fail("precheck_eof", errno != 0 ? errno : EIO);
+                return false;
+            }
+            {
+                uint8_t (&ebuf)[8] = precheck_probes_->eof_buf;
+                void* sqe = ring_policy::get_sqe(ring_handle_);
+                if (!sqe) {
+                    fail("precheck_eof", EIO);
+                    return false;
+                }
+                ring_policy::prep_recv(sqe, afd, ebuf, sizeof(ebuf),
+                                       k_ud_eof);
+                t_ud = k_ud_eof;
+                bool did_sub = false;
+                const int src = submit_one(did_sub, deadline);
+                if (did_sub) t_out = true;
+                if (src != 0) {
+                    fail(src == ETIMEDOUT ? "precheck_timeout"
+                                          : "precheck_eof", src);
+                    return false;
+                }
+                bool got = false;
+                int eres = -1;
+                const int wrc = run_pump(
+                    [&](uint64_t ud, int res) -> int {
+                        if (ud != k_ud_eof) return 0;
+                        if (got) return EPROTO;
+                        got = true;
+                        eres = res;
+                        t_out = false;
+                        return 0;
+                    }, [&]() { return got; }, deadline);
+                if (wrc != 0) {
+                    fail(wrc == ETIMEDOUT ? "precheck_timeout"
+                                          : "precheck_eof", wrc);
+                    return false;
+                }
+                if (eres != 0) {
+                    fail("precheck_eof", eres < 0 ? -eres : EIO);
+                    return false;
+                }
+            }
+
+            // 11. precheck_notify: at least one REACTOR_CQ_TAG event observed
+            // and cq_efd_ drained by end of steps 7-10 (or within deadline).
+            current_stage = "precheck_notify";
+            if (!cq_notify_seen) {
+                std::array<io_event, 64> ev{};
+                while (!cq_notify_seen) {
+                    const auto now = std::chrono::steady_clock::now();
+                    if (now >= deadline) {
+                        fail("precheck_notify", ETIMEDOUT);
+                        return false;
+                    }
+                    const int64_t rem = std::chrono::duration_cast<
+                        std::chrono::milliseconds>(deadline - now).count();
+                    const int slice =
+                        static_cast<int>(rem < 1 ? 1 : (rem > 20 ? 20 : rem));
+                    const int n = io_.wait(ev.data(),
+                                           static_cast<int>(ev.size()),
+                                           slice);
+                    if (n < 0 && errno != EINTR) {
+                        fail("precheck_notify", errno != 0 ? errno : EIO);
+                        return false;
+                    }
+                    for (int i = 0; i < n; ++i) {
+                        if (ev[i].tag == REACTOR_CQ_TAG) {
+                            cq_notify_seen = true;
+                            drain_cq_eventfd();
+                        } else if (ev[i].tag == REACTOR_WAKE_TAG) {
+                            drain_wakeup();
+                        }
+                    }
+                }
+            }
+            return true;
+        }();
+    } catch (...) {
+        fail(current_stage, ENOMEM);
+        steps_ok = false;
+    }
+
+    if (steps_ok) {
+        // 12. Exit cleanliness: drain any residual CQE, drain eventfd to
+        // EAGAIN, and close probe sockets AFTER all their CQEs were reaped.
+        ring_cqe extra[16];
+        for (int i = 0; i < 16; ++i) {
+            if (ring_policy::reap(ring_handle_, extra, 16) == 0) break;
+        }
+        drain_cq_eventfd();
+        close_probe_fds();
+        precheck_probes_.reset();
+        out.ok = true;
+        try {
+            out.stage = "none";
+        } catch (...) {
+        }
+        out.raw_errno = 0;
+        return;
+    }
+
+    // 5.3 failure cleanup on the owner thread.
+    out.ok = false;
+    try {
+        out.stage = fail_stage;
+    } catch (...) {
+    }
+    out.raw_errno = fail_errno != 0 ? fail_errno : EIO;
+
+    if (!ring_handle_) {
+        close_probe_fds();
+        teardown_ring();
+        return;
+    }
+
+    struct expect_slot {
+        uint64_t ud;
+        bool done;
+    };
+    expect_slot slots[3] = {{0, false}, {0, false}, {0, false}};
+    int nslots = 0;
+    bool cancel_target = false;
+    if (t_out) {
+        slots[nslots].ud = t_ud;
+        slots[nslots].done = false;
+        ++nslots;
+        cancel_target = true;
+    }
+    if (c_out) {
+        slots[nslots].ud = c_ud;
+        slots[nslots].done = false;
+        ++nslots;
+    }
+    if (cancel_target) {
+        void* csqe = ring_policy::get_sqe(ring_handle_);
+        if (csqe) {
+            ring_policy::prep_cancel(csqe, t_ud, k_ud_cln);
+            bool sub_ok = false;
+            unsigned total = 0;
+            const auto sub_until = std::chrono::steady_clock::now() +
+                                   std::chrono::milliseconds(50);
+            while (total == 0 &&
+                   std::chrono::steady_clock::now() < sub_until) {
+                unsigned n = 0;
+                const int rc = ring_policy::submit(ring_handle_, &n);
+                if (rc != 0) break;
+                if (n > 0) {
+                    total += n;
+                    sub_ok = true;
+                } else {
+                    std::this_thread::yield();
+                }
+            }
+            if (sub_ok && nslots < 3) {
+                slots[nslots].ud = k_ud_cln;
+                slots[nslots].done = false;
+                ++nslots;
+            }
+        }
+    }
+
+    const int64_t grace_ms = std::min<int64_t>(300, timeout_ms);
+    const auto grace_until = std::chrono::steady_clock::now() +
+                             std::chrono::milliseconds(grace_ms);
+    auto all_done = [&]() {
+        for (int i = 0; i < nslots; ++i)
+            if (!slots[i].done) return false;
+        return true;
+    };
+    std::array<io_event, 64> ev{};
+    ring_cqe batch[64];
+    while (!all_done() && std::chrono::steady_clock::now() < grace_until) {
+        const unsigned nr = ring_policy::reap(ring_handle_, batch, 64);
+        for (unsigned i = 0; i < nr; ++i) {
+            for (int s = 0; s < nslots; ++s) {
+                if (slots[s].ud == batch[i].user_data) slots[s].done = true;
+            }
+        }
+        drain_cq_eventfd();
+        if (all_done()) break;
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= grace_until) break;
+        const int64_t rem = std::chrono::duration_cast<
+            std::chrono::milliseconds>(grace_until - now).count();
+        const int slice = static_cast<int>(rem < 1 ? 1 : (rem > 20 ? 20 : rem));
+        const int n = io_.wait(ev.data(), static_cast<int>(ev.size()), slice);
+        if (n < 0 && errno != EINTR) break;
+        for (int i = 0; i < n; ++i) {
+            if (ev[i].tag == REACTOR_CQ_TAG) drain_cq_eventfd();
+            else if (ev[i].tag == REACTOR_WAKE_TAG) drain_wakeup();
+        }
+    }
+
+    if (all_done()) {
+        // CQ drained above and again here before queue_exit.
+        for (int i = 0; i < 16; ++i) {
+            if (ring_policy::reap(ring_handle_, batch, 64) == 0) break;
+        }
+        drain_cq_eventfd();
+        close_probe_fds();
+        precheck_probes_.reset();
+        teardown_ring();
+        return;
+    }
+
+    // UNPROVABLE RETIREMENT RULE (design.md C4): a submitted operation's
+    // CQE never arrived within the grace budget, so the kernel or mock may
+    // still write into probe memory or hold probe fds. Do NOT close probe
+    // sockets, do NOT close the CQ eventfd, do NOT queue_exit the ring, and
+    // never fall back to E. Ring, sockets and probe buffers stay allocated
+    // until process exit (probe ownership intentionally released from the
+    // unique_ptr below so rollback sub_reactor destruction cannot free them),
+    // are marked quarantined so teardown_ring/stop() never touch them, and
+    // are never reused or restarted on this sub_reactor.
+    ring_quarantined_ = true;
+    (void)precheck_probes_.release();
+    out.unprovable = true;
+    try {
+        out.stage = "precheck_timeout";
+    } catch (...) {
+    }
+    out.raw_errno = ETIMEDOUT;
 }
 
 // Runs the queued cross-thread tasks and delivers the close notifications they
@@ -5318,6 +8152,7 @@ inline void sub_reactor::handle_task(new_conn_task& t) noexcept {
         }
         c->fd = t.fd.release();
         c->registered_events = io_read;   // what the ADD above registered
+        c->epoll_detached = false;
         if (server_->cfg_.socket_send_buffer_bytes > 0) {
             const size_t asked = server_->cfg_.socket_send_buffer_bytes;
             int sndbuf = asked > static_cast<size_t>(INT_MAX)
@@ -5416,7 +8251,7 @@ inline void sub_reactor::handle_task(send_task& task) noexcept {
     // only marks the connection when it runs, and it runs after this one in the
     // same batch. Anything arriving after that point is refused here
     // -- the FIN is already reserved for what we owe the peer.
-    if (c->sm.refuses_sends()) {
+    if (c->sm.refuses_sends() || c->tx_retiring) {
         c->pending_bytes.fetch_sub(f.size(), std::memory_order_relaxed);
         // One refusal, two questions, two counters: how many replies never went
         // out (queue_drops) and how much data the peer never received
@@ -5470,7 +8305,9 @@ inline void sub_reactor::handle_task(send_task& task) noexcept {
     // disarm_write, stranding frames already sitting in wbuf. frames_sent is
     // not counted here either: a frame is counted as it leaves wbuf for the
     // kernel (see drain_wbuf_to_socket), the same point as bytes_sent.
-    arm_write(c);
+    // T mode: submit first business TX lease in this same window (S04).
+    if (t_tx_mode_) (void)t_drive_tx(c);
+    else arm_write(c);
 }
 
 // The owner-thread half of send_to(). A message handler already runs on the
@@ -5486,7 +8323,7 @@ inline bool sub_reactor::try_send_local(multi_reactor_server* expected,
     if (it == conns_.end()) return false;   // another reactor owns it
 
     connection* c = it->second.get();
-    if (c->sm.refuses_sends()) {
+    if (c->sm.refuses_sends() || c->tx_retiring) {
         *out = send_result::closed;
         return true;
     }
@@ -5536,7 +8373,9 @@ inline bool sub_reactor::try_send_local(multi_reactor_server* expected,
     }
     // frames_sent is counted as the frame leaves wbuf for the kernel, the same
     // point as the queued path and bytes_sent.
-    arm_write(c);
+    // T mode: submit promptly from the handler's own service window (S04).
+    if (t_tx_mode_) (void)t_drive_tx(c);
+    else arm_write(c);
     *out = send_result::ok;
     return true;
 }
@@ -5564,7 +8403,7 @@ inline void sub_reactor::handle_task(close_task& task) noexcept {
         std::shared_ptr<connection> c = it->second;
         // A close already parked or completed owns the drain/FIN sequence;
         // another close_task must not restart it or send FIN early.
-        if (c->sm.closing() || c->sm.closed()) return;
+        if (c->sm.closing() || c->sm.closed() || c->tx_retiring) return;
         // Default (graceful): this is an application-level "we are done", so
         // the reply queued just before it must still reach the peer -- and so
         // must answers to requests the peer already sent but this reactor has
@@ -5613,13 +8452,63 @@ inline void sub_reactor::handle_task(park_close_task& task) noexcept {
 // undone: arm_write used to set io_read unconditionally, and resume_read on a
 // peer-FIN'd parked socket would restore the busy-poll the park is there to
 // avoid. fail_reason names the caller for the epoll_ctl_errors close.
-inline void sub_reactor::apply_interest(connection* c,
-                                        const char* fail_reason) noexcept {
-    if (c->fd < 0) return;
-    // The kernel already holds exactly this set: nothing to tell it. This is
-    // what makes arm-then-disarm inside one service window free, and what stops
-    // a resume or a redundant arm from costing a syscall.
-    const uint32_t want = c->sm.interest();
+inline uint32_t sub_reactor::compute_interest_mask(
+        connection* c) const noexcept {
+    // Retiring T/H connections withdraw all epoll interest by detaching fd.
+    // EPOLL_CTL_MOD with events=0 is NOT enough on Linux: EPOLLHUP is still
+    // reported regardless of mask and epoll_wait busy-spins (design.md §4).
+    uint32_t want = (t_tx_mode_ && c->tx_retiring)
+                        ? 0u : c->sm.interest();
+    // H: mask LT io_read while an async RX is in flight, deferred, or a
+    // read continuation is pending; slot release/CQ re-arms cold LT (S08/I7).
+    if (h_rx_mode_ && !c->tx_retiring &&
+        (c->rx_slot_index >= 0 || c->rx_deferred || c->read_pending)) {
+        want &= ~io_read;
+    }
+    // HUP observed while an RX slot is in flight: keep fd detached until the
+    // RX CQE settles; CQ eventfd and wake fd stay registered in epoll.
+    if (h_rx_mode_ && c->epoll_hup_quiesced && c->rx_slot_index >= 0) {
+        want = 0;
+    }
+    return want;
+}
+
+inline void sub_reactor::detach_epoll(connection* c,
+                                      const char* fail_reason) noexcept {
+    if (c->epoll_detached) {
+        c->registered_events = 0;
+        return;
+    }
+    if (io_.del(c->fd) == 0 || errno == ENOENT) {
+        c->epoll_detached = true;
+        c->registered_events = 0;
+        return;
+    }
+    server_->stats_ref().epoll_ctl_errors.fetch_add(
+        1, std::memory_order_relaxed);
+    close_conn(c, fail_reason, false);
+}
+
+inline void sub_reactor::attach_or_mod_epoll(connection* c, uint32_t want,
+                                             const char* fail_reason) noexcept {
+    if (c->epoll_detached) {
+        // Currently detached: restore registration with ADD, not MOD.
+        if (io_.add(c->fd, want, c->id) == 0) {
+            c->epoll_detached = false;
+            c->registered_events = want;
+            return;
+        }
+        if (errno != EEXIST) {
+            server_->stats_ref().epoll_ctl_errors.fetch_add(
+                1, std::memory_order_relaxed);
+            close_conn(c, fail_reason, false);
+            return;
+        }
+        // Kernel still held a registration: reconcile mask via MOD below.
+        c->epoll_detached = false;
+        c->registered_events = 0;
+    }
+    // The kernel already holds exactly this set: nothing to tell it.
     if (want == c->registered_events) return;
     if (io_.mod(c->fd, want, c->id) == 0) {
         c->registered_events = want;
@@ -5636,6 +8525,14 @@ inline void sub_reactor::apply_interest(connection* c,
     server_->stats_ref().epoll_ctl_errors.fetch_add(
         1, std::memory_order_relaxed);
     close_conn(c, fail_reason, false);
+}
+
+inline void sub_reactor::apply_interest(connection* c,
+                                        const char* fail_reason) noexcept {
+    if (c->fd < 0) return;
+    const uint32_t want = compute_interest_mask(c);
+    if (want == 0) detach_epoll(c, fail_reason);
+    else attach_or_mod_epoll(c, want, fail_reason);
 }
 
 inline void sub_reactor::arm_write(connection* c) noexcept {
@@ -5703,6 +8600,11 @@ inline void sub_reactor::apply_resume(connection* c,
     // into a fresh one. Resetting the stamp would let a peer that alternates
     // between reading a little and stalling discard the time it already had.
     if (c->frame_started_at_ms != 0) c->frame_started_at_ms += r.paused_for_ms;
+    if (h_rx_mode_) {
+        c->rx_win_bytes_left = 65536;
+        c->rx_win_frames_left = 256;
+        if (!c->tx_retiring) schedule_read(c);
+    }
     apply_interest(c, "epoll resume registration failed");
     if (c->sm.closed() || c->sm.peer_closed()) return;
     // Frames already in rbuf are not going to produce another io_read: the
@@ -5718,7 +8620,72 @@ inline void sub_reactor::maybe_resume_read(connection* c) noexcept {
         resume_read(c);
 }
 
+// Shared TX settlement: the caller supplies the operation result (and, for a
+// negative result, the positive errno), never the syscall itself. E feeds its
+// synchronous sendmsg result here; an async executor feeds its completion.
+inline sub_reactor::tx_settle_action sub_reactor::settle_tx_result(
+    connection* c, ssize_t k, int err, size_t& budget) noexcept {
+    if (k < 0) {
+        if (err == EINTR) return tx_settle_action::retry;
+        if (err == EAGAIN || err == EWOULDBLOCK)
+            return tx_settle_action::stalled;
+        // EPIPE: this socket will never take another byte. Returning is not
+        // the same thing as EAGAIN above, and the callers are the ones that
+        // have to know the difference -- see handle_write and park_close.
+        if (err == EPIPE) {
+            server_->stats_ref().epipe_writes.fetch_add(
+                1, std::memory_order_relaxed);
+            return tx_settle_action::dead;
+        }
+        return tx_settle_action::error;
+    }
+    if (k == 0) return tx_settle_action::error;
+    const size_t n = static_cast<size_t>(k);
+    assert(n <= budget);
+    assert(n <= c->wbuf.readable());
+    // frame accounting runs before consume(): the readable region still
+    // holds the bytes that just left, so a frame starting inside this chunk
+    // still has its header there to read. A frame is counted when its last
+    // byte reaches the kernel -- the same boundary bytes_sent counts at,
+    // which is what keeps the two reconcilable. Counting on queueing
+    // instead meant an abort could drop frames the counter had already
+    // claimed, with nothing left to subtract them from.
+    {
+        size_t off  = 0;   // where the current frame starts, from the head
+        size_t left = n;
+        while (left > 0) {
+            if (c->send_frame_remain == 0) {
+                // Whole frames only ever enter wbuf, so a boundary inside
+                // the readable region always has a full header behind it.
+                uint8_t hdr[FRAME_HEADER_SIZE];
+                c->wbuf.peek_at(off, hdr, FRAME_HEADER_SIZE);
+                const uint32_t flen = (static_cast<uint32_t>(hdr[4]) << 24)
+                                    | (static_cast<uint32_t>(hdr[5]) << 16)
+                                    | (static_cast<uint32_t>(hdr[6]) <<  8)
+                                    |  static_cast<uint32_t>(hdr[7]);
+                c->send_frame_remain = FRAME_HEADER_SIZE + flen;
+            }
+            const size_t take = std::min(left, c->send_frame_remain);
+            c->send_frame_remain -= take;
+            left -= take;
+            off += take;
+            if (c->send_frame_remain == 0) ++frames_sent_local_;
+        }
+    }
+    c->wbuf.consume(n);
+    budget -= n;
+    c->pending_bytes.fetch_sub(n, std::memory_order_relaxed);
+    bytes_sent_local_ += static_cast<uint64_t>(n);
+    c->last_drain_progress_ms = now_ms();
+    // The peer is keeping up: reopen the read side once the backlog has
+    // fallen to the low mark.
+    maybe_resume_read(c);
+    return tx_settle_action::progressed;
+}
+
 inline drain_outcome sub_reactor::drain_wbuf_to_socket(connection* c) noexcept {
+    // T mode never uses synchronous sendmsg on a leased segment.
+    if (t_tx_mode_) return drain_outcome::stalled;
     size_t budget = server_->cfg_.write_budget_bytes;
     while (!c->wbuf.empty()) {
         if (!budget) return drain_outcome::stalled;
@@ -5735,61 +8702,127 @@ inline drain_outcome sub_reactor::drain_wbuf_to_socket(connection* c) noexcept {
         msg.msg_iov = spans;
         msg.msg_iovlen = spans[1].iov_len ? 2 : 1;
         ssize_t k = syscall_policy::sendmsg(c->fd, &msg, MSG_NOSIGNAL);
-        if (k < 0) {
-            if (errno == EINTR) continue;
-            if (errno == EAGAIN || errno == EWOULDBLOCK)
-                return drain_outcome::stalled;
-            // EPIPE: this socket will never take another byte. Returning is not
-            // the same thing as EAGAIN above, and the callers are the ones that
-            // have to know the difference -- see handle_write and park_close.
-            if (errno == EPIPE) {
-                server_->stats_ref().epipe_writes.fetch_add(
-                    1, std::memory_order_relaxed);
-                return drain_outcome::dead;
-            }
-            return drain_outcome::error;
+        const int err = k < 0 ? errno : 0;
+        switch (settle_tx_result(c, k, err, budget)) {
+            case tx_settle_action::retry:      continue;
+            case tx_settle_action::stalled:    return drain_outcome::stalled;
+            case tx_settle_action::dead:       return drain_outcome::dead;
+            case tx_settle_action::error:      return drain_outcome::error;
+            case tx_settle_action::progressed: break;
         }
-        if (k == 0) return drain_outcome::error;
-        // frame accounting runs before consume(): the readable region still
-        // holds the bytes that just left, so a frame starting inside this chunk
-        // still has its header there to read. A frame is counted when its last
-        // byte reaches the kernel -- the same boundary bytes_sent counts at,
-        // which is what keeps the two reconcilable. Counting on queueing
-        // instead meant an abort could drop frames the counter had already
-        // claimed, with nothing left to subtract them from.
-        {
-            size_t off  = 0;   // where the current frame starts, from the head
-            size_t left = static_cast<size_t>(k);
-            while (left > 0) {
-                if (c->send_frame_remain == 0) {
-                    // Whole frames only ever enter wbuf, so a boundary inside
-                    // the readable region always has a full header behind it.
-                    uint8_t hdr[FRAME_HEADER_SIZE];
-                    c->wbuf.peek_at(off, hdr, FRAME_HEADER_SIZE);
-                    const uint32_t flen = (static_cast<uint32_t>(hdr[4]) << 24)
-                                        | (static_cast<uint32_t>(hdr[5]) << 16)
-                                        | (static_cast<uint32_t>(hdr[6]) <<  8)
-                                        |  static_cast<uint32_t>(hdr[7]);
-                    c->send_frame_remain = FRAME_HEADER_SIZE + flen;
-                }
-                const size_t take = std::min(left, c->send_frame_remain);
-                c->send_frame_remain -= take;
-                left -= take;
-                off += take;
-                if (c->send_frame_remain == 0) ++frames_sent_local_;
-            }
-        }
-        c->wbuf.consume(static_cast<size_t>(k));
-        budget -= static_cast<size_t>(k);
-        c->pending_bytes.fetch_sub(
-            static_cast<size_t>(k), std::memory_order_relaxed);
-        bytes_sent_local_ += static_cast<uint64_t>(k);
-        c->last_drain_progress_ms = now_ms();
-        // The peer is keeping up: reopen the read side once the backlog has
-        // fallen to the low mark.
-        maybe_resume_read(c);
     }
     return drain_outcome::drained;
+}
+
+// Shared RX buffered-input settlement: parse complete frames and evaluate
+// every gate that stands between parsing and the next read. False ends the
+// caller's settlement loop; true means a read may be issued.
+inline bool sub_reactor::settle_rx_buffered(connection* c,
+                                            int& frames_left,
+                                            int& bytes_left) noexcept {
+    // Parse whatever is already a complete frame
+    parse_frames(c, frames_left);
+    if (c->sm.closed())
+        return false;
+    // parse_frames may have paused us at a frame boundary (or the PING
+    // reservation did). Either way, do not go on to recv().
+    if (c->sm.read_paused()) return false;
+    // The peer's FIN has already been read and finish_peer_closed() owns
+    // what happens next. recv() here can only report the same EOF again,
+    // and that second observation is not harmless: if it lands while the
+    // peer-owned round is still queued (behind the replies it
+    // exists to wait for), on_peer_fin() reads the round as spent and
+    // tears down over them. A close's drain round is exactly such a
+    // caller, so stop after parsing.
+    if (c->sm.peer_closed()) return false;
+    // No frame was buffered, but output is already over the high mark:
+    // stop before the syscall, which is what lets TCP push back. The
+    // close's own drain round is exempt for the same reason as
+    // parse_frames: the close budget bounds it (see conn_state::in_round).
+    // Cheap test first: almost every frame is below the mark, and the state
+    // predicate (two generated accessors) is only worth asking past it.
+    if (c->pending_bytes.load(std::memory_order_relaxed) >=
+            server_->cfg_.resolved_read_high_watermark_bytes() &&
+        c->sm.backpressure_applies()) {
+        pause_read(c);
+        return false;
+    }
+    if (frames_left <= 0 || bytes_left <= 0) {
+        schedule_read(c);
+        return false;
+    }
+
+    if (c->rbuf.writable() == 0) {
+        // Still full after parsing: the partial frame can never fit,
+        // close it.
+        close_conn(c, "rbuf full with incomplete frame", false);
+        return false;
+    }
+    return true;
+}
+
+// Shared RX result settlement: E feeds its synchronous recv result here; an
+// async executor feeds its completion. No syscall, no allocation.
+inline sub_reactor::rx_settle_action sub_reactor::settle_rx_result(
+    connection* c, ssize_t n, int err, size_t want, int& bytes_left,
+    int frames_left, bool& short_read) noexcept {
+    if (n > 0) {
+        assert(static_cast<size_t>(n) <= want);
+        assert(static_cast<size_t>(n) <= c->rbuf.writable());
+        short_read = static_cast<size_t>(n) < want;
+        c->rbuf.commit(static_cast<size_t>(n));
+        bytes_left -= static_cast<int>(n);
+        // Only ever read by drain_input_then_close(), which zeroes it
+        // first: it has to know how much of what this call served was
+        // input that arrived during the call, because a frame that rides
+        // in on the same read as the backlog must be charged to the close
+        // budget too.
+        c->drain_read_bytes += static_cast<size_t>(n);
+        // Stamped here, on arrival, not when a frame completes: a frame
+        // that took longer than idle_timeout_ms to arrive would otherwise
+        // be closed while it was still arriving -- the peer had never gone
+        // quiet and bytes_recv was still climbing. "Idle" means no bytes,
+        // and this is where bytes appear.
+        c->last_recv_ms = now_ms();
+        bytes_recv_local_ += static_cast<uint64_t>(n);
+        return rx_settle_action::more;
+    }
+    if (n == 0) {
+        // peer's FIN. If we still owe it a reply, closing here would turn
+        // the last answer into an RST -- the client asked, we processed,
+        // and it never sees the result. Park the close instead where we
+        // can: after our own half-close, or (for an application close) with
+        // the FIN to go out once wbuf drains.
+        server_->stats_ref().eof_reads.fetch_add(
+            1, std::memory_order_relaxed);
+        c->sm.on_eof();
+        // No re-parse here, and none is missing. Two things hold at this
+        // point: parse_frames() at the top of the loop has just consumed
+        // everything rbuf could yield (otherwise frames_left would have hit
+        // 0 and the loop would have rescheduled and returned before the
+        // read), and recv() returning 0 adds no bytes. So rbuf is
+        // byte-for-byte what the parse above already saw, and parsing it
+        // again can only find nothing -- which is why the old call here
+        // looked like a second chance and was not one.
+        //
+        // No "budget spent, frames still buffered" case can exist here, for
+        // the same reason. (Measured: eof_reads stays at 1 across bursts of
+        // 1..2000 frames, which is what makes it usable as the busy-poll
+        // probe of P1-1b.)
+        assert(frames_left > 0);
+        finish_peer_closed(c);
+        return rx_settle_action::stop;
+    }
+    if (err == EINTR) return rx_settle_action::retry;
+    if (err == EAGAIN || err == EWOULDBLOCK) {
+        // Same reasoning as the n == 0 branch: recv() added nothing, so
+        // there is nothing new to parse. The parse that used to sit
+        // here could not have found a frame the one at the top of the
+        // loop had not already taken.
+        return rx_settle_action::stop;
+    }
+    close_conn(c, "recv error", false);
+    return rx_settle_action::stop;
 }
 
 // Reads and parsing interleave under a per-call budget: no single client can
@@ -5797,6 +8830,9 @@ inline drain_outcome sub_reactor::drain_wbuf_to_socket(connection* c) noexcept {
 // mistaken for a peer that has gone quiet.
 inline int sub_reactor::handle_read(connection* c) noexcept {
     state_guard guard(c);
+    // A retiring connection (e.g. close resume entered retire on an active
+    // slot) never runs another read, parse or business callback (C4).
+    if (c->tx_retiring) return 0;
     unschedule_read(c);
     // A paused connection may still be invoked: an event already in the batch,
     // or a continuation queued before the pause was applied. Do not read, and
@@ -5819,45 +8855,8 @@ inline int sub_reactor::handle_read(connection* c) noexcept {
     bool short_read = false;
     for (;;) {
         if (!server_->is_running()) return dispatched();
-        // Parse whatever is already a complete frame
-        parse_frames(c, frames_left);
-        if (c->sm.closed())
+        if (!settle_rx_buffered(c, frames_left, bytes_left))
             return dispatched();
-        // parse_frames may have paused us at a frame boundary (or the PING
-        // reservation did). Either way, do not go on to recv().
-        if (c->sm.read_paused()) return dispatched();
-        // The peer's FIN has already been read and finish_peer_closed() owns
-        // what happens next. recv() here can only report the same EOF again,
-        // and that second observation is not harmless: if it lands while the
-        // peer-owned round is still queued (behind the replies it
-        // exists to wait for), on_peer_fin() reads the round as spent and
-        // tears down over them. A close's drain round is exactly such a
-        // caller, so stop after parsing.
-        if (c->sm.peer_closed()) return dispatched();
-        // No frame was buffered, but output is already over the high mark:
-        // stop before the syscall, which is what lets TCP push back. The
-        // close's own drain round is exempt for the same reason as
-        // parse_frames: the close budget bounds it (see conn_state::in_round).
-        // Cheap test first: almost every frame is below the mark, and the state
-        // predicate (two generated accessors) is only worth asking past it.
-        if (c->pending_bytes.load(std::memory_order_relaxed) >=
-                server_->cfg_.resolved_read_high_watermark_bytes() &&
-            c->sm.backpressure_applies()) {
-            pause_read(c);
-            return dispatched();
-        }
-        if (frames_left <= 0 || bytes_left <= 0) {
-            schedule_read(c);
-            return dispatched();
-        }
-
-        if (c->rbuf.writable() == 0) {
-            // Still full after parsing: the partial frame can never fit,
-            // close it.
-            close_conn(c, "rbuf full with incomplete frame", false);
-            return dispatched();
-        }
-
         // writable() was checked above and tail < cap_ always, so write_span()
         // offers at least one byte. Near the end of the ring it offers only the
         // contiguous piece, down to one byte; the next recv() starts at the
@@ -5867,59 +8866,12 @@ inline int sub_reactor::handle_read(connection* c) noexcept {
                                static_cast<size_t>(bytes_left));
         assert(want > 0);
         ssize_t n = syscall_policy::recv(c->fd, c->rbuf.write_ptr(), want, 0);
-        if (n > 0) {
-            short_read = static_cast<size_t>(n) < want;
-            c->rbuf.commit(static_cast<size_t>(n));
-            bytes_left -= static_cast<int>(n);
-            // Only ever read by drain_input_then_close(), which zeroes it
-            // first: it has to know how much of what this call served was
-            // input that arrived during the call, because a frame that rides
-            // in on the same read as the backlog must be charged to the close
-            // budget too.
-            c->drain_read_bytes += static_cast<size_t>(n);
-            // Stamped here, on arrival, not when a frame completes: a frame
-            // that took longer than idle_timeout_ms to arrive would otherwise
-            // be closed while it was still arriving -- the peer had never gone
-            // quiet and bytes_recv was still climbing. "Idle" means no bytes,
-            // and this is where bytes appear.
-            c->last_recv_ms = now_ms();
-            bytes_recv_local_ += static_cast<uint64_t>(n);
-        } else if (n == 0) {
-            // peer's FIN. If we still owe it a reply, closing here would turn
-            // the last answer into an RST -- the client asked, we processed,
-            // and it never sees the result. Park the close instead where we
-            // can: after our own half-close, or (for an application close) with
-            // the FIN to go out once wbuf drains.
-            server_->stats_ref().eof_reads.fetch_add(
-                1, std::memory_order_relaxed);
-            c->sm.on_eof();
-            // No re-parse here, and none is missing. Two things hold at this
-            // point: parse_frames() at the top of the loop has just consumed
-            // everything rbuf could yield (otherwise frames_left would have hit
-            // 0 and the loop would have rescheduled and returned before the
-            // read), and recv() returning 0 adds no bytes. So rbuf is
-            // byte-for-byte what the parse above already saw, and parsing it
-            // again can only find nothing -- which is why the old call here
-            // looked like a second chance and was not one.
-            //
-            // No "budget spent, frames still buffered" case can exist here, for
-            // the same reason. (Measured: eof_reads stays at 1 across bursts of
-            // 1..2000 frames, which is what makes it usable as the busy-poll
-            // probe of P1-1b.)
-            assert(frames_left > 0);
-            finish_peer_closed(c);
+        const int err = n < 0 ? errno : 0;
+        if (settle_rx_result(c, n, err, want, bytes_left, frames_left,
+                             short_read) == rx_settle_action::stop)
             return dispatched();
-        } else {
-            if (errno == EINTR) continue;
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                // Same reasoning as the n == 0 branch: recv() added nothing, so
-                // there is nothing new to parse. The parse that used to sit
-                // here could not have found a frame the one at the top of the
-                // loop had not already taken.
-                return dispatched();
-            }
-            close_conn(c, "recv error", false); return dispatched();
-        }
+        // Both retry (-EINTR) and more (positive bytes) return to the top of
+        // the settlement loop, where parse_frames and the read gates run.
     }
 }
 
@@ -5942,8 +8894,22 @@ inline int sub_reactor::handle_read(connection* c) noexcept {
 // a MOD that changes nothing, so a reply that left in one sendmsg costs no
 // epoll_ctl at all.
 inline void sub_reactor::serve_readable(connection* c) noexcept {
+    if (c->tx_retiring) {
+        unschedule_read(c);
+        return;
+    }
+    if (h_rx_mode_) {
+        h_serve_readable(c);
+        return;
+    }
     defer_interest_ = c;
     handle_read(c);
+    if (c->tx_retiring) {
+        // handle_read initiated abort/teardown that entered T retire: interest
+        // was already masked to 0 and registration settled by enter_tx_retire.
+        defer_interest_ = nullptr;
+        return;
+    }
     // A peer FIN can have parked the close and deferred the
     // finish_peer_closed round. Do not drain here: the event loop's io_write
     // (or the deferred task) must be the single post-drain call, or a second
@@ -5964,6 +8930,11 @@ inline void sub_reactor::serve_readable(connection* c) noexcept {
 
 inline void sub_reactor::handle_write(connection* c) noexcept {
     state_guard guard(c);
+    if (c->tx_retiring) return;
+    if (t_tx_mode_) {
+        t_handle_write(c);
+        return;
+    }
     // Past our FIN there is nothing left to write, and the io_write bit is kept
     // clear, so an event arriving here is stale: just make sure it is off.
     if (c->sm.fin_sent()) {
@@ -6054,12 +9025,18 @@ inline bool sub_reactor::try_begin_write_shutdown(connection* c) noexcept {
     // Never FIN over bytes still in wbuf: they would be lost, and the peer
     // would see a clean end to a truncated stream.
     if (!c->sm.wbuf_empty()) return false;
+    // C2: TX slot must be empty as well as wbuf (never FIN over in-flight TX).
+    if (t_tx_mode_ && (c->tx_slot_index >= 0 || c->tx_retiring)) return false;
     int r = 0;
     do {
         r = syscall_policy::shutdown(c->fd, SHUT_WR);
     } while (r < 0 && errno == EINTR);
     if (r < 0) return false;
     c->sm.on_fin_sent();
+    // If D04 detached the fd from epoll (want==0), re-attach so peer FIN wakes
+    // the reactor; epoll_ctl failure aborts the close via close_conn.
+    if (c->epoll_detached)
+        apply_interest(c, "epoll interest registration failed");
     return true;
 }
 
@@ -6096,32 +9073,51 @@ inline bool sub_reactor::try_begin_write_shutdown(connection* c) noexcept {
 // the peer paid for that with an RST it never earned (P0-5).
 inline void sub_reactor::finish_peer_closed(connection* c) noexcept {
     state_guard guard(c);
-    if (c->sm.closed()) return;
+    if (c->sm.closed() || c->tx_retiring) return;
     if (!c->sm.wbuf_empty()) {
-        // Parked with the write side still productive. Read interest is dropped
-        // for the rest of the drain (see the header comment): the only thing a
-        // read could deliver is the FIN we have already seen. apply_interest
-        // derives that from the machine's read mode (eof), and still recovers
-        // an ENOENT
-        // registration with ADD -- without that recovery the socket goes
-        // silent and the drain never resumes (measured: 3MB of 16MB, then
-        // nothing). A registration the kernel will not accept ends the
-        // connection: io_read left armed on a FIN'd socket is a read event on
-        // every epoll_wait, each one re-running recv() -> 0 -> this same
-        // failing call (measured: ~170k/s, one core, until the linger abort).
-        if (c->fd >= 0) {
-            c->sm.on_set_write(true);
-            apply_interest(c, "epoll park registration failed");
-            return;                    // parked: handle_write resumes it
+        if (t_tx_mode_) {
+            // Peer FIN first in T mode (C3): drain owed wbuf via async TX, keep
+            // io_write disarmed while a TX slot is non-Idle so a parked peer
+            // FIN never causes an LT write spin. CQE continuation re-enters
+            // finish_peer_closed once wbuf and slot are both empty.
+            if (c->fd < 0) return;
+            if (c->tx_slot_index < 0) (void)t_drive_tx(c);
+            if (c->sm.closed() || c->tx_retiring) return;
+            if (c->tx_slot_index >= 0 || c->wbuf.empty()) {
+                disarm_write(c);
+                apply_interest(c, "epoll park registration failed");
+                if (!c->wbuf.empty()) return;
+                // wbuf empty: fall through to on_peer_fin below.
+            } else {
+                arm_write(c);
+                apply_interest(c, "epoll park registration failed");
+                return;
+            }
+        } else {
+            // Parked with the write side still productive. Read interest is
+            // dropped for the rest of the drain (see the header comment): the
+            // only thing a read could deliver is the FIN we have already seen.
+            // apply_interest derives that from the machine's read mode (eof),
+            // and still recovers an ENOENT registration with ADD -- without
+            // that recovery the socket goes silent and the drain never
+            // resumes (measured: 3MB of 16MB, then nothing). A registration
+            // the kernel will not accept ends the connection: io_read left
+            // armed on a FIN'd socket is a read event on every epoll_wait,
+            // each one re-running recv() -> 0 -> this same failing call
+            // (measured: ~170k/s, one core, until the linger abort).
+            if (c->fd >= 0) {
+                c->sm.on_set_write(true);
+                apply_interest(c, "epoll park registration failed");
+                return;                // parked: handle_write resumes it
+            }
+            // fd < 0 means the descriptor is already detached, and the only
+            // place that detaches it is teardown_closed() -- which enters
+            // phase closed first, so the guard at the top of this function
+            // has already returned. Reaching here would mean a second detach
+            // path exists; the guard above is kept so that adding one cannot
+            // turn into a blind epoll_ctl on fd -1.
+            return;                    // parked close finishes in handle_write
         }
-        // fd < 0 means the descriptor is already detached, and the only place
-        // that detaches it is teardown_closed() -- which enters phase closed
-        // first,
-        // so the guard at the top of this function has already returned.
-        // Reaching here would mean a second detach path exists; the guard above
-        // is kept so that adding one cannot turn into a blind epoll_ctl on fd
-        // -1.
-        return;                    // parked close finishes in handle_write
     }
     switch (c->sm.on_peer_fin()) {
       case close_action::defer_peer_closed: {
@@ -6394,6 +9390,9 @@ inline void sub_reactor::unregister_conn(connection* c,
     io_.del(c->fd);
     ::close(c->fd);
     c->fd = -1;
+    c->registered_events = 0;
+    c->epoll_detached = false;
+    c->epoll_hup_quiesced = false;
 }
 
 // A connection that was accepted and then refused by its own registration --
@@ -6506,7 +9505,25 @@ inline void sub_reactor::park_close(connection* c,
     // is the reactor applying it.
     apply_resume(c, step.resume);
     // The resume can end the connection (an epoll_ctl failure aborts it).
-    if (c->sm.closed()) return;
+    if (c->sm.closed() || c->tx_retiring) return;
+    if (t_tx_mode_) {
+        // T mode (S05/C3): drain owed wbuf via async TX, never sync sendmsg.
+        // While a TX slot is non-Idle keep io_write disarmed (CQ completion
+        // resumes the FIN tail); once wbuf and slot are both empty send FIN.
+        if (c->tx_slot_index < 0 && c->wbuf.empty()) {
+            disarm_write(c);
+            if (!try_begin_write_shutdown(c)) {
+                teardown_closed(c, "shutdown failed", false);
+                return;
+            }
+            if (c->sm.peer_closed()) finish_peer_closed(c);
+            return;
+        }
+        (void)t_drive_tx(c);
+        if (!c->sm.closed() && !c->tx_retiring)
+            apply_interest(c, "epoll interest registration failed");
+        return;
+    }
     // Hand over what is already queued; whatever does not fit in the socket
     // buffer stays in wbuf and is finished by handle_write (io_write armed).
     const drain_outcome r = drain_wbuf_to_socket(c);
@@ -6534,6 +9551,20 @@ inline void sub_reactor::park_close(connection* c,
     // The peer's FIN may already have been consumed while wbuf was draining;
     // no further epoll event will wake this connection to finish the close.
     if (c->sm.peer_closed()) finish_peer_closed(c);
+}
+
+// Shared close read-round accounting (see drain_input_then_close): the net
+// bytes served from the rbuf snapshot and the bytes this round read, charged
+// only when the round made progress so a stalled half-frame cannot extend it.
+inline int64_t sub_reactor::settle_close_round_debt(connection* c,
+                                                    size_t queued_before,
+                                                    int served) noexcept {
+    if (served <= 0) return 0;
+    const int64_t dealt = static_cast<int64_t>(queued_before)
+                        + static_cast<int64_t>(c->drain_read_bytes)
+                        - static_cast<int64_t>(c->rbuf.readable());
+    c->drain_read_bytes = 0;
+    return dealt;
 }
 
 // close_connection() asked to hang up while the peer's request may still be
@@ -6598,6 +9629,7 @@ inline void sub_reactor::park_close(connection* c,
 // behaviour the budget exists to prevent.
 inline void sub_reactor::drain_input_then_close(connection* c) noexcept {
     state_guard guard(c);
+    if (c->tx_retiring) return;
     const close_step step = c->sm.on_request(now_ms());
     if (step.action == close_action::none) return;
     // A close overrides read backpressure: the budget below (measured from
@@ -6605,11 +9637,81 @@ inline void sub_reactor::drain_input_then_close(connection* c) noexcept {
     // is owed answers to the requests it sent before the close. The machine
     // has already left the paused state; this is the reactor applying it.
     apply_resume(c, step.resume);
-    // The resume can end the connection (an epoll_ctl failure aborts it), and
-    // serving a backlog on a dead connection would hand its frames to the
-    // application for nothing.
-    if (c->sm.closed()) return;
+    // The resume can end the connection OR enter tx_retiring (an epoll_ctl
+    // failure on a connection with an active slot). Serving a backlog on a
+    // retiring connection would hand its frames to the application after
+    // retirement began (ADR 0004 C4). Finalization runs via retire list.
+    if (c->sm.closed() || c->tx_retiring) return;
 
+    if (h_rx_mode_) {
+        if (c->rx_fold_active) {
+            // Folded close round already awaiting its one in-flight RX CQE:
+            // merge repeated close without re-measuring or new round (I8).
+            return;
+        }
+        undefer_rx_conn(c);
+        c->drain_read_bytes = 0;
+        const size_t queued_before = c->rbuf.readable();
+        if (c->rx_slot_index < 0) h_close_round_no_slot(c, queued_before);
+        else h_close_round_fold_slot(c, queued_before);
+        return;
+    }
+
+    e_close_round_drain(c);
+}
+
+inline void sub_reactor::h_close_round_no_slot(connection* c,
+                                              size_t queued_before) noexcept {
+    // Case A: no async RX in flight -> C1 non-blocking sync read on the old
+    // path (rx_slot_index verified -1 so I1 holds).
+    c->sm.on_round_begin();
+    const int served = handle_read(c);
+    c->sm.on_round_end();
+    if (!c->sm.closed() && !c->tx_retiring && !c->wbuf.empty())
+        (void)t_drive_tx(c);
+    flush_tx_submit();
+    if (c->sm.closed() || c->sm.fin_sent() || c->tx_retiring) {
+        if (c->tx_retiring && !c->sm.closed()) maybe_finalize_tx_retire(c);
+        return;
+    }
+    const int64_t dealt = settle_close_round_debt(c, queued_before, served);
+    finish_close_round_tail(c, served, dealt);
+    flush_tx_submit();
+}
+
+inline void sub_reactor::h_close_round_fold_slot(
+        connection* c, size_t queued_before) noexcept {
+    // Case B: fold ONLY the existing in-flight RX into this close round.
+    // Fragment 1 is synchronous; in_round never spans the CQE wait.
+    c->sm.on_round_begin();
+    int bytes_left = 65536;
+    int frames_left = 256;
+    if (!c->sm.read_paused() && !c->tx_retiring)
+        (void)settle_rx_buffered(c, frames_left, bytes_left);
+    const int served_so_far = 256 - frames_left;
+    c->rx_fold_frames_left = frames_left;
+    c->rx_fold_bytes_left = bytes_left;
+    c->sm.on_round_end();
+    if (c->sm.closed() || c->sm.fin_sent() || c->tx_retiring) {
+        if (c->tx_retiring && !c->sm.closed()) maybe_finalize_tx_retire(c);
+        return;
+    }
+    if (!c->wbuf.empty()) (void)t_drive_tx(c);
+    flush_tx_submit();
+    if (c->tx_retiring) {
+        maybe_finalize_tx_retire(c);
+        return;
+    }
+    if (c->rx_slot_index < 0) {
+        h_finish_close_round(c, queued_before, served_so_far);
+        return;
+    }
+    c->rx_fold_active = true;
+    c->rx_fold_queued_before = queued_before;
+    c->rx_fold_served_base = served_so_far;
+}
+
+inline void sub_reactor::e_close_round_drain(connection* c) noexcept {
     c->drain_read_bytes = 0;
     const size_t queued_before = c->rbuf.readable();
     // The close's own budget bounds this round, not the output high mark: a
@@ -6622,11 +9724,9 @@ inline void sub_reactor::drain_input_then_close(connection* c) noexcept {
     const int served = handle_read(c);
     c->sm.on_round_end();
     // handle_read has its own exits: the peer's FIN may have arrived in the
-    // same read, or the socket may have errored. Either way the connection is
-    // already accounted for and there is nothing left for this request to do.
-    if (c->sm.closed() ||
-        c->sm.fin_sent())
-        return;
+    // same read, the socket may have errored, or handle_read/its callbacks
+    // entered T retirement. Either way this request has nothing left to do.
+    if (c->sm.closed() || c->tx_retiring || c->sm.fin_sent()) return;
 
     // Charged in bytes, and for every byte the call handed out -- including the
     // ones that arrived during it. Charging `served * FRAME_HEADER_SIZE` made
@@ -6647,14 +9747,19 @@ inline void sub_reactor::drain_input_then_close(connection* c) noexcept {
     // of it. What survives past that is at most one read budget of the newest
     // input, bounded by k_read_budget and independent of how much the peer
     // sends.
-    int64_t dealt = 0;
-    if (served > 0) {
-        dealt = static_cast<int64_t>(queued_before)
-              + static_cast<int64_t>(c->drain_read_bytes)
-              - static_cast<int64_t>(c->rbuf.readable());
-        c->drain_read_bytes = 0;
-    }
+    const int64_t dealt = settle_close_round_debt(c, queued_before, served);
+    finish_close_round_tail(c, served, dealt);
+}
 
+inline void sub_reactor::h_finish_close_round(connection* c,
+                                              size_t queued_before,
+                                              int served) noexcept {
+    const int64_t dealt = settle_close_round_debt(c, queued_before, served);
+    finish_close_round_tail(c, served, dealt);
+}
+
+inline void sub_reactor::finish_close_round_tail(connection* c, int served,
+                                                 int64_t dealt) noexcept {
     // The decisions below live in conn_sm::on_input_drained. The
     // defer_drain_input and defer_park cases are the two "answers are queued
     // behind this batch" branches; none is the peer_closed round already
@@ -6692,6 +9797,21 @@ inline void sub_reactor::drain_input_then_close(connection* c) noexcept {
 // complete.
 inline void sub_reactor::teardown_closed(connection* c, const char* reason,
                                        bool graceful) noexcept {
+    if (t_tx_mode_ && !c->sm.closed()) {
+        if (c->tx_retiring) return;
+        if (c->tx_slot_index >= 0 || c->rx_slot_index >= 0) {
+            // Retire barrier (C4): defer fd close, wbuf discard and close
+            // transition until target and cancel CQEs have all settled.
+            enter_tx_retire(c, reason, graceful);
+            return;
+        }
+    }
+    teardown_closed_final(c, reason, graceful);
+}
+
+inline void sub_reactor::teardown_closed_final(connection* c,
+                                               const char* reason,
+                                               bool graceful) noexcept {
     state_guard guard(c);
     if (!c->sm.on_closed()) return;
     // reason is not stored on the connection: it is forwarded straight into the
@@ -6699,6 +9819,8 @@ inline void sub_reactor::teardown_closed(connection* c, const char* reason,
     // nothing and lasts exactly as long as the caller's string does -- a trap
     // for the next person to add a reader after the teardown has returned.
     unschedule_read(c);
+    undefer_rx_conn(c);
+    c->rx_fold_active = false;
     // Anything still in wbuf will never be sent. Reconcile the byte reservation
     // with the buffer that backs it, or pending_bytes never drains for this
     // connection and any watermark derived from it leaks. Accounted before the
@@ -6873,6 +9995,7 @@ inline void sub_reactor::do_tick_impl() {
         __attribute__((always_inline)) {
         ++visited;
         connection* c = cp.get();
+        if (c->tx_retiring) return;   // already retiring: never re-close (I8)
         const bool claimed = c->sm.close_wanted_pending();
         const detail::sweep_action action =
             detail::classify_sweep(*c, ctx, claimed);
@@ -6962,6 +10085,29 @@ inline void sub_reactor::publish_stats() noexcept {
     }
 }
 
+inline void sub_reactor::dispatch_h_event(connection* c,
+                                          uint32_t ev) noexcept {
+    // HUP on unsubscribed/masked io_read is not a fault: while an RX is in
+    // flight, CQ eventfd is the waker. With no RX in flight, prefer one RECV
+    // to read buffered data/EOF. If HUP arrives while an RX slot is active,
+    // detach fd from epoll so level-triggered EPOLLHUP (reported regardless of
+    // events mask) cannot busy-spin epoll_wait before the CQE settles.
+    if (c->rx_slot_index >= 0) {
+        if (ev & io_write) handle_write(c);
+        if (!c->sm.closed() && !c->tx_retiring && (ev & io_hangup) &&
+            !c->epoll_hup_quiesced) {
+            c->epoll_hup_quiesced = true;
+            apply_interest(c, "epoll hup quiesce failed");
+        }
+        return;
+    }
+    if (ev & io_read || ev & io_hangup) {
+        serve_readable(c);
+        if (c->sm.closed()) return;
+    }
+    if (ev & io_write) handle_write(c);
+}
+
 inline void sub_reactor::loop() noexcept {
     current_ = this;
     multi_reactor_server::callback_scope callbacks(server_);
@@ -6969,6 +10115,29 @@ inline void sub_reactor::loop() noexcept {
         std::array<io_event, 1024> events{};
         const int tick_ms = server_->tick_ms();
         sweep_.begin(now_ms());
+
+        // G3 pre-check runs on this owner thread BEFORE listening and before
+        // entering the business loop. If barrier decides abort (or stop was
+        // requested), retire the ring cleanly and exit without failing the
+        // server (start()/rollback_start() owns the verdict and cleanup).
+        if (server_->ring_barrier_active_.load(std::memory_order_acquire)) {
+            const bool go = run_ring_precheck_and_barrier();
+            if (!go) {
+                teardown_ring();
+                {
+                    std::lock_guard<std::mutex> lk(pending_mutex_);
+                    running_.store(false, std::memory_order_release);
+                }
+                cleanup();
+                current_ = nullptr;
+                return;
+            }
+            h_rx_mode_ = server_->cfg_.io_uring_rx &&
+                         ring_handle_ != nullptr && rx_slot_cap_ > 0;
+            t_tx_mode_ = (server_->cfg_.io_uring_tx || h_rx_mode_) &&
+                         ring_handle_ != nullptr && tx_slot_cap_ > 0;
+            sweep_.begin(now_ms());
+        }
 
         while (running_.load(std::memory_order_acquire) &&
                server_->is_running()) {
@@ -6997,6 +10166,34 @@ inline void sub_reactor::loop() noexcept {
                     -1, std::memory_order_relaxed) == idx_) {
                 throw 1;
             }
+            if (t_tx_mode_) {
+                // Bounded T pump before parking: push pending SQ enters, drain
+                // runnable CQ budget, advance slot-cap deferrals and retire.
+                flush_tx_submit();
+                if (cq_runnable_) handle_ring_cq_event();
+                if (tx_deferred_head_ != nullptr) {
+                    const int64_t tn = now_ms();
+                    if (tn >= tx_defer_next_retry_ms) {
+                        drive_deferred_tx(32);
+                        tx_defer_next_retry_ms = now_ms() + 20;
+                    }
+                }
+                if (h_rx_mode_ && rx_deferred_head_ != nullptr) {
+                    const int64_t rn = now_ms();
+                    if (rn >= rx_defer_next_retry_ms) {
+                        drive_deferred_rx(32);
+                        rx_defer_next_retry_ms = now_ms() + 20;
+                    }
+                } else if (h_rx_mode_) {
+                    rx_defer_next_retry_ms = 0;
+                }
+                process_tx_retirements();
+                flush_tx_stats();
+                flush_rx_stats();
+                if (!running_.load(std::memory_order_acquire) ||
+                    !server_->is_running())
+                    break;
+            }
             // Only visit queued continuations. A fixed batch bounds work even
             // when a busy connection immediately schedules itself again.
             for (size_t budget = 0; read_head_ && budget < 64; ++budget) {
@@ -7012,9 +10209,16 @@ inline void sub_reactor::loop() noexcept {
             // Sleep until the next sweep slice is due, at most tick_ms; with a
             // slice overdue there is nothing to wait for.
             const int64_t until_slice = sweep_.next_due_ms() - now_ms();
-            const int wait_ms = read_head_ ? 0
+            const bool t_pending = t_tx_mode_ &&
+                                   (unsub_count_ > 0 || tx_retire_actionable_);
+            int64_t wait_cap = tick_ms;
+            if (t_tx_mode_ && tx_deferred_head_ != nullptr)
+                wait_cap = std::min<int64_t>(wait_cap, 20);
+            if (h_rx_mode_ && rx_deferred_head_ != nullptr)
+                wait_cap = std::min<int64_t>(wait_cap, 20);
+            const int wait_ms = (read_head_ || cq_runnable_ || t_pending) ? 0
                 : static_cast<int>(std::min<int64_t>(
-                      std::max<int64_t>(until_slice, 0), tick_ms));
+                      std::max<int64_t>(until_slice, 0), wait_cap));
             const bool measure_lag = server_->latency_histograms_enabled();
             std::chrono::steady_clock::time_point wait_start{};
             if (measure_lag) {
@@ -7061,6 +10265,11 @@ inline void sub_reactor::loop() noexcept {
                 if (tag == REACTOR_WAKE_TAG) {
                     drain_wakeup(); continue;
                 }
+                // CQ eventfd is separate from wake fd and never names a
+                // connection: handle BEFORE conns_.find(tag).
+                if (tag == REACTOR_CQ_TAG) {
+                    handle_ring_cq_event(); continue;
+                }
 
                 auto it = conns_.find(tag);
                 if (it == conns_.end()) continue;   // retired connection
@@ -7070,6 +10279,9 @@ inline void sub_reactor::loop() noexcept {
                 std::shared_ptr<connection> keep_alive = it->second;
                 if (!keep_alive) continue;
                 connection* c = keep_alive.get();
+                // Retiring T connections never run business I/O or error
+                // dispatch: their retirement is driven by TX/cancel CQEs.
+                if (t_tx_mode_ && c->tx_retiring) continue;
 
                 // io_error means the backend says the socket is broken (a
                 // reset, typically); draining into it cannot work. Abort so the
@@ -7077,6 +10289,10 @@ inline void sub_reactor::loop() noexcept {
                 // complete.
                 if (ev & io_error) {
                     close_conn(c, "hup/err", false); continue;
+                }
+                if (h_rx_mode_) {
+                    dispatch_h_event(c, ev);
+                    continue;
                 }
                 // io_hangup is not an error by itself. The epoll backend
                 // raises it once both directions are shut -- exactly the state
@@ -7116,6 +10332,15 @@ inline void sub_reactor::loop() noexcept {
             if (!running_.load(std::memory_order_acquire) ||
                 !server_->is_running())
                 break;
+            if (t_tx_mode_) {
+                // process_pending may have queued fresh business TX or close
+                // requests; push SQEs and settle retirements before ticking.
+                flush_tx_submit();
+                process_tx_retirements();
+                flush_tx_stats();
+                flush_rx_stats();
+                flush_close_callbacks();
+            }
 
             if (now_ms() >= sweep_.next_due_ms()) {
                 const int64_t sweep_until_ms =
@@ -7150,6 +10375,10 @@ inline void sub_reactor::loop() noexcept {
     // an empty set.
     cleanup(dead_.load(std::memory_order_acquire)
                 ? "reactor failure" : "server shutdown");
+    // Owner-thread teardown on every loop exit (request_stop without an
+    // immediate join, quarantine failure, or normal stop). Idempotent: stop()
+    // runs teardown_ring() again after join and finds nothing left to close.
+    teardown_ring();
     current_ = nullptr;
 }
 
@@ -7231,10 +10460,398 @@ inline void multi_reactor_server::close_listen_socket() noexcept {
     bound_port_.store(0, std::memory_order_release);
 }
 
+// ---- G3 ring status and startup barrier helpers ----
+
+inline void multi_reactor_server::note_ring_opened(
+        unsigned sq, unsigned cq, unsigned features) noexcept {
+    std::lock_guard<std::mutex> lk(ring_status_mutex_);
+    const uint64_t before = ring_status_.live_rings;
+    ++ring_status_.total_ring_opens;
+    ++ring_status_.live_rings;
+    if (before == 0) {
+        ring_status_.sq_entries = sq;
+        ring_status_.cq_entries = cq;
+        ring_status_.features = features;
+    } else {
+        if (sq < ring_status_.sq_entries) ring_status_.sq_entries = sq;
+        if (cq < ring_status_.cq_entries) ring_status_.cq_entries = cq;
+        ring_status_.features &= features;
+    }
+}
+
+inline void multi_reactor_server::note_ring_closed() noexcept {
+    std::lock_guard<std::mutex> lk(ring_status_mutex_);
+    if (ring_status_.live_rings > 0) --ring_status_.live_rings;
+    ++ring_status_.total_ring_closes;
+    if (ring_status_.live_rings == 0) ring_status_.ring_active = false;
+}
+
+inline void multi_reactor_server::note_cq_eventfd_opened() noexcept {
+    std::lock_guard<std::mutex> lk(ring_status_mutex_);
+    ++ring_status_.live_cq_eventfds;
+}
+
+inline void multi_reactor_server::note_cq_eventfd_closed() noexcept {
+    std::lock_guard<std::mutex> lk(ring_status_mutex_);
+    if (ring_status_.live_cq_eventfds > 0) --ring_status_.live_cq_eventfds;
+}
+
+inline void multi_reactor_server::note_unexpected_cqes(uint64_t n) noexcept {
+    if (n == 0) return;
+    std::lock_guard<std::mutex> lk(ring_status_mutex_);
+    ring_status_.unexpected_cqes += n;
+}
+
+inline void multi_reactor_server::publish_ring_base_status(
+        const char* reason, const char* stage, int raw_errno) noexcept {
+    std::lock_guard<std::mutex> lk(ring_status_mutex_);
+    industrial::ring_status fresh;
+    fresh.total_ring_opens = ring_status_.total_ring_opens;
+    fresh.total_ring_closes = ring_status_.total_ring_closes;
+    fresh.unexpected_cqes = ring_status_.unexpected_cqes;
+    fresh.live_rings = ring_status_.live_rings;
+    fresh.live_cq_eventfds = ring_status_.live_cq_eventfds;
+    try {
+        fresh.requested = cfg_.io_uring_policy;
+        fresh.reason = reason;
+        fresh.stage = stage;
+#if defined(TCP_SERVER_ENABLE_IO_URING) && TCP_SERVER_ENABLE_IO_URING
+        fresh.liburing_version = "2.1";
+#else
+        fresh.liburing_version = "none";
+#endif
+    } catch (...) {
+    }
+    fresh.effective = "E";
+    fresh.ring_active = false;
+    fresh.raw_errno = raw_errno;
+    fresh.failed_owner = -1;
+    // Per-run business_* counters default to 0 in fresh and are published on
+    // each start() here; total_* / unexpected_cqes stay cumulative above.
+    ring_status_ = std::move(fresh);
+}
+
+inline void multi_reactor_server::note_business_tx_stats(
+        uint64_t sub, uint64_t cqe, uint64_t csub, uint64_t ccqe) noexcept {
+    std::lock_guard<std::mutex> lk(ring_status_mutex_);
+    ring_status_.business_tx_submitted += sub;
+    ring_status_.business_tx_cqes += cqe;
+    ring_status_.business_cancel_submitted += csub;
+    ring_status_.business_cancel_cqes += ccqe;
+}
+
+inline void multi_reactor_server::note_business_rx_stats(
+        uint64_t rsub, uint64_t rcqe, uint64_t rcsub,
+        uint64_t rccqe) noexcept {
+    std::lock_guard<std::mutex> lk(ring_status_mutex_);
+    ring_status_.business_rx_submitted += rsub;
+    ring_status_.business_rx_cqes += rcqe;
+    ring_status_.business_rx_cancel_submitted += rcsub;
+    ring_status_.business_rx_cancel_cqes += rccqe;
+}
+
+inline void multi_reactor_server::publish_ring_outcome(
+        const char* reason, const char* stage, int raw_errno,
+        int failed_owner, bool active, const char* effective) noexcept {
+    std::lock_guard<std::mutex> lk(ring_status_mutex_);
+    try {
+        ring_status_.reason = reason;
+        ring_status_.stage = stage;
+        ring_status_.effective = effective;
+        ring_status_.requested = cfg_.io_uring_policy;
+    } catch (...) {
+    }
+    ring_status_.raw_errno = raw_errno;
+    ring_status_.failed_owner = failed_owner;
+    ring_status_.ring_active = active;
+}
+
+inline void multi_reactor_server::report_ring_precheck(
+        int owner_idx, detail::ring_precheck_result&& res) noexcept {
+    res.reported = true;
+    {
+        std::lock_guard<std::mutex> lk(ring_barrier_mutex_);
+        const size_t i = static_cast<size_t>(owner_idx);
+        if (owner_idx >= 0 && i < ring_barrier_results_.size()) {
+            // Pre-sized vector of complete objects: move assignment of
+            // std::string is noexcept, so nothing here can throw or allocate.
+            ring_barrier_results_[i] = std::move(res);
+            if (ring_barrier_reported_ < ring_barrier_expected_)
+                ++ring_barrier_reported_;
+        }
+    }
+    ring_barrier_cv_.notify_all();
+}
+
+inline void multi_reactor_server::signal_ring_barrier_abort() noexcept {
+    {
+        std::lock_guard<std::mutex> lk(ring_barrier_mutex_);
+        ring_barrier_decision_ = 2;
+    }
+    ring_barrier_cv_.notify_all();
+}
+
+inline bool multi_reactor_server::e_resource_recheck(size_t run_reactors,
+                                                     int* err_out) noexcept {
+    int err = 0;
+    struct rlimit rl{};
+    if (getrlimit(RLIMIT_NOFILE, &rl) != 0) {
+        err = errno != 0 ? errno : EMFILE;
+        if (err_out) *err_out = err;
+        return false;
+    }
+    // rollback_start() resets reactor_run_count_ before fallback runs, so the
+    // caller passes the reactor count this run is about to start.
+    run_reactors = std::max<size_t>(1, run_reactors);
+    const uintmax_t overhead =
+        static_cast<uintmax_t>(2 * (1 + run_reactors)) + 16;
+    const uintmax_t needed =
+        static_cast<uintmax_t>(cfg_.max_connections) + overhead;
+    uintmax_t cur = (rl.rlim_cur == RLIM_INFINITY)
+                    ? UINTMAX_MAX : static_cast<uintmax_t>(rl.rlim_cur);
+    if (cur < needed && rl.rlim_cur < rl.rlim_max) {
+        struct rlimit want = rl;
+        want.rlim_cur = rl.rlim_max;
+        if (setrlimit(RLIMIT_NOFILE, &want) == 0) {
+            cur = (rl.rlim_max == RLIM_INFINITY)
+                  ? UINTMAX_MAX : static_cast<uintmax_t>(rl.rlim_max);
+        }
+    }
+    if (cur < needed) {
+        if (err_out) *err_out = EMFILE;
+        return false;
+    }
+    // Probe real kernel descriptors too: RLIMIT headroom alone does not prove
+    // epoll or eventfd creation succeeds under global fd exhaustion.
+    const int epfd = ::epoll_create1(EPOLL_CLOEXEC);
+    if (epfd < 0) {
+        err = errno != 0 ? errno : EMFILE;
+        if (err_out) *err_out = err;
+        return false;
+    }
+    const int efd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (efd < 0) {
+        err = errno != 0 ? errno : EMFILE;
+        ::close(epfd);
+        if (err_out) *err_out = err;
+        return false;
+    }
+    ::close(efd);
+    ::close(epfd);
+    if (err_out) *err_out = 0;
+    return true;
+}
+
+// Enhanced auto / require_uring startup phase before business listening.
+// Returns: 0 = ring active + listener bound + life running (caller runs
+// start_accept_and_handlers); 1 = fully started via E fallback (caller
+// dismisses rollback and returns true); -1 = failed (caller returns false,
+// rollback guard unwinds). Never falls back on unprovable retirement.
+inline int multi_reactor_server::run_ring_startup_phase(
+        int n_reactors) noexcept {
+    ring_barrier_active_.store(true, std::memory_order_release);
+    try {
+        std::lock_guard<std::mutex> lk(ring_barrier_mutex_);
+        ring_barrier_decision_ = 0;
+        ring_barrier_expected_ = static_cast<size_t>(n_reactors);
+        ring_barrier_reported_ = 0;
+        ring_barrier_results_.assign(static_cast<size_t>(n_reactors),
+                                     detail::ring_precheck_result{});
+    } catch (...) {
+        ring_barrier_active_.store(false, std::memory_order_release);
+        return -1;
+    }
+
+    if (!start_reactors(n_reactors)) {
+        signal_ring_barrier_abort();
+        ring_barrier_active_.store(false, std::memory_order_release);
+        return -1;
+    }
+
+    const int64_t barrier_timeout_ms =
+        static_cast<int64_t>(cfg_.io_uring_precheck_timeout_ms) * 2 + 2000;
+    bool all_reported = false;
+    {
+        std::unique_lock<std::mutex> lk(ring_barrier_mutex_);
+        // system_clock wait_until uses pthread_cond_timedwait rather than
+        // pthread_cond_clockwait, which TSan intercepts reliably.
+        const auto wall_end = std::chrono::system_clock::now() +
+                              std::chrono::milliseconds(barrier_timeout_ms);
+        while (ring_barrier_reported_ < ring_barrier_expected_ &&
+               ring_barrier_decision_ == 0 &&
+               !failed_.load(std::memory_order_acquire)) {
+            if (ring_barrier_cv_.wait_until(lk, wall_end) ==
+                std::cv_status::timeout) {
+                break;
+            }
+        }
+        all_reported = ring_barrier_reported_ >= ring_barrier_expected_;
+    }
+
+    if (!all_reported) {
+        int missing_owner = -1;
+        {
+            std::lock_guard<std::mutex> lk(ring_barrier_mutex_);
+            for (int i = 0; i < n_reactors; ++i) {
+                if (!ring_barrier_results_[static_cast<size_t>(i)].reported) {
+                    missing_owner = i;
+                    break;
+                }
+            }
+        }
+        ring_quarantine_latched_.store(true, std::memory_order_release);
+        publish_ring_outcome("unprovable_retirement", "precheck_timeout",
+                             ETIMEDOUT, missing_owner, false);
+        signal_ring_barrier_abort();
+        ring_barrier_active_.store(false, std::memory_order_release);
+        return -1;
+    }
+
+    // Owners are parked on the barrier and never touch their slots again:
+    // results can be inspected without holding ring_barrier_mutex_.
+    int first_fail = -1;
+    int first_unprovable = -1;
+    unsigned min_sq = ring_barrier_results_[0].sq_entries;
+    unsigned min_cq = ring_barrier_results_[0].cq_entries;
+    unsigned common_feat = ring_barrier_results_[0].features;
+    for (int i = 0; i < n_reactors; ++i) {
+        const auto& r = ring_barrier_results_[static_cast<size_t>(i)];
+        if (!r.ok && first_fail < 0) first_fail = i;
+        if (r.unprovable && first_unprovable < 0) first_unprovable = i;
+        if (i > 0) {
+            if (r.sq_entries < min_sq) min_sq = r.sq_entries;
+            if (r.cq_entries < min_cq) min_cq = r.cq_entries;
+            common_feat &= r.features;
+        }
+    }
+
+    if (first_unprovable >= 0) {
+        const auto& r = ring_barrier_results_[
+            static_cast<size_t>(first_unprovable)];
+        ring_quarantine_latched_.store(true, std::memory_order_release);
+        publish_ring_outcome("unprovable_retirement", "precheck_timeout",
+                             r.raw_errno != 0 ? r.raw_errno : ETIMEDOUT,
+                             first_unprovable, false);
+        signal_ring_barrier_abort();
+        ring_barrier_active_.store(false, std::memory_order_release);
+        return -1;
+    }
+
+    if (first_fail < 0) {
+        {
+            std::lock_guard<std::mutex> slk(ring_status_mutex_);
+            try {
+                ring_status_.reason = "precheck_ok";
+                ring_status_.stage = "none";
+                ring_status_.effective =
+                    cfg_.io_uring_rx ? "H" : (cfg_.io_uring_tx ? "T" : "E");
+            } catch (...) {
+            }
+            ring_status_.ring_active = true;
+            ring_status_.raw_errno = 0;
+            ring_status_.failed_owner = -1;
+            ring_status_.sq_entries = min_sq;
+            ring_status_.cq_entries = min_cq;
+            ring_status_.features = common_feat;
+        }
+        if (!init_listen_socket()) {
+            const int lerr = errno != 0 ? errno : EADDRINUSE;
+            publish_ring_outcome("listen_failed", "listen", lerr, -1, false);
+            signal_ring_barrier_abort();
+            ring_barrier_active_.store(false, std::memory_order_release);
+            return -1;
+        }
+        life_.store(life::running, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(ring_barrier_mutex_);
+            ring_barrier_decision_ = 1;
+        }
+        ring_barrier_active_.store(false, std::memory_order_release);
+        ring_barrier_cv_.notify_all();
+        return 0;
+    }
+
+    // Clean pre-check failure on at least one owner: abort barrier and fully
+    // retire all non-quarantined ring resources BEFORE deciding fallback.
+    const std::string fail_stage =
+        ring_barrier_results_[static_cast<size_t>(first_fail)].stage;
+    const int fail_errno =
+        ring_barrier_results_[static_cast<size_t>(first_fail)].raw_errno;
+    signal_ring_barrier_abort();
+    ring_barrier_active_.store(false, std::memory_order_release);
+    rollback_start();
+
+    if (cfg_.io_uring_policy == "require_uring") {
+        publish_ring_outcome("strict_refused", fail_stage.c_str(), fail_errno,
+                             first_fail, false);
+        return -1;
+    }
+
+    int e_err = 0;
+    if (!e_resource_recheck(static_cast<size_t>(n_reactors), &e_err)) {
+        publish_ring_outcome("fallback_refused_e_unavailable", "e_recheck",
+                             e_err, -1, false);
+        return -1;
+    }
+
+    // E fallback preserves the original pre-check failure diagnostics so
+    // operators can see why E is serving.
+    publish_ring_outcome("fallback_e", fail_stage.c_str(), fail_errno,
+                         first_fail, false);
+    {
+        std::lock_guard<std::mutex> lk(ring_barrier_mutex_);
+        ring_barrier_decision_ = 0;
+        ring_barrier_reported_ = 0;
+        ring_barrier_expected_ = 0;
+    }
+    life_.store(life::starting, std::memory_order_release);
+    if (!ensure_reactor_slots(static_cast<size_t>(n_reactors))) return -1;
+    if (!init_listen_socket()) return -1;
+    life_.store(life::running, std::memory_order_release);
+    if (!start_reactors(n_reactors)) return -1;
+    if (!start_accept_and_handlers()) return -1;
+    return 1;
+}
+
 // Checks and resolves everything start() needs before it acquires a resource.
 // Refusal is just false: start()'s rollback guard owns the lifecycle reset and
 // every cleanup, so no branch here can forget one.
 inline bool multi_reactor_server::validate_start_config() noexcept {
+    // G3 ring policy validation before any socket or ring_policy call.
+    const bool policy_ok = cfg_.io_uring_policy == "epoll" ||
+                           cfg_.io_uring_policy == "auto" ||
+                           cfg_.io_uring_policy == "require_uring";
+    if (!policy_ok) {
+        publish_ring_base_status("unknown_policy", "config", EINVAL);
+        return false;
+    }
+    if ((cfg_.io_uring_tx || cfg_.io_uring_rx) &&
+        cfg_.io_uring_policy == "epoll") {
+        publish_ring_base_status("invalid_config", "config", EINVAL);
+        return false;
+    }
+    if (cfg_.io_uring_entries == 0 ||
+        cfg_.io_uring_precheck_timeout_ms <= 0) {
+        publish_ring_base_status("invalid_config", "config", EINVAL);
+        return false;
+    }
+#if defined(TCP_SERVER_ENABLE_IO_URING) && TCP_SERVER_ENABLE_IO_URING
+    if (cfg_.io_uring_policy == "epoll") {
+        publish_ring_base_status("default_epoll", "none", 0);
+    } else {
+        publish_ring_base_status("precheck_pending", "none", 0);
+    }
+#else
+    if (cfg_.io_uring_policy == "epoll") {
+        publish_ring_base_status("default_epoll", "none", 0);
+    } else if (cfg_.io_uring_policy == "auto") {
+        publish_ring_base_status("build_without_ring_auto", "none", 0);
+    } else {
+        publish_ring_base_status("build_without_ring_strict",
+                                 "build_capability", ENOSYS);
+        return false;
+    }
+#endif
     if (!reactors_.empty() || accept_thread_.joinable() ||
         cfg_.rbuf_capacity < MAX_FRAME_SIZE ||
         cfg_.wbuf_capacity < FRAME_HEADER_SIZE ||
@@ -7373,8 +10990,15 @@ inline void multi_reactor_server::warn_fd_ceiling() noexcept {
         // publishes it before this is called.
         const size_t run_reactors = std::max<size_t>(
             1, reactor_run_count_.load(std::memory_order_acquire));
-        const uintmax_t overhead =
+        uintmax_t overhead =
             static_cast<uintmax_t>(2 * (1 + run_reactors)) + 16;
+#if defined(TCP_SERVER_ENABLE_IO_URING) && TCP_SERVER_ENABLE_IO_URING
+        if (cfg_.io_uring_policy != "epoll") {
+            // Ring planned or active: one ring fd plus one CQ eventfd per
+            // owner on top of each reactor's epoll + wake eventfd.
+            overhead += static_cast<uintmax_t>(2 * run_reactors);
+        }
+#endif
         const uintmax_t needed =
             static_cast<uintmax_t>(cfg_.max_connections) + overhead;
         // Compare in uintmax_t, never int: RLIM_INFINITY is "no limit", and
@@ -7399,11 +11023,12 @@ inline void multi_reactor_server::warn_fd_ceiling() noexcept {
         if (cur < needed) {
             std::fprintf(stderr,
                 "[warn] RLIMIT_NOFILE=%ju (hard %ju) too low for "
-                "max_connections=%d: connections beyond roughly %ju will be "
+                "max_connections=%d (fd overhead %ju per non-connection "
+                "descriptor set): connections beyond roughly %ju will be "
                 "refused, counted as accept_errors\n",
                 static_cast<uintmax_t>(rl.rlim_cur),
                 static_cast<uintmax_t>(rl.rlim_max),
-                cfg_.max_connections,
+                cfg_.max_connections, static_cast<uintmax_t>(overhead),
                 cur > overhead ? cur - overhead : 0);
         }
     }
@@ -7471,6 +11096,8 @@ inline bool multi_reactor_server::start_accept_and_handlers() noexcept {
 // its own guard has normally closed them already.
 inline void multi_reactor_server::rollback_start() noexcept {
     accepting_.store(false, std::memory_order_release);
+    ring_barrier_active_.store(false, std::memory_order_release);
+    signal_ring_barrier_abort();
     wake_accept_loop();
     life_.store(life::stopping, std::memory_order_release);
     stop_handler_pool();
@@ -7505,6 +11132,9 @@ inline void multi_reactor_server::rollback_start() noexcept {
 inline bool multi_reactor_server::start() noexcept {
     if (callback_server_ == this) return false;
     std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
+    // Unprovable retirement quarantines memory until process exit: refuse
+    // any restart on this object and preserve its ring_status diagnostic.
+    if (ring_quarantine_latched_.load(std::memory_order_acquire)) return false;
     if (life_.load(std::memory_order_acquire) != life::stopped) return false;
     life_.store(life::starting, std::memory_order_release);
     failed_.store(false, std::memory_order_release);
@@ -7548,6 +11178,23 @@ inline bool multi_reactor_server::start() noexcept {
 
     warn_fd_ceiling();
 
+#if defined(TCP_SERVER_ENABLE_IO_URING) && TCP_SERVER_ENABLE_IO_URING
+    if (cfg_.io_uring_policy != "epoll") {
+        // Pre-check on owner threads, startup barrier decision, listener
+        // bind only after proceed_ring. On auto clean failure this returns
+        // 1 after running E fallback startup to completion.
+        const int rr = run_ring_startup_phase(n_reactors);
+        if (rr < 0) return false;
+        if (rr > 0) {
+            rollback.dismiss();
+            return true;
+        }
+        if (!start_accept_and_handlers()) return false;
+        rollback.dismiss();
+        return true;
+    }
+#endif
+
     if (!init_listen_socket()) return false;
 
     // ---- running must be visible before any worker thread is constructed ----
@@ -7586,8 +11233,13 @@ inline void multi_reactor_server::stop() noexcept {
     // A second stop() (or a stop() after a failed start) must not rerun
     // recovery: it would reopen the submission barrier and join threads that
     // are not there.
-    if (life_.load(std::memory_order_acquire) == life::stopped) return;
+    if (life_.load(std::memory_order_acquire) == life::stopped) {
+        for (auto& r : reactors_) r->teardown_ring();
+        return;
+    }
     life_.store(life::stopping, std::memory_order_release);
+    ring_barrier_active_.store(false, std::memory_order_release);
+    signal_ring_barrier_abort();
     {
         std::array<std::unique_lock<std::shared_mutex>, k_conn_shards> drains;
         for (size_t i = 0; i < k_conn_shards; ++i) {
@@ -8255,10 +11907,10 @@ inline bool multi_reactor_server::prepare_accept(
         }
 
         uint64_t id = next_conn_id_.fetch_add(1, std::memory_order_relaxed);
-        // REACTOR_WAKE_TAG is 0. Skipping the wrap keeps that sentinel
-        // unambiguous; the counter has to pass through 2^64 ids to get here,
-        // so this is a formality that costs nothing.
-        if (id == REACTOR_WAKE_TAG)
+        // REACTOR_WAKE_TAG is 0 and REACTOR_CQ_TAG is ~0. Skipping both wraps
+        // keeps the sentinels unambiguous; the counter has to pass through
+        // 2^64 ids to get here, so this costs nothing.
+        while (id == REACTOR_WAKE_TAG || id == REACTOR_CQ_TAG)
             id = next_conn_id_.fetch_add(1, std::memory_order_relaxed);
         // Submission consumes ownership on both success and rejection.
         // accepted is NOT bumped here: queueing a task is not a connection.

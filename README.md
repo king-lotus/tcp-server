@@ -48,11 +48,16 @@ This project has no "just run it and see" position. Everything is settled by
 building and running it on Linux:
 
 ```bash
-# Twenty-one suites, twenty-three runs per configuration -- two of them run
-# twice, at different reactor counts -- over {plain, asan+ubsan, tsan}: 69
+# Twenty-three suites, twenty-five runs per configuration -- two of them run
+# twice, at different reactor counts -- over {plain, asan+ubsan, tsan}: 75
 # configurations, cpplint included.
 ENABLE_ASAN=1 ENABLE_TSAN=1 bash verify/run.sh
 ```
+
+That gate is zero-dependency and never links liburing. The optional G3 enhanced
+build (ring lifecycle, CQ eventfd, startup pre-check) is gated separately by
+`bash verify/run_ring.sh` (needs `liburing-dev` and `strace`; add
+`ENABLE_ASAN=1 ENABLE_TSAN=1` for sanitizer configurations).
 
 Each configuration is a separate build: ASan and TSan cannot be linked into the
 same binary, and a run under either is slow enough that folding it into the
@@ -74,7 +79,7 @@ because the three configurations, cpplint and the ordering live there.
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
-ctest --test-dir build --output-on-failure     # the same twenty-three runs
+ctest --test-dir build --output-on-failure     # the same twenty-five runs
 ```
 
 `-DTCP_SANITIZE=address,undefined` (or `thread`) rebuilds the suites under one
