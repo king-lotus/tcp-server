@@ -56,7 +56,10 @@ if(TCP_BUILD_SUITES)
         write_through
         review_stress
         io_backend
-        io_backend_policy)
+        io_backend_policy
+        reactor_isolated
+        handler_pool
+        settings_snapshot)
 
     # The seam suite selects a policy type at compile time. It is a separate
     # target because that macro must not leak into the other suites: one
@@ -108,7 +111,7 @@ if(TCP_BUILD_SUITES)
         endif()
     endif()
 
-    # The same twenty-three runs run.sh performs: twenty-one suites, plus the
+    # The same twenty-six runs run.sh performs: twenty-four suites, plus the
     # two that run a second time at a different reactor count.
     add_test(NAME close_semantics
              COMMAND ${TCP_TEST_PREFIX} $<TARGET_FILE:close_semantics>)
@@ -156,6 +159,12 @@ if(TCP_BUILD_SUITES)
              COMMAND ${TCP_TEST_PREFIX} $<TARGET_FILE:io_backend>)
     add_test(NAME io_backend_policy
              COMMAND ${TCP_TEST_PREFIX} $<TARGET_FILE:io_backend_policy>)
+    add_test(NAME reactor_isolated
+             COMMAND ${TCP_TEST_PREFIX} $<TARGET_FILE:reactor_isolated>)
+    add_test(NAME handler_pool
+             COMMAND ${TCP_TEST_PREFIX} $<TARGET_FILE:handler_pool>)
+    add_test(NAME settings_snapshot
+             COMMAND ${TCP_TEST_PREFIX} $<TARGET_FILE:settings_snapshot>)
     add_test(NAME frame_codec
              COMMAND ${TCP_TEST_PREFIX} $<TARGET_FILE:frame_codec>)
     add_test(NAME tcp_server_fsm_test
@@ -171,7 +180,8 @@ if(TCP_BUILD_SUITES)
                          harness_selftest watermark hardening frame_codec
                          tcp_server_fsm_test syscall_seam latency_histograms
                          sweep_slices sweep_cursor write_through review_stress
-                         io_backend io_backend_policy
+                         io_backend io_backend_policy reactor_isolated
+                         handler_pool settings_snapshot
                          PROPERTIES TIMEOUT 300)
 endif()
 

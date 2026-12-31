@@ -1,6 +1,6 @@
 # Testing
 
-Twenty-one suites, twenty-three runs, three configurations. `verify/run.sh` is the
+Twenty-four suites, twenty-six runs, three configurations. `verify/run.sh` is the
 authority; `CMakeLists.txt` mirrors it for `ctest`. What follows is how a suite
 is written, and why the client half of every one of them now lives in a single
 file.
@@ -138,6 +138,25 @@ powers of two in microseconds, with a final `>=1024us` bucket for the long
 tail. `verify/suites/latency_histograms.cpp` asserts the flag-off case (all three
 empty), a sleeping handler's recorded duration, and queue-wait growth while
 the reactor is blocked.
+
+### Reactor isolation and handler pool
+
+A reactor takes everything it needs from a `reactor_env`: a resolved
+`reactor_settings` snapshot, references to `server_stats` and the three
+callbacks, a `run_view`, `reactor_faults`, and a `reactor_host` interface for
+the few cold events (connection opened/closed, reactor failed, stop requested).
+`server` implements `reactor_host` privately; a reactor never names `server`.
+`callback_scope` tracks the owner identity through a thread-local slot, so a
+reactor or a pool worker can ask its owner to stop without knowing its type.
+
+`handler_pool` is the offload pool extracted from `server`: bounded queue,
+per-connection submission order and exclusion, parallel across connections,
+and workers running inside `callback_scope`. `server::offload()` forwards to it.
+
+`verify/suites/reactor_isolated.cpp` drives a real `reactor` with a fake host
+and no server (I1-I11); `verify/suites/handler_pool.cpp` tests the pool alone
+and through a server (P1-P7, S1-S2); `verify/suites/settings_snapshot.cpp`
+checks that resolved settings reach the reactor.
 
 ## Writing a suite
 

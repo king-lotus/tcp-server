@@ -3771,12 +3771,135 @@ inline sweep_action classify_sweep(const connection& c,
 
 }  // namespace detail
 
+// ==================== What a reactor takes from its owner ====================
+//
+// A reactor used to hold a pointer to server and reach through it. Everything
+// it takes is stated here instead, in three kinds by how often it is touched:
+//
+//   settings       a snapshot of the configuration, resolved once when the
+//                  reactor is built. Read on the hot path.
+//   collaborators  the stats sink, the application's callbacks, the run state
+//                  and the fault switches: references into the owner, which
+//                  outlives its reactors.
+//   host           the few cold events that need the owner to act. A virtual
+//                  interface is fine here; none of it is per frame.
+//
+// The dependency runs one way: the server builds reactors and implements the
+// host; a reactor knows nothing of the server.
+
+enum class server_life : int {
+    stopped = 0, starting = 1, running = 2, stopping = 3
+};
+
+template <typename... Args>
+using cb = std::function<void(Args...)>;
+using message_handler_fn = cb<uint64_t, const uint8_t*, size_t>;
+using conn_state_handler_fn = cb<uint64_t, const std::string&, bool>;
+using close_handler_fn = cb<uint64_t, const std::string&, const char*>;
+
+// Which owner's callback, if any, the calling thread is running inside. stop()
+// from a callback can only request a stop (a thread cannot join itself), and
+// that is decided by asking this. The owner is an identity, not a type, so a
+// reactor can take part without knowing what owns it.
+inline const void*& callback_owner_slot() noexcept {
+    static thread_local const void* owner = nullptr;
+    return owner;
+}
+inline bool in_callback_of(const void* owner) noexcept {
+    return callback_owner_slot() == owner;
+}
+class callback_scope {
+ public:
+    explicit callback_scope(const void* owner) noexcept
+        : previous_(callback_owner_slot()) { callback_owner_slot() = owner; }
+    ~callback_scope() { callback_owner_slot() = previous_; }
+    callback_scope(const callback_scope&) = delete;
+    callback_scope& operator=(const callback_scope&) = delete;
+ private:
+    const void* previous_;
+};
+
+// The configuration a reactor reads, resolved. "0 means decide for me" fields
+// are already decided, so nothing here is recomputed per frame.
+struct reactor_settings {
+    int     max_connections = 0;
+    int     reactor_count = 1;
+    int     reactor_run_count = 1;
+    int     tick_ms = 500;
+    int     idle_timeout_ms = 120000;
+    int     close_linger_ms = 5000;
+    int64_t frame_assembly_timeout_ms = 0;      // resolved: never 0
+    size_t  rbuf_capacity = 0;
+    size_t  wbuf_capacity = 0;
+    size_t  max_pending_bytes = 0;
+    size_t  write_budget_bytes = 0;
+    size_t  read_high_watermark_bytes = 0;      // resolved
+    size_t  read_low_watermark_bytes = 0;       // resolved
+    size_t  socket_send_buffer_bytes = 0;
+    bool    allow_unknown_frame_types = false;
+    bool    latency_histograms = false;
+};
+
+// Read-only view of whether the server is running: its lifecycle reached
+// running and no component has failed. Two acquire loads, as before.
+struct run_view {
+    const std::atomic<server_life>& life;
+    const std::atomic<bool>&        failed;
+    bool running() const noexcept {
+        return life.load(std::memory_order_acquire) == server_life::running &&
+               !failed.load(std::memory_order_acquire);
+    }
+};
+
+// The fault-injection switches a reactor honours (see test_access). References
+// into the owner's switches; the reactor never writes anything but to consume
+// a one-shot.
+struct reactor_faults {
+    std::atomic<int>&  start_after;     // refuse to start once N reactors have
+    std::atomic<bool>& close_enqueue;   // refuse the next close task
+    std::atomic<bool>& worker;          // fail the next loop iteration
+    std::atomic<int>&  worker_reactor;  // fail that reactor index's loop
+};
+
+class reactor;
+
+// The cold-path services a reactor asks of whatever owns it.
+class reactor_host {
+ public:
+    virtual ~reactor_host() = default;
+    // A connection is registered with the reactor and may now be sent to.
+    // False declines it (the reactor rolls it back).
+    virtual bool connection_opened(uint64_t id,
+                                   std::shared_ptr<connection> c) noexcept = 0;
+    // The connection is gone from the reactor.
+    virtual void connection_closed(uint64_t id) noexcept = 0;
+    // The reactor's loop died; the owner decides what that means for the rest.
+    virtual void reactor_failed(reactor* r) noexcept = 0;
+    // A reactor (from inside a callback) asks the owner to wind down; the
+    // controlling thread still has to call stop() to join.
+    virtual void stop_requested() noexcept = 0;
+};
+
+// Everything a reactor is built from.
+struct reactor_env {
+    const void*                         owner;   // callback owner identity
+    reactor_host&                       host;
+    reactor_settings                    settings;
+    server_stats&                       stats;
+    const message_handler_fn&           message_handler;
+    const conn_state_handler_fn&        state_handler;
+    const close_handler_fn&             close_handler;
+    run_view                            run;
+    reactor_faults                      faults;
+    const std::atomic<reactor_slot*>&   slots;
+};
+
 // ==================== reactor ====================
 class reactor {
     friend class server;
  public:
-    reactor(int idx, server* owner, int tick_ms) noexcept
-        : idx_(idx), server_(owner), sweep_(conns_, tick_ms) {}
+    reactor(int idx, const reactor_env& env) noexcept
+        : idx_(idx), env_(env), sweep_(conns_, env.settings.tick_ms) {}
     ~reactor() noexcept { stop(); }
 
     reactor(const reactor&) = delete;
@@ -3787,6 +3910,9 @@ class reactor {
 
     // Submit through the server's lifetime barrier. A refused send requires a
     // byte-reservation rollback by the caller.
+    // Single-connection handoff for isolated reactor hosts (and tests).
+    bool submit_new_connection(fd_guard fd, std::string peer, uint64_t id,
+                               admission_ticket admission) noexcept;
     bool submit_send(uint64_t id, std::vector<uint8_t> frame) noexcept;
     bool submit_close(uint64_t id) noexcept;
     // False once this reactor's loop has left or start() failed; submissions
@@ -3807,7 +3933,7 @@ class reactor {
     // Returns false when the id is not in this reactor's map, or when wbuf has
     // no room right now (the caller then takes the queued path, which owns the
     // backpressure accounting).
-    bool try_send_local(server* expected, uint64_t id,
+    bool try_send_local(const void* expected, uint64_t id,
                       const void* data, size_t len,
                       send_result* out) noexcept;
 
@@ -4017,7 +4143,7 @@ class reactor {
     alignas(64) uint64_t bytes_sent_local_ = 0;
 
     alignas(64) int      idx_;
-    server*  server_;
+    reactor_env env_;
 
     io_backend        io_;
     // Worker-owned: false means this reactor accepts no more submissions.
@@ -4201,8 +4327,189 @@ inline void format_peer(const struct sockaddr_storage& ss,
     }
 }
 
+// ==================== handler_pool ====================
+//
+// Runs application work off the reactor threads. The server used to carry this
+// as eight data members and one method among fifty-odd others. Tasks submitted
+// for one connection run in submission order and never concurrently; tasks for
+// different connections run in parallel. The queue is bounded: offload()
+// returns false when it is full or the pool is not running. stop() drops what
+// is still queued. Workers run inside a callback_scope for the owner, so a
+// task may call the owner's stop() (which then only requests a stop: a worker
+// cannot join itself).
+class handler_pool {
+ public:
+    explicit handler_pool(const void* owner) noexcept : owner_(owner) {}
+    ~handler_pool() { stop(); }
+    handler_pool(const handler_pool&) = delete;
+    handler_pool& operator=(const handler_pool&) = delete;
+
+    bool start(int threads, size_t queue_limit) noexcept;
+    void stop() noexcept;
+    bool offload(uint64_t conn_id, std::function<void()> fn) noexcept;
+
+    bool running() const noexcept {
+        return running_.load(std::memory_order_acquire);
+    }
+    size_t queued() const noexcept {
+        return queued_.load(std::memory_order_relaxed);
+    }
+
+ private:
+    void worker() noexcept;
+
+    struct handler_conn {
+        uint64_t id = 0;
+        std::deque<std::function<void()>> queue;
+        bool active = false;
+        bool in_ready = false;
+        handler_conn* next_ready = nullptr;
+    };
+
+    const void*              owner_;
+    size_t                   queue_limit_ = 0;
+    std::vector<std::thread> threads_;
+    std::mutex               mutex_;
+    std::condition_variable  cv_;
+    std::unordered_map<uint64_t, handler_conn> queues_;
+    handler_conn*            ready_head_ = nullptr;
+    handler_conn*            ready_tail_ = nullptr;
+    std::atomic<bool>        running_{false};
+    std::atomic<size_t>      queued_{0};
+};
+
+inline bool handler_pool::start(int threads, size_t queue_limit) noexcept {
+    if (threads <= 0) return true;
+    queue_limit_ = queue_limit;
+    running_.store(true, std::memory_order_release);
+    try {
+        threads_.reserve(static_cast<size_t>(threads));
+        for (int i = 0; i < threads; ++i)
+            threads_.emplace_back([this] { worker(); });
+        return true;
+    } catch (...) {
+        stop();
+        return false;
+    }
+}
+
+inline void handler_pool::stop() noexcept {
+    {
+        std::lock_guard<std::mutex> lk(mutex_);
+        const bool was = running_.exchange(false, std::memory_order_acq_rel);
+        if (!was && threads_.empty()) return;
+    }
+    cv_.notify_all();
+    for (auto& t : threads_) {
+        if (t.joinable()) t.join();
+    }
+    threads_.clear();
+    {
+        std::lock_guard<std::mutex> lk(mutex_);
+        queues_.clear();
+        ready_head_ = ready_tail_ = nullptr;
+        queued_.store(0, std::memory_order_relaxed);
+    }
+}
+
+inline void handler_pool::worker() noexcept {
+    for (;;) {
+        std::function<void()> task;
+        uint64_t conn_id = 0;
+        {
+            std::unique_lock<std::mutex> lk(mutex_);
+            cv_.wait(lk, [this] {
+                return !running_.load(std::memory_order_acquire) ||
+                       ready_head_ != nullptr;
+            });
+            if (!running_.load(std::memory_order_acquire)) return;
+            handler_conn* hc = ready_head_;
+            if (hc == nullptr) continue;
+            ready_head_ = hc->next_ready;
+            if (ready_head_ == nullptr) ready_tail_ = nullptr;
+            hc->next_ready = nullptr;
+            hc->in_ready = false;
+            if (hc->queue.empty()) continue;
+            task = std::move(hc->queue.front());
+            hc->queue.pop_front();
+            hc->active = true;
+            conn_id = hc->id;
+            queued_.fetch_sub(1, std::memory_order_relaxed);
+        }
+        {
+            callback_scope scope(owner_);
+            try {
+                task();
+            } catch (...) {
+                // An offloaded task must not kill a pool worker; the same "do
+                // not throw" contract as an inline handler.
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk(mutex_);
+            auto it = queues_.find(conn_id);
+            if (it != queues_.end()) {
+                handler_conn& hc = it->second;
+                hc.active = false;
+                if (!hc.queue.empty()) {
+                    if (!hc.in_ready) {
+                        hc.in_ready = true;
+                        hc.next_ready = nullptr;
+                        if (ready_tail_ != nullptr)
+                            ready_tail_->next_ready = &hc;
+                        else
+                            ready_head_ = &hc;
+                        ready_tail_ = &hc;
+                    }
+                } else if (!hc.in_ready) {
+                    queues_.erase(it);
+                }
+            }
+        }
+        cv_.notify_one();
+    }
+}
+
+inline bool handler_pool::offload(uint64_t conn_id,
+                                  std::function<void()> fn) noexcept {
+    if (!running_.load(std::memory_order_acquire)) return false;
+    bool inserted = false;
+    try {
+        std::lock_guard<std::mutex> lk(mutex_);
+        if (!running_.load(std::memory_order_acquire)) return false;
+        if (queued_.load(std::memory_order_relaxed) >= queue_limit_) {
+            return false;
+        }
+        auto res = queues_.try_emplace(conn_id);
+        inserted = res.second;
+        handler_conn& hc = res.first->second;
+        hc.id = conn_id;
+        hc.queue.push_back(std::move(fn));
+        queued_.fetch_add(1, std::memory_order_relaxed);
+        if (!hc.active && !hc.in_ready) {
+            hc.in_ready = true;
+            hc.next_ready = nullptr;
+            if (ready_tail_ != nullptr)
+                ready_tail_->next_ready = &hc;
+            else
+                ready_head_ = &hc;
+            ready_tail_ = &hc;
+            cv_.notify_one();
+        }
+        return true;
+    } catch (...) {
+        if (inserted) {
+            std::lock_guard<std::mutex> lk(mutex_);
+            auto it = queues_.find(conn_id);
+            if (it != queues_.end() && it->second.queue.empty())
+                queues_.erase(it);
+        }
+        return false;
+    }
+}
+
 // ==================== server ====================
-class server {
+class server : private reactor_host {
  public:
     // Install handlers before start; never replace them while running. The
     // installers now enforce that: each returns false and leaves the handler
@@ -4228,12 +4535,9 @@ class server {
     // leaves that thread joinable, which terminates the process. The last
     // external owner may only be released after the controlling thread's stop()
     // has returned; ~server names the violation if it happens.
-    using message_handler = std::function<void(uint64_t, const uint8_t*,
-                                               size_t)>;
-    using conn_state_handler =
-        std::function<void(uint64_t, const std::string&, bool)>;
-    using close_handler = std::function<void(uint64_t, const std::string&,
-                                             const char*)>;
+    using message_handler = message_handler_fn;
+    using conn_state_handler = conn_state_handler_fn;
+    using close_handler = close_handler_fn;
 
     struct config {
         // Where to listen. The default accepts on every interface. Nothing here
@@ -4473,7 +4777,7 @@ class server {
         "owner\n"
         "  only after it has returned.\n";
     ~server() noexcept {
-        if (callback_server_ == this) {
+        if (in_callback_of(this)) {
             std::fprintf(stderr, k_fatal_error);
             std::fflush(stderr);
             std::abort();
@@ -4657,8 +4961,6 @@ class server {
     }
 
  private:
-    friend class reactor;
-
     // reactor internal interface
     bool   on_connection_opened(uint64_t id,
                                 std::shared_ptr<connection> c) noexcept;
@@ -4774,9 +5076,7 @@ class server {
     // Lifecycle states. Only the thread holding lifecycle_mutex_ moves the
     // state out of/into stopped; threads that merely observe a fatal error use
     // fail().
-    enum class life : int {
-        stopped = 0, starting = 1, running = 2, stopping = 3
-    };
+    using life = server_life;
 
     // Single upward-only failure flag, raised by the accept loop and by the
     // last live reactor. A reactor failing while another is alive does not
@@ -4813,7 +5113,6 @@ class server {
     // Optional handler offload pool; no-op when config::handler_threads == 0.
     bool start_handler_pool() noexcept;
     void stop_handler_pool() noexcept;
-    void handler_worker() noexcept;
 
     // start()'s phases. validate_start_config() resolves and checks the
     // configuration, leaving the lifecycle at stopped when it refuses. The
@@ -4837,6 +5136,21 @@ class server {
         server* owner;
         bool armed = true;
     };
+
+    // ---- reactor_host: cold-path services reactors ask of their owner ----
+    bool connection_opened(uint64_t id,
+                           std::shared_ptr<connection> c) noexcept override {
+        return on_connection_opened(id, std::move(c));
+    }
+    void connection_closed(uint64_t id) noexcept override {
+        on_connection_closed(id);
+    }
+    void reactor_failed(reactor* r) noexcept override {
+        on_reactor_failed(r);
+    }
+    void stop_requested() noexcept override { request_stop(); }
+    reactor_settings make_reactor_settings() const noexcept;
+    reactor_env make_reactor_env() noexcept;
 
     bool        init_listen_socket() noexcept;
     // The one place the listening socket is closed, so that "no socket" and "no
@@ -4961,13 +5275,6 @@ class server {
     std::mutex lifecycle_mutex_;
     // Covers publication, wake writes, and fd teardown.
     std::mutex accept_fd_mutex_;
-    inline static thread_local server* callback_server_ = nullptr;
-    struct callback_scope {
-        server* previous;
-        explicit callback_scope(server* owner) noexcept
-            : previous(callback_server_) { callback_server_ = owner; }
-        ~callback_scope() { callback_server_ = previous; }
-    };
     // The non-owner send/close path used to serialize on one submission lock
     // and one connection-map lock per call. Shard both by connection id: a
     // sender contends only with senders for the same shard, and stop() takes
@@ -4996,21 +5303,8 @@ class server {
     std::vector<std::unique_ptr<reactor>> reactors_;
     std::thread                              accept_thread_;
 
-    std::vector<std::thread> handler_threads_;
-    std::mutex               handler_mutex_;
-    std::condition_variable  handler_cv_;
-    struct handler_conn {
-        uint64_t id = 0;
-        std::deque<std::function<void()>> queue;
-        bool active = false;
-        bool in_ready = false;
-        handler_conn* next_ready = nullptr;
-    };
-    std::unordered_map<uint64_t, handler_conn> handler_queues_;
-    handler_conn* handler_ready_head_ = nullptr;
-    handler_conn* handler_ready_tail_ = nullptr;
-    std::atomic<bool>            handler_running_{false};
-    std::atomic<size_t>          handler_queued_{0};
+    // The offload pool (config::handler_threads); a no-op when 0.
+    handler_pool handlers_{this};
 
     server_stats      stats_;
     message_handler   msg_handler_;
@@ -5023,11 +5317,11 @@ class server {
 // ====================================================================
 
 inline bool reactor::start() noexcept {
-    if (server_->fail_reactor_start_after_for_test_.load(
+    if (env_.faults.start_after.load(
             std::memory_order_relaxed) >= 0) {
-        if (server_->fail_reactor_start_after_for_test_.fetch_sub(
+        if (env_.faults.start_after.fetch_sub(
                 1, std::memory_order_relaxed) == 0) {
-            server_->fail_reactor_start_after_for_test_.store(
+            env_.faults.start_after.store(
                 -1, std::memory_order_relaxed);
             return false;
         }
@@ -5035,7 +5329,7 @@ inline bool reactor::start() noexcept {
     if (running_.exchange(true)) return true;
 
     reactor_slot* slots =
-        server_->published_slots_.load(std::memory_order_acquire);
+        env_.slots.load(std::memory_order_acquire);
     slot_ = slots ? &slots[idx_] : nullptr;
 
     if (!io_.open(REACTOR_WAKE_TAG)) {
@@ -5050,14 +5344,14 @@ inline bool reactor::start() noexcept {
     // resolved_reactor_count_for_test_, and dividing by the un-overridden
     // number would shrink every queue below its intended share.
     const size_t run_reactors = std::max<size_t>(
-        1, server_->reactor_run_count_.load(std::memory_order_acquire));
+        1, env_.settings.reactor_run_count);
     const size_t share =
-        static_cast<size_t>(server_->cfg_.max_connections) / run_reactors;
+        static_cast<size_t>(env_.settings.max_connections) / run_reactors;
     pending_task_cap_ = std::max(k_min_pending_tasks, share * 4);
     data_task_cap_ = pending_task_cap_ - k_control_task_reserve;
     // Fixed for this run; all connections on this reactor share two sizes.
-    rbuf_pool_.init(server_->rbuf_capacity());
-    wbuf_pool_.init(server_->wbuf_capacity());
+    rbuf_pool_.init(env_.settings.rbuf_capacity);
+    wbuf_pool_.init(env_.settings.wbuf_capacity);
     // Both batch vectors reserve the cap up front, so the swap in
     // process_pending() never allocates. Connection handoffs get a small
     // initial reservation and grow amortized rather than reserving cap-sized
@@ -5090,8 +5384,8 @@ inline bool reactor::start() noexcept {
 }
 
 inline void reactor::stop() noexcept {
-    if (server_->callback_server_ == server_) {
-        server_->request_stop(); return;
+    if (in_callback_of(env_.owner)) {
+        env_.host.stop_requested(); return;
     }
     {
         std::lock_guard<std::mutex> lk(pending_mutex_);
@@ -5105,13 +5399,13 @@ inline void reactor::stop() noexcept {
 }
 
 inline void reactor::cleanup(const char* reason) noexcept {
-    server::callback_scope callbacks(server_);
+    callback_scope callbacks(env_.owner);
     // Discard waiting tasks. A new_conn_task's fd_guard closes an unclaimed
     // socket and its admission ticket releases the reservation; a send_task's
     // frame vector is freed with the task.
     {
         std::lock_guard<std::mutex> lk(pending_mutex_);
-        server_->stats_ref().pending_tasks_depth.fetch_sub(
+        env_.stats.pending_tasks_depth.fetch_sub(
             pending_tasks_.size() + pending_conns_.size(),
             std::memory_order_relaxed);
         // The send_tasks dropped here already counted their frames into
@@ -5169,15 +5463,15 @@ inline void reactor::process_pending() noexcept {
             active_conns_.swap(pending_conns_);
         const size_t moved = active_tasks_.size() + active_conns_.size();
         if (moved != 0)
-            server_->stats_ref().pending_tasks_depth.fetch_sub(
+            env_.stats.pending_tasks_depth.fetch_sub(
                 moved, std::memory_order_relaxed);
     }
     for (auto& c : active_conns_) {
-        if (!running_.load() || !server_->is_running()) break;
+        if (!running_.load() || !env_.run.running()) break;
         {
             detail::latency_sample sample(
-                server_->latency_histograms_enabled()
-                    ? &server_->stats_ref().queue_wait_us : nullptr,
+                env_.settings.latency_histograms
+                    ? &env_.stats.queue_wait_us : nullptr,
                 c.enqueued_at);
             handle_task(c);
         }
@@ -5188,11 +5482,11 @@ inline void reactor::process_pending() noexcept {
     // why that cannot leak and is not counted). The same break drops remaining
     // connection tasks, whose fd_guard and ticket clean up on destruction.
     for (auto& t : active_tasks_) {
-        if (!running_.load() || !server_->is_running()) break;
+        if (!running_.load() || !env_.run.running()) break;
         {
             detail::latency_sample sample(
-                server_->latency_histograms_enabled()
-                    ? &server_->stats_ref().queue_wait_us : nullptr,
+                env_.settings.latency_histograms
+                    ? &env_.stats.queue_wait_us : nullptr,
                 t.enqueued_at);
             // One indirect call through the table, indexed by the alternative.
             k_task_dispatch[t.task.index()](this, t.task);
@@ -5214,9 +5508,9 @@ inline bool reactor::enqueue(queue_task task) noexcept {
                            ? data_task_cap_ : pending_task_cap_;
     {
         std::lock_guard<std::mutex> lk(pending_mutex_);
-        if (!running_.load() || !server_->is_running() ||
+        if (!running_.load() || !env_.run.running() ||
             pending_tasks_.size() + pending_conns_.size() >= cap) {
-            server_->stats_ref().queue_drops.fetch_add(
+            env_.stats.queue_drops.fetch_add(
                 1, std::memory_order_relaxed);
             return false;
         }
@@ -5227,13 +5521,13 @@ inline bool reactor::enqueue(queue_task task) noexcept {
         // load into one eventfd syscall per frame.
         const bool was_empty =
             pending_tasks_.empty() && pending_conns_.empty();
-        const auto stamp = server_->latency_histograms_enabled()
+        const auto stamp = env_.settings.latency_histograms
                                ? std::chrono::steady_clock::now()
                                : std::chrono::steady_clock::time_point{};
         pending_tasks_.emplace_back(timed_task{std::move(task), stamp});
-        server_->stats_ref().pending_tasks_total.fetch_add(
+        env_.stats.pending_tasks_total.fetch_add(
             1, std::memory_order_relaxed);
-        server_->stats_ref().pending_tasks_depth.fetch_add(
+        env_.stats.pending_tasks_depth.fetch_add(
             1, std::memory_order_relaxed);
         // Serialize notification with stop's descriptor cleanup. No producer
         // touches the backend wake fd after releasing this lock.
@@ -5246,8 +5540,8 @@ inline size_t reactor::submit_new_connections(
         new_conn_task* tasks, size_t count) noexcept {
     if (count == 0) return 0;
     std::lock_guard<std::mutex> lk(pending_mutex_);
-    if (!running_.load() || !server_->is_running()) {
-        server_->stats_ref().queue_drops.fetch_add(
+    if (!running_.load() || !env_.run.running()) {
+        env_.stats.queue_drops.fetch_add(
             count, std::memory_order_relaxed);
         return 0;
     }
@@ -5256,7 +5550,7 @@ inline size_t reactor::submit_new_connections(
         total < pending_task_cap_ ? pending_task_cap_ - total : 0;
     const size_t queued = std::min(count, room);
     if (queued == 0) {
-        server_->stats_ref().queue_drops.fetch_add(
+        env_.stats.queue_drops.fetch_add(
             count, std::memory_order_relaxed);
         return 0;
     }
@@ -5267,13 +5561,13 @@ inline size_t reactor::submit_new_connections(
         if (need > pending_conns_.capacity())
             pending_conns_.reserve(need);
     } catch (...) {
-        server_->stats_ref().queue_drops.fetch_add(
+        env_.stats.queue_drops.fetch_add(
             count, std::memory_order_relaxed);
         return 0;
     }
     const bool was_empty =
         pending_tasks_.empty() && pending_conns_.empty();
-    const auto stamp = server_->latency_histograms_enabled()
+    const auto stamp = env_.settings.latency_histograms
                            ? std::chrono::steady_clock::now()
                            : std::chrono::steady_clock::time_point{};
     for (size_t i = 0; i < queued; ++i) {
@@ -5281,16 +5575,27 @@ inline size_t reactor::submit_new_connections(
         pending_conns_.emplace_back(std::move(tasks[i]));
     }
     if (count > queued)
-        server_->stats_ref().queue_drops.fetch_add(
+        env_.stats.queue_drops.fetch_add(
             count - queued, std::memory_order_relaxed);
-    server_->stats_ref().pending_tasks_total.fetch_add(
+    env_.stats.pending_tasks_total.fetch_add(
         queued, std::memory_order_relaxed);
-    server_->stats_ref().pending_tasks_depth.fetch_add(
+    env_.stats.pending_tasks_depth.fetch_add(
         queued, std::memory_order_relaxed);
     // Serialize notification with stop's descriptor cleanup. No producer
     // touches the backend wake fd after releasing this lock.
     if (was_empty) wakeup();
     return queued;
+}
+
+inline bool reactor::submit_new_connection(
+        fd_guard fd, std::string peer, uint64_t id,
+        admission_ticket admission) noexcept {
+    new_conn_task t;
+    t.fd = std::move(fd);
+    t.peer = std::move(peer);
+    t.id = id;
+    t.admission = std::move(admission);
+    return submit_new_connections(&t, 1) == 1;
 }
 
 inline void reactor::handle_task(new_conn_task& t) noexcept {
@@ -5305,21 +5610,21 @@ inline void reactor::handle_task(new_conn_task& t) noexcept {
         // add that delay to every idle timeout (observed: up to ~90 ms of
         // extra lateness against a 100 ms tick).
         c->last_recv_ms = t.accepted_ms;
-        c->rbuf.attach(rbuf_pool_.acquire(), server_->rbuf_capacity());
-        c->wbuf.attach(wbuf_pool_.acquire(), server_->wbuf_capacity());
+        c->rbuf.attach(rbuf_pool_.acquire(), env_.settings.rbuf_capacity);
+        c->wbuf.attach(wbuf_pool_.acquire(), env_.settings.wbuf_capacity);
         c->sm.attach(&c->wbuf, &c->rbuf, &c->pending_bytes);
 
         if (io_.add(t.fd.fd, io_read, t.id) < 0) {
-            server_->stats_ref().epoll_ctl_errors.fetch_add(
+            env_.stats.epoll_ctl_errors.fetch_add(
                 1, std::memory_order_relaxed);
-            server_->stats_ref().rejected.fetch_add(
+            env_.stats.rejected.fetch_add(
                 1, std::memory_order_relaxed);
             return;  // The task's fd_guard closes the descriptor.
         }
         c->fd = t.fd.release();
         c->registered_events = io_read;   // what the ADD above registered
-        if (server_->cfg_.socket_send_buffer_bytes > 0) {
-            const size_t asked = server_->cfg_.socket_send_buffer_bytes;
+        if (env_.settings.socket_send_buffer_bytes > 0) {
+            const size_t asked = env_.settings.socket_send_buffer_bytes;
             int sndbuf = asked > static_cast<size_t>(INT_MAX)
                              ? INT_MAX
                              : static_cast<int>(asked);
@@ -5337,20 +5642,20 @@ inline void reactor::handle_task(new_conn_task& t) noexcept {
             // the map entry does not outlive the descriptor either:
             // unregister_conn() alone left a ghost behind.
             discard_rejected_conn(c.get());
-            server_->stats_ref().rejected.fetch_add(
+            env_.stats.rejected.fetch_add(
                 1, std::memory_order_relaxed);
             return;
         }
-        if (!server_->on_connection_opened(t.id, c)) {
+        if (!env_.host.connection_opened(t.id, c)) {
             discard_rejected_conn(c.get());
-            server_->stats_ref().rejected.fetch_add(
+            env_.stats.rejected.fetch_add(
                 1, std::memory_order_relaxed);
             return;
         }
         // Counted only once the socket is fully owned by both maps: an accepted
         // client must not inflate accepted when the reactor then rejects it,
         // otherwise accepted - closed stops matching reality.
-        server_->stats_ref().accepted.fetch_add(
+        env_.stats.accepted.fetch_add(
             1, std::memory_order_relaxed);
 
         // Nothing after this line may count rejected. Every earlier failure
@@ -5367,7 +5672,7 @@ inline void reactor::handle_task(new_conn_task& t) noexcept {
         // read as a claim about this server, and the caller's own handler is
         // where the exception belongs -- swallowing it here is exactly what
         // lets whoever wrote it find out.)
-        auto& sh = server_->state_handler_ref();
+        auto& sh = env_.state_handler;
         if (sh) {
             try {
                 sh(t.id, c->peer, true);
@@ -5377,7 +5682,7 @@ inline void reactor::handle_task(new_conn_task& t) noexcept {
         }
     } catch (...) {
         // Before registration, the task's fd_guard closes the socket.
-        server_->stats_ref().rejected.fetch_add(
+        env_.stats.rejected.fetch_add(
             1, std::memory_order_relaxed);
     }
 }
@@ -5399,9 +5704,9 @@ inline void reactor::handle_task(send_task& task) noexcept {
         // the bytes -- the same event the two refusal branches below account
         // for. Without this, a reply lost this way is invisible in both drop
         // counters.
-        server_->stats_ref().bytes_dropped.fetch_add(
+        env_.stats.bytes_dropped.fetch_add(
             f.size(), std::memory_order_relaxed);
-        server_->stats_ref().queue_drops.fetch_add(
+        env_.stats.queue_drops.fetch_add(
             1, std::memory_order_relaxed);
         return;
     }
@@ -5424,9 +5729,9 @@ inline void reactor::handle_task(send_task& task) noexcept {
         // reach made the two incomparable across a close -- the same event
         // would show up as a frame drop or a byte drop depending on whether the
         // teardown had finished yet.
-        server_->stats_ref().bytes_dropped.fetch_add(
+        env_.stats.bytes_dropped.fetch_add(
             f.size(), std::memory_order_relaxed);
-        server_->stats_ref().queue_drops.fetch_add(
+        env_.stats.queue_drops.fetch_add(
             1, std::memory_order_relaxed);
         maybe_resume_read(c);
         return;
@@ -5450,9 +5755,9 @@ inline void reactor::handle_task(send_task& task) noexcept {
     // branch reached is what made them incomparable.
     if (c->wbuf.writable() < f.size()) {
         c->pending_bytes.fetch_sub(f.size(), std::memory_order_relaxed);
-        server_->stats_ref().bytes_dropped.fetch_add(
+        env_.stats.bytes_dropped.fetch_add(
             f.size(), std::memory_order_relaxed);
-        server_->stats_ref().queue_drops.fetch_add(
+        env_.stats.queue_drops.fetch_add(
             1, std::memory_order_relaxed);
         maybe_resume_read(c);
         return;
@@ -5478,10 +5783,10 @@ inline void reactor::handle_task(send_task& task) noexcept {
 // obal submission/connection locks, the task queue, its eventfd wakeup, or the
 // frame vector the queued path allocates. The queue is still the only path for
 // application threads and for connections owned by another reactor.
-inline bool reactor::try_send_local(server* expected,
+inline bool reactor::try_send_local(const void* expected,
                                      uint64_t id, const void* data, size_t len,
                                      send_result* out) noexcept {
-    if (server_ != expected) return false;   // another server owns this thread
+    if (env_.owner != expected) return false;   // another owner's thread
     auto it = conns_.find(id);
     if (it == conns_.end()) return false;   // another reactor owns it
 
@@ -5505,9 +5810,9 @@ inline bool reactor::try_send_local(server* expected,
 
     size_t old = c->pending_bytes.load(std::memory_order_relaxed);
     for (;;) {
-        if (old > server_->cfg_.max_pending_bytes ||
-            frame_size > server_->cfg_.max_pending_bytes - old) {
-            server_->stats_ref().queue_drops.fetch_add(
+        if (old > env_.settings.max_pending_bytes ||
+            frame_size > env_.settings.max_pending_bytes - old) {
+            env_.stats.queue_drops.fetch_add(
                 1, std::memory_order_relaxed);
             *out = send_result::overloaded;
             return true;
@@ -5542,8 +5847,8 @@ inline bool reactor::try_send_local(server* expected,
 }
 
 inline bool reactor::submit_close(uint64_t id) noexcept {
-    if (server_->fail_close_enqueue_for_test_.load(std::memory_order_relaxed)) {
-        server_->fail_close_enqueue_for_test_.store(
+    if (env_.faults.close_enqueue.load(std::memory_order_relaxed)) {
+        env_.faults.close_enqueue.store(
             false, std::memory_order_relaxed);
         return false;
     }
@@ -5633,7 +5938,7 @@ inline void reactor::apply_interest(connection* c,
             return;
         }
     }
-    server_->stats_ref().epoll_ctl_errors.fetch_add(
+    env_.stats.epoll_ctl_errors.fetch_add(
         1, std::memory_order_relaxed);
     close_conn(c, fail_reason, false);
 }
@@ -5683,7 +5988,7 @@ inline void reactor::pause_read(connection* c) noexcept {
     // A continuation queued before the pause would keep the loop on a zero
     // epoll timeout; take it off the list now.
     unschedule_read(c);
-    server_->stats_ref().read_pauses.fetch_add(1, std::memory_order_relaxed);
+    env_.stats.read_pauses.fetch_add(1, std::memory_order_relaxed);
     apply_interest(c, "epoll pause registration failed");
 }
 
@@ -5714,12 +6019,12 @@ inline void reactor::apply_resume(connection* c,
 inline void reactor::maybe_resume_read(connection* c) noexcept {
     if (!c->sm.read_paused()) return;
     if (c->pending_bytes.load(std::memory_order_relaxed) <=
-        server_->cfg_.resolved_read_low_watermark())
+        env_.settings.read_low_watermark_bytes)
         resume_read(c);
 }
 
 inline drain_outcome reactor::drain_wbuf(connection* c) noexcept {
-    size_t budget = server_->cfg_.write_budget_bytes;
+    size_t budget = env_.settings.write_budget_bytes;
     while (!c->wbuf.empty()) {
         if (!budget) return drain_outcome::stalled;
         auto s = c->wbuf.spans();
@@ -5743,7 +6048,7 @@ inline drain_outcome reactor::drain_wbuf(connection* c) noexcept {
             // the same thing as EAGAIN above, and the callers are the ones that
             // have to know the difference -- see handle_write and park_close.
             if (errno == EPIPE) {
-                server_->stats_ref().epipe_writes.fetch_add(
+                env_.stats.epipe_writes.fetch_add(
                     1, std::memory_order_relaxed);
                 return drain_outcome::dead;
             }
@@ -5818,7 +6123,7 @@ inline int reactor::handle_read(connection* c) noexcept {
     // nothing can be missed.
     bool short_read = false;
     for (;;) {
-        if (!server_->is_running()) return dispatched();
+        if (!env_.run.running()) return dispatched();
         // Parse whatever is already a complete frame
         parse_frames(c, frames_left);
         if (c->sm.closed())
@@ -5841,7 +6146,7 @@ inline int reactor::handle_read(connection* c) noexcept {
         // Cheap test first: almost every frame is below the mark, and the state
         // predicate (two generated accessors) is only worth asking past it.
         if (c->pending_bytes.load(std::memory_order_relaxed) >=
-                server_->cfg_.resolved_read_high_watermark() &&
+                env_.settings.read_high_watermark_bytes &&
             c->sm.backpressure_applies()) {
             pause_read(c);
             return dispatched();
@@ -5890,7 +6195,7 @@ inline int reactor::handle_read(connection* c) noexcept {
             // and it never sees the result. Park the close instead where we
             // can: after our own half-close, or (for an application close) with
             // the FIN to go out once wbuf drains.
-            server_->stats_ref().eof_reads.fetch_add(
+            env_.stats.eof_reads.fetch_add(
                 1, std::memory_order_relaxed);
             c->sm.on_eof();
             // No re-parse here, and none is missing. Two things hold at this
@@ -5951,7 +6256,7 @@ inline void reactor::serve_readable(connection* c) noexcept {
     // are still reserved (pending_bytes > 0), re-enters finish_peer_closed, and
     // closes gracefully over them.
     if (!c->sm.closed() && c->sm.write_armed() && !c->sm.peer_closed() &&
-        server_->is_running())
+        env_.run.running())
         handle_write(c);
     defer_interest_ = nullptr;
     if (!c->sm.closed())
@@ -6154,7 +6459,7 @@ inline void reactor::parse_frames(connection* c,
     // send_to(); if its arm_write() fails, the connection is torn down before
     // this loop gets back to the header. Continuing would keep parsing and
     // dispatching frames on a connection the reactor has already retired.
-    while (server_->is_running() && frames_left > 0 &&
+    while (env_.run.running() && frames_left > 0 &&
            !c->sm.closed() &&
            c->rbuf.readable() >= FRAME_HEADER_SIZE) {
         // Read backpressure stops here, at a frame boundary with the header
@@ -6167,7 +6472,7 @@ inline void reactor::parse_frames(connection* c,
         // Cheap test first: almost every frame is below the mark, and the state
         // predicate (two generated accessors) is only worth asking past it.
         if (c->pending_bytes.load(std::memory_order_relaxed) >=
-                server_->cfg_.resolved_read_high_watermark() &&
+                env_.settings.read_high_watermark_bytes &&
             c->sm.backpressure_applies()) {
             pause_read(c);
             return;
@@ -6182,22 +6487,22 @@ inline void reactor::parse_frames(connection* c,
         // whole, is looked at until it resumes.
         const decoded_header h = decode_header(
             hdr, FRAME_HEADER_SIZE,
-            server_->cfg_.allow_unknown_frame_types);
+            env_.settings.allow_unknown_frame_types);
         const frame_type type = h.type;
         const uint32_t len = h.len;
         switch (h.status) {
             case header_status::bad_magic:
-                server_->stats_ref().parse_errors.fetch_add(
+                env_.stats.parse_errors.fetch_add(
                     1, std::memory_order_relaxed);
                 close_conn(c, "bad magic", false); return;
             case header_status::unknown_type:
                 // Kept apart from parse_errors: the stream was intact and
                 // the peer's protocol was not, so the remedies differ.
-                server_->stats_ref().unknown_frame_types.fetch_add(
+                env_.stats.unknown_frame_types.fetch_add(
                     1, std::memory_order_relaxed);
                 close_conn(c, "unknown frame type", false); return;
             case header_status::frame_too_large:
-                server_->stats_ref().parse_errors.fetch_add(
+                env_.stats.parse_errors.fetch_add(
                     1, std::memory_order_relaxed);
                 close_conn(c, "frame too large", false); return;
             case header_status::need_more:
@@ -6226,8 +6531,8 @@ inline void reactor::parse_frames(connection* c,
         if (type == frame_type::PING && !c->sm.closing()) {
             const auto& pong = pong_frame();
             size_t pending = c->pending_bytes.load(std::memory_order_relaxed);
-            while (pending <= server_->cfg_.max_pending_bytes &&
-                   pong.size() <= server_->cfg_.max_pending_bytes - pending) {
+            while (pending <= env_.settings.max_pending_bytes &&
+                   pong.size() <= env_.settings.max_pending_bytes - pending) {
                 if (c->pending_bytes.compare_exchange_weak(
                         pending, pending + pong.size(),
                         std::memory_order_relaxed,
@@ -6283,7 +6588,7 @@ inline void reactor::parse_frames(connection* c,
                 // either be sent past the FIN -- which the kernel refuses --
                 // or silently lost. The peer is entitled to nothing more than
                 // the reply it asked for.
-                server_->stats_ref().frames_dropped_on_close.fetch_add(
+                env_.stats.frames_dropped_on_close.fetch_add(
                     1, std::memory_order_relaxed);
                 c->rbuf.consume(len);
                 continue;
@@ -6305,7 +6610,7 @@ inline void reactor::parse_frames(connection* c,
             // DATA, or an unknown type the application opted into delivering
             // as DATA. The header check above rejected every other one, so no
             // further type test is needed here.
-            auto& mh = server_->msg_handler_ref();
+            auto& mh = env_.message_handler;
             if (!mh) {
                 c->rbuf.consume(len);
                 continue;
@@ -6330,8 +6635,8 @@ inline void reactor::parse_frames(connection* c,
             }
             {
                 detail::latency_sample sample(
-                    server_->latency_histograms_enabled()
-                        ? &server_->stats_ref().handler_duration_us
+                    env_.settings.latency_histograms
+                        ? &env_.stats.handler_duration_us
                         : nullptr);
                 try {
                     mh(c->id, payload, len);
@@ -6413,7 +6718,7 @@ inline void reactor::discard_rejected_conn(connection* c) noexcept {
     state_guard guard(c);
     unregister_conn(c);
     conns_.erase(c->id);
-    server_->on_connection_closed(c->id);
+    env_.host.connection_closed(c->id);
     c->sm.on_rejected();
     // The task holds the last reference and would release the ticket on return
     // either way; releasing it here instead frees the admission slot now rather
@@ -6440,7 +6745,7 @@ inline void reactor::discard_pending_output(connection* c) noexcept {
     // The in-flight frame boundary dies with the buffer.
     c->send_frame_remain = 0;
     c->pending_bytes.fetch_sub(remaining, std::memory_order_relaxed);
-    server_->stats_ref().bytes_dropped.fetch_add(
+    env_.stats.bytes_dropped.fetch_add(
         remaining, std::memory_order_relaxed);
 }
 
@@ -6705,11 +7010,11 @@ inline void reactor::teardown_closed(connection* c, const char* reason,
     // backend del + close + fd = -1
     unregister_conn(c, graceful);
 
-    server_->stats_ref().closed.fetch_add(1, std::memory_order_relaxed);
+    env_.stats.closed.fetch_add(1, std::memory_order_relaxed);
     if (!graceful)
-        server_->stats_ref().aborted.fetch_add(
+        env_.stats.aborted.fetch_add(
             1, std::memory_order_relaxed);
-    server_->on_connection_closed(c->id);
+    env_.host.connection_closed(c->id);
     c->admission.reset();
 
     // Queue the deferred notification: one entry, one insertion.
@@ -6734,7 +7039,7 @@ inline void reactor::teardown_closed(connection* c, const char* reason,
         entry.reason = reason;
         pending_closes_.push_back(std::move(entry));
     } catch (...) {
-        server_->stats_ref().close_callbacks_dropped.fetch_add(1,
+        env_.stats.close_callbacks_dropped.fetch_add(1,
             std::memory_order_relaxed);
     }
 }
@@ -6757,7 +7062,7 @@ inline void reactor::flush_close_callbacks() noexcept {
 
     for (auto& e : close_batch_) {
         finish_close(e.conn);              // connection may die here
-        auto& sh = server_->state_handler_ref();
+        auto& sh = env_.state_handler;
         // Each callback is contained separately: a throw from the state
         // handler must not suppress the close notification, and either one is
         // an application bug rather than a reason to terminate a server that
@@ -6766,16 +7071,16 @@ inline void reactor::flush_close_callbacks() noexcept {
             try {
                 sh(e.id, e.peer, false);
             } catch (...) {
-                server_->stats_ref().callback_exceptions.fetch_add(
+                env_.stats.callback_exceptions.fetch_add(
                     1, std::memory_order_relaxed);
             }
         }
-        if (server_->close_handler_) {
+        if (env_.close_handler) {
             try {
-                server_->close_handler_(e.id, e.peer,
+                env_.close_handler(e.id, e.peer,
                                         e.reason ? e.reason : "");
             } catch (...) {
-                server_->stats_ref().callback_exceptions.fetch_add(
+                env_.stats.callback_exceptions.fetch_add(
                     1, std::memory_order_relaxed);
             }
         }
@@ -6852,10 +7157,10 @@ inline void reactor::do_tick_impl() {
 
     detail::sweep_ctx ctx{};
     ctx.now           = now;
-    ctx.cutoff        = ctx.now - server_->idle_timeout_ms();
-    ctx.linger        = server_->close_linger_ms();
-    ctx.frame_timeout = server_->cfg_.resolved_frame_assembly_timeout_ms();
-    ctx.low_watermark = server_->cfg_.resolved_read_low_watermark();
+    ctx.cutoff        = ctx.now - env_.settings.idle_timeout_ms;
+    ctx.linger        = env_.settings.close_linger_ms;
+    ctx.frame_timeout = env_.settings.frame_assembly_timeout_ms;
+    ctx.low_watermark = env_.settings.read_low_watermark_bytes;
     using conn_ptr = std::shared_ptr<connection>;
     std::vector<conn_ptr> wanted;     // close_wanted refused queue
     std::vector<conn_ptr> resumable;  // paused, backlog below low
@@ -6883,12 +7188,12 @@ inline void reactor::do_tick_impl() {
                 break;
             case detail::sweep_action::idle:
                 idle.push_back(cp);
-                server_->stats_ref().idle_timeouts.fetch_add(
+                env_.stats.idle_timeouts.fetch_add(
                     1, std::memory_order_relaxed);
                 break;
             case detail::sweep_action::stalled:
                 stalled.push_back(cp);
-                server_->stats_ref().frame_assembly_timeouts.fetch_add(
+                env_.stats.frame_assembly_timeouts.fetch_add(
                     1, std::memory_order_relaxed);
                 break;
             case detail::sweep_action::none: break;
@@ -6897,7 +7202,7 @@ inline void reactor::do_tick_impl() {
             (void)c->sm.take_close_wanted();
     });
     {
-        server_stats& st = server_->stats_ref();
+        server_stats& st = env_.stats;
         st.sweep_slices.fetch_add(1, std::memory_order_relaxed);
         uint64_t seen = st.sweep_slice_max.load(std::memory_order_relaxed);
         while (visited > seen &&
@@ -6914,7 +7219,7 @@ inline void reactor::do_tick_impl() {
 }
 
 inline void reactor::publish_stats() noexcept {
-    server_stats& stats = server_->stats_ref();
+    server_stats& stats = env_.stats;
     if (frames_recv_local_ != 0) {
         stats.frames_recv.fetch_add(
             frames_recv_local_, std::memory_order_relaxed);
@@ -6958,14 +7263,14 @@ inline void reactor::publish_stats() noexcept {
 
 inline void reactor::loop() noexcept {
     current_ = this;
-    server::callback_scope callbacks(server_);
+    callback_scope callbacks(env_.owner);
     try {
         std::array<io_event, 1024> events{};
-        const int tick_ms = server_->tick_ms();
+        const int tick_ms = env_.settings.tick_ms;
         sweep_.begin(now_ms());
 
         while (running_.load(std::memory_order_acquire) &&
-               server_->is_running()) {
+               env_.run.running()) {
             // Progress is a completed loop iteration. Stamped at the top so
             // every path through the body, including an EINTR continue, counts;
             // a handler that blocks stops the stamp advancing.
@@ -6976,18 +7281,18 @@ inline void reactor::loop() noexcept {
             // the exchange and throws, so injection produces exactly one
             // quarantine rather than every reactor scheduled in the same
             // window.
-            if (server_->fail_worker_for_test_.load(
+            if (env_.faults.worker.load(
                     std::memory_order_relaxed) &&
-                server_->fail_worker_for_test_.exchange(
+                env_.faults.worker.exchange(
                     false, std::memory_order_relaxed)) {
                 throw 1;
             }
             // The indexed form targets one reactor deterministically; the
             // exchange resets it so the injection is one-shot.
-            const int who = server_->fail_worker_reactor_for_test_.load(
+            const int who = env_.faults.worker_reactor.load(
                 std::memory_order_relaxed);
             if (who == idx_ &&
-                server_->fail_worker_reactor_for_test_.exchange(
+                env_.faults.worker_reactor.exchange(
                     -1, std::memory_order_relaxed) == idx_) {
                 throw 1;
             }
@@ -7009,7 +7314,7 @@ inline void reactor::loop() noexcept {
             const int wait_ms = read_head_ ? 0
                 : static_cast<int>(std::min<int64_t>(
                       std::max<int64_t>(until_slice, 0), tick_ms));
-            const bool measure_lag = server_->latency_histograms_enabled();
+            const bool measure_lag = env_.settings.latency_histograms;
             std::chrono::steady_clock::time_point wait_start{};
             if (measure_lag) {
                 wait_start = std::chrono::steady_clock::now();
@@ -7018,7 +7323,7 @@ inline void reactor::loop() noexcept {
             int epoll_errno = 0;
             {
                 detail::latency_sample lag(
-                    measure_lag ? &server_->stats_ref().loop_lag_us : nullptr,
+                    measure_lag ? &env_.stats.loop_lag_us : nullptr,
                     wait_start, static_cast<uint64_t>(wait_ms) * 1000);
                 n = io_.wait(events.data(),
                              static_cast<int>(events.size()), wait_ms);
@@ -7034,12 +7339,12 @@ inline void reactor::loop() noexcept {
             }
             if (n < 0) {
                 if (epoll_errno == EINTR) continue;
-                server_->on_reactor_failed(this);
+                env_.host.reactor_failed(this);
                 break;
             }
             for (int i = 0; i < n; ++i) {
                 if (!running_.load(std::memory_order_acquire) ||
-                    !server_->is_running())
+                    !env_.run.running())
                     break;
                 // Events carry the connection id, not the descriptor. A
                 // descriptor can be recycled by a close + accept in the same
@@ -7104,11 +7409,11 @@ inline void reactor::loop() noexcept {
             // to join.
             flush_close_callbacks();
             if (!running_.load(std::memory_order_acquire) ||
-                !server_->is_running())
+                !env_.run.running())
                 break;
             process_pending();
             if (!running_.load(std::memory_order_acquire) ||
-                !server_->is_running())
+                !env_.run.running())
                 break;
 
             if (now_ms() >= sweep_.next_due_ms()) {
@@ -7131,7 +7436,7 @@ inline void reactor::loop() noexcept {
         // The lifecycle state stays untouched so a concurrent start() verdict
         // is not overwritten by a worker crash.
         publish_stats();
-        server_->on_reactor_failed(this);
+        env_.host.reactor_failed(this);
     }
     // Reject submissions even when the loop failed rather than being stopped.
     {
@@ -7150,6 +7455,44 @@ inline void reactor::loop() noexcept {
 // ====================================================================
 //                     server implementation
 // ====================================================================
+
+inline reactor_settings server::make_reactor_settings() const noexcept {
+    reactor_settings r;
+    r.max_connections = cfg_.max_connections;
+    r.reactor_count = cfg_.resolved_reactor_count();
+    r.reactor_run_count = static_cast<int>(
+        reactor_run_count_.load(std::memory_order_acquire));
+    r.tick_ms = cfg_.tick_ms;
+    r.idle_timeout_ms = cfg_.idle_timeout_ms;
+    r.close_linger_ms = cfg_.close_linger_ms;
+    r.frame_assembly_timeout_ms = cfg_.resolved_frame_assembly_timeout_ms();
+    r.rbuf_capacity = cfg_.rbuf_capacity;
+    r.wbuf_capacity = cfg_.wbuf_capacity;
+    r.max_pending_bytes = cfg_.max_pending_bytes;
+    r.write_budget_bytes = cfg_.write_budget_bytes;
+    r.read_high_watermark_bytes = cfg_.resolved_read_high_watermark();
+    r.read_low_watermark_bytes = cfg_.resolved_read_low_watermark();
+    r.socket_send_buffer_bytes = cfg_.socket_send_buffer_bytes;
+    r.allow_unknown_frame_types = cfg_.allow_unknown_frame_types;
+    r.latency_histograms = latency_histograms_enabled();
+    return r;
+}
+
+inline reactor_env server::make_reactor_env() noexcept {
+    return reactor_env{
+        this,
+        *this,
+        make_reactor_settings(),
+        stats_,
+        msg_handler_,
+        state_handler_,
+        close_handler_,
+        run_view{life_, failed_},
+        reactor_faults{fail_reactor_start_after_for_test_,
+                       fail_close_enqueue_for_test_, fail_worker_for_test_,
+                       fail_worker_reactor_for_test_},
+        published_slots_};
+}
 
 inline bool server::init_listen_socket() noexcept {
     struct addrinfo hints{};
@@ -7416,7 +7759,7 @@ inline bool server::start_reactors(int n_reactors) noexcept {
         reactors_.reserve(static_cast<size_t>(n_reactors));
         for (int i = 0; i < n_reactors; ++i)
             reactors_.push_back(
-                std::make_unique<reactor>(i, this, tick_ms()));
+                std::make_unique<reactor>(i, make_reactor_env()));
     } catch (...) {
         return false;   // rollback_start() stops and clears the partial set
     }
@@ -7497,7 +7840,7 @@ inline void server::rollback_start() noexcept {
 }
 
 inline bool server::start() noexcept {
-    if (callback_server_ == this) return false;
+    if (in_callback_of(this)) return false;
     std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
     if (life_.load(std::memory_order_acquire) != life::stopped) return false;
     life_.store(life::starting, std::memory_order_release);
@@ -7573,7 +7916,7 @@ inline bool server::start() noexcept {
 }
 
 inline void server::stop() noexcept {
-    if (callback_server_ == this) {
+    if (in_callback_of(this)) {
         request_stop(); return;
     }
     std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
@@ -7619,7 +7962,7 @@ inline void server::stop() noexcept {
 }
 
 inline bool server::stop_gracefully(int timeout_ms) noexcept {
-    if (callback_server_ == this) {
+    if (in_callback_of(this)) {
         // A reactor thread cannot join itself; request the normal stop and let
         // the controlling thread do the drain.
         request_stop();
@@ -7699,138 +8042,16 @@ inline bool server::start_handler_pool() noexcept {
         fail_handler_pool_for_test_.store(false, std::memory_order_relaxed);
         return false;
     }
-    if (cfg_.handler_threads <= 0) return true;
-    handler_running_.store(true, std::memory_order_release);
-    try {
-        handler_threads_.reserve(
-            static_cast<size_t>(cfg_.handler_threads));
-        for (int i = 0; i < cfg_.handler_threads; ++i) {
-            handler_threads_.emplace_back([this] { handler_worker(); });
-        }
-        return true;
-    } catch (...) {
-        stop_handler_pool();
-        return false;
-    }
+    return handlers_.start(cfg_.handler_threads, cfg_.handler_queue_limit);
 }
 
 inline void server::stop_handler_pool() noexcept {
-    {
-        std::lock_guard<std::mutex> lk(handler_mutex_);
-        const bool was = handler_running_.exchange(
-            false, std::memory_order_acq_rel);
-        if (!was && handler_threads_.empty()) return;
-    }
-    handler_cv_.notify_all();
-    for (auto& t : handler_threads_) {
-        if (t.joinable()) t.join();
-    }
-    handler_threads_.clear();
-    {
-        std::lock_guard<std::mutex> lk(handler_mutex_);
-        handler_queues_.clear();
-        handler_ready_head_ = nullptr;
-        handler_ready_tail_ = nullptr;
-        handler_queued_.store(0, std::memory_order_relaxed);
-    }
-}
-
-inline void server::handler_worker() noexcept {
-    for (;;) {
-        std::function<void()> task;
-        uint64_t conn_id = 0;
-        {
-            std::unique_lock<std::mutex> lk(handler_mutex_);
-            handler_cv_.wait(lk, [this] {
-                return !handler_running_.load(std::memory_order_acquire) ||
-                       handler_ready_head_ != nullptr;
-            });
-            if (!handler_running_.load(std::memory_order_acquire)) return;
-            handler_conn* hc = handler_ready_head_;
-            if (hc == nullptr) continue;
-            handler_ready_head_ = hc->next_ready;
-            if (handler_ready_head_ == nullptr)
-                handler_ready_tail_ = nullptr;
-            hc->next_ready = nullptr;
-            hc->in_ready = false;
-            if (hc->queue.empty()) continue;
-            task = std::move(hc->queue.front());
-            hc->queue.pop_front();
-            hc->active = true;
-            conn_id = hc->id;
-            handler_queued_.fetch_sub(1, std::memory_order_relaxed);
-        }
-        {
-            callback_scope scope(this);
-            try {
-                task();
-            } catch (...) {
-                // An offloaded task must not kill a pool worker; the same "do
-                // not throw" contract as an inline handler.
-            }
-        }
-        {
-            std::lock_guard<std::mutex> lk(handler_mutex_);
-            auto it = handler_queues_.find(conn_id);
-            if (it != handler_queues_.end()) {
-                handler_conn& hc = it->second;
-                hc.active = false;
-                if (!hc.queue.empty()) {
-                    if (!hc.in_ready) {
-                        hc.in_ready = true;
-                        hc.next_ready = nullptr;
-                        if (handler_ready_tail_ != nullptr)
-                            handler_ready_tail_->next_ready = &hc;
-                        else
-                            handler_ready_head_ = &hc;
-                        handler_ready_tail_ = &hc;
-                    }
-                } else if (!hc.in_ready) {
-                    handler_queues_.erase(it);
-                }
-            }
-        }
-        handler_cv_.notify_one();
-    }
+    handlers_.stop();
 }
 
 inline bool server::offload(uint64_t conn_id,
-                                        std::function<void()> fn) noexcept {
-    if (!handler_running_.load(std::memory_order_acquire)) return false;
-    bool inserted = false;
-    try {
-        std::lock_guard<std::mutex> lk(handler_mutex_);
-        if (!handler_running_.load(std::memory_order_acquire)) return false;
-        if (handler_queued_.load(std::memory_order_relaxed) >=
-            cfg_.handler_queue_limit) {
-            return false;
-        }
-        auto res = handler_queues_.try_emplace(conn_id);
-        inserted = res.second;
-        handler_conn& hc = res.first->second;
-        hc.id = conn_id;
-        hc.queue.push_back(std::move(fn));
-        handler_queued_.fetch_add(1, std::memory_order_relaxed);
-        if (!hc.active && !hc.in_ready) {
-            hc.in_ready = true;
-            hc.next_ready = nullptr;
-            if (handler_ready_tail_ != nullptr)
-                handler_ready_tail_->next_ready = &hc;
-            else
-                handler_ready_head_ = &hc;
-            handler_ready_tail_ = &hc;
-            handler_cv_.notify_one();
-        }
-        return true;
-    } catch (...) {
-        if (inserted) {
-            std::lock_guard<std::mutex> lk(handler_mutex_);
-            auto it = handler_queues_.find(conn_id);
-            if (it != handler_queues_.end() && it->second.queue.empty())
-                handler_queues_.erase(it);
-        }
-        return false;
-    }
+                            std::function<void()> fn) noexcept {
+    return handlers_.offload(conn_id, std::move(fn));
 }
 
 inline void server::on_reactor_failed(
@@ -8640,6 +8861,9 @@ inline std::vector<uint64_t> server::conn_ids() const {
     }
     return out;
 }
+
+using sub_reactor = reactor;
+using multi_reactor_server = server;
 
 }  // namespace tcp_server
 #endif  // TCP_SERVER_CONN_FSM_VOCABULARY_ONLY

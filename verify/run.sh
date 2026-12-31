@@ -94,6 +94,12 @@ build() {
         -o "$out/io_backend"
     g++ "${base_flags[@]}" "$@" verify/suites/io_backend_policy.cpp \
         -o "$out/io_backend_policy"
+    g++ "${base_flags[@]}" "$@" verify/suites/reactor_isolated.cpp \
+        -o "$out/reactor_isolated"
+    g++ "${base_flags[@]}" "$@" verify/suites/handler_pool.cpp \
+        -o "$out/handler_pool"
+    g++ "${base_flags[@]}" "$@" verify/suites/settings_snapshot.cpp \
+        -o "$out/settings_snapshot"
     # The seam suite selects its policy in this TU only; a second
     # policy in the same binary would be an ODR violation.
     g++ "${base_flags[@]}" "$@" \
@@ -144,6 +150,9 @@ run_all() {
                    "review_stress:$out/review_stress" \
                    "io_backend:$out/io_backend" \
                    "io_backend_policy:$out/io_backend_policy" \
+                   "reactor_isolated:$out/reactor_isolated" \
+                   "handler_pool:$out/handler_pool" \
+                   "settings_snapshot:$out/settings_snapshot" \
                    "syscall_seam:$out/syscall_seam"; do
         local name="${attempt%%:*}"
         local cmd="${attempt#*:}"

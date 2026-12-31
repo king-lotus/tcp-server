@@ -95,7 +95,7 @@ static void test_lost_wakeup() {
             std::this_thread::sleep_for(std::chrono::microseconds(rng() % 3000));   // lets the reactor go idle between bursts
         }
     });
-    int64_t worst = 0; long got = 0;
+    int64_t worst = 0; std::atomic<long> got{0};
     std::thread reader([&] {
         for (;;) {
             uint8_t h[8]; if (!recv_all(fd, h, 8)) return;
@@ -105,10 +105,10 @@ static void test_lost_wakeup() {
     });
     std::this_thread::sleep_for(std::chrono::seconds(3));
     go = false; for (auto& x : prod) x.join();
-    for (int i = 0; i < 400 && got < sent; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    for (int i = 0; i < 400 && got.load() < sent; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
     ::shutdown(fd, SHUT_RDWR); reader.join(); ::close(fd);
-    std::printf("  sent=%ld delivered=%ld worst delivery latency=%.2f ms\n", sent.load(), got, worst / 1e6);
-    CHECK(got == sent);
+    std::printf("  sent=%ld delivered=%ld worst delivery latency=%.2f ms\n", sent.load(), got.load(), worst / 1e6);
+    CHECK(got.load() == sent);
     CHECK(worst < 500 * 1000000LL);        // a lost wakeup would be ~5000 ms (the tick)
     s.stop();
 }
