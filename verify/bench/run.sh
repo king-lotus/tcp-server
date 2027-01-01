@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Performance baseline for tcp-server-mt.h.
+# Performance baseline for tcp-server.h.
 #
 # Not part of CI, and the reason is not laziness: a shared runner gives its
 # cores to other tenants, so a threshold there fails on someone else's load

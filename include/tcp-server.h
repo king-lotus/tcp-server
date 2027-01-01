@@ -1,4 +1,4 @@
-// tcp-server-mt.h
+// tcp-server.h
 // Multi-threaded reactor, whole-frame buffering, RAII, explicit close protocol
 // C++17 / Linux (epoll + eventfd)
 #pragma once

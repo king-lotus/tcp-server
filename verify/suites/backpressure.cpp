@@ -41,7 +41,7 @@
 #include <vector>
 
 #include "harness.h"
-#include "tcp-server-mt.h"
+#include "tcp-server.h"
 
 using tcp_server::server;
 using tcp_server::send_result;

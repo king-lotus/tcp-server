@@ -51,7 +51,7 @@
 #include <thread>
 #include <vector>
 
-#include "tcp-server-mt.h"
+#include "tcp-server.h"
 
 // Read from inside the linker wrapper, which must have C linkage. Atomics keep
 // the arm/disarm visible regardless of which thread reaches operator new.

@@ -7,7 +7,7 @@ record of why the close protocol was extracted in the first place.
 
 ## Context
 
-The close protocol is the single most fragile part of `include/tcp-server-mt.h`. Nine
+The close protocol is the single most fragile part of `include/tcp-server.h`. Nine
 rounds of review, a reproduced use-after-free, and a bad_alloc-on-close all trace to
 this path. Its state is ten fields of `connection` (377–536) and its transitions are
 nine methods of `reactor` (close_conn 2282, park_close 2310, drain_input_then_close

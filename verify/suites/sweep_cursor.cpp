@@ -13,7 +13,7 @@
 //   C6  tick_ms=1 has one slot: a cap-bound cycle still plans its actual
 //       slice count and leaves all slices due in that slot; the reactor's
 //       catch-up budget bounds each iteration.
-#include "tcp-server-mt.h"
+#include "tcp-server.h"
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>

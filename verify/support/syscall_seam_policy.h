@@ -1,6 +1,6 @@
 // verify/support/syscall_seam_policy.h -- the test half of the syscall seam.
 //
-// Include this BEFORE tcp-server-mt.h (or harness.h, which includes it), and
+// Include this BEFORE tcp-server.h (or harness.h, which includes it), and
 // define TCP_SERVER_SYSCALL_POLICY to tcp_server::seam_policy first. The header
 // then aliases syscall_policy to this type in every translation unit that
 // makes up the test binary -- one policy per binary, never per TU.

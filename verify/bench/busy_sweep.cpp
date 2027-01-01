@@ -71,7 +71,7 @@ struct stamping_policy {
 };
 
 #define TCP_SERVER_SYSCALL_POLICY stamping_policy
-#include "tcp-server-mt.h"
+#include "tcp-server.h"
 
 using srv = tcp_server::server;
 

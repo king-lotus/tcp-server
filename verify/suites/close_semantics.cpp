@@ -61,7 +61,7 @@
 #include <vector>
 
 #include "harness.h"
-#include "tcp-server-mt.h"
+#include "tcp-server.h"
 
 using tcp_server::close_action;
 using tcp_server::conn_machine;

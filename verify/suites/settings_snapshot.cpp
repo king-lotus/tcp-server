@@ -1,7 +1,7 @@
 // The reactor reads a resolved snapshot of the configuration. Each check is a behaviour
 // that depends on a field having reached the reactor, including the "0 means decide"
 // fields that the server must resolve before handing them over.
-#include "tcp-server-mt.h"
+#include "tcp-server.h"
 #include <chrono>
 #include <cstdio>
 #include <thread>

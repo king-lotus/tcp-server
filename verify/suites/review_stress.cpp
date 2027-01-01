@@ -1,7 +1,7 @@
-// Targeted checks for two mechanisms added to tcp-server-mt.h:
+// Targeted checks for two mechanisms added to tcp-server.h:
 //   Z  zero-copy handler payloads: byte-exact integrity across ring wrap
 //   W  coalesced eventfd wakeups: no lost wakeup against an idle reactor
-#include "tcp-server-mt.h"
+#include "tcp-server.h"
 #include <atomic>
 #include <chrono>
 #include <cstdio>

@@ -57,7 +57,7 @@ base_flags=(-std=c++17 -Wall -Wextra -Wpedantic -Wshadow -pthread -Iinclude
 # checked-in oracle at the branch point (8d55d8f). #pragma once is path-based,
 # so the two files can coexist inside separate namespaces.
 fsm_flags=("${base_flags[@]}"
-           -DNEWH='"tcp-server-mt.h"' -DOLDH='"tcp-server-mt.prev.h"')
+           -DNEWH='"tcp-server.h"' -DOLDH='"tcp-server-mt.prev.h"')
 
 # The test uses the same switches to build, so both must agree on the macro or
 # the harness silently compiles itself away. It cannot: fault_injection.cpp
@@ -203,14 +203,14 @@ run_cpplint() {
     fi
     echo "  control: $control findings, as expected"
 
-    if [ ! -r include/tcp-server-mt.h ]; then
-        echo "  [FAIL] include/tcp-server-mt.h is not readable"
+    if [ ! -r include/tcp-server.h ]; then
+        echo "  [FAIL] include/tcp-server.h is not readable"
         return 1
     fi
     # Not --quiet: cpplint 2.x suppresses its "Done processing" line under
     # --quiet, and that line is what distinguishes a clean file from one the
     # tool never opened.
-    out=$(python3 -m cpplint include/tcp-server-mt.h 2>&1)
+    out=$(python3 -m cpplint include/tcp-server.h 2>&1)
     case "$out" in
         *Traceback*|*"No such file"*|*"command not found"*)
             echo "  [FAIL] cpplint did not run:"
@@ -221,15 +221,15 @@ run_cpplint() {
     # cpplint prints this line whenever it actually processed the file, so its
     # absence is the only thing that tells the two apart.
     case "$out" in
-        *"Done processing include/tcp-server-mt.h"*) ;;
+        *"Done processing include/tcp-server.h"*) ;;
         *)
-            echo "  [FAIL] cpplint did not process include/tcp-server-mt.h:"
+            echo "  [FAIL] cpplint did not process include/tcp-server.h:"
             printf '%s\n' "$out" | tail -5
             return 1 ;;
     esac
     total=$(printf '%s\n' "$out" | sed -n 's/^Total errors found: //p')
     [ -z "$total" ] && total=0     # printed only when the count is non-zero
-    printf '  tcp-server-mt.h: %s findings\n' "$total"
+    printf '  tcp-server.h: %s findings\n' "$total"
     [ "$total" -eq 0 ]
 }
 
@@ -245,7 +245,7 @@ run_generator_check() {
     g++ -std=c++17 -O1 -Iinclude -Iverify/support \
         tools/gen_conn_fsm.cpp -o "$out/gen_conn_fsm" || return 1
     "$out/gen_conn_fsm" --check \
-        --header include/tcp-server-mt.h \
+        --header include/tcp-server.h \
         --cases verify/suites/conn_fsm_cases.inc \
         --doc docs/conn-fsm.md
 }

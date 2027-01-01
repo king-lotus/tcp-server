@@ -20,8 +20,8 @@
 #
 # Then build the traced copy against close_semantics.cpp. The test includes the
 # header by bare name now, so the build carries -I<dir> and the layout is
-# <dir>/tcp-server-mt.h plus <dir>/verify/close_semantics.cpp. Until 2026-10-18
-# the include was "../tcp-server-mt.h", relying on the directory shape alone --
+# <dir>/tcp-server.h plus <dir>/verify/close_semantics.cpp. Until 2026-10-18
+# the include was "../tcp-server.h", relying on the directory shape alone --
 # see loop_close_race.sh.
 import sys
 

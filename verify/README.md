@@ -1,6 +1,6 @@
 # verify/ — Linux 验证套件
 
-这个目录只做一件事：**在真 Linux 上把 `tcp-server-mt.h` 编译出来并跑起来**。没有第二套
+这个目录只做一件事：**在真 Linux 上把 `tcp-server.h` 编译出来并跑起来**。没有第二套
 「宿主侧编译检查」：头文件依赖 `epoll` + `eventfd`，能编译它的机器就是能运行它的机器。
 
 ```bash

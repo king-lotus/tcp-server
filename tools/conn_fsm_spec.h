@@ -1,6 +1,6 @@
 // tools/conn_fsm_spec.h -- the specification of the connection state machine.
 //
-// This is the five-axis machine exactly as it stood in tcp-server-mt.h before
+// This is the five-axis machine exactly as it stood in tcp-server.h before
 // the states were made a closed enum (conn_state_id): the same state struct, the
 // same transition functions, relocated verbatim and renamed (conn_state ->
 // state, conn_sm -> sm). It is not shipped: it is the oracle the generator
@@ -19,7 +19,7 @@
 // -DCONN_FSM_HEADER.
 #ifndef CONN_FSM_HEADER
 #define TCP_SERVER_CONN_FSM_VOCABULARY_ONLY
-#define CONN_FSM_HEADER "../include/tcp-server-mt.h"
+#define CONN_FSM_HEADER "../include/tcp-server.h"
 #endif
 #include CONN_FSM_HEADER
 

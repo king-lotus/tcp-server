@@ -27,7 +27,7 @@
 #include <cstring>
 #include <string>
 
-#include "tcp-server-mt.h"
+#include "tcp-server.h"
 
 #ifndef TCP_FUZZING
 #include "harness.h"

@@ -98,7 +98,7 @@ if(TCP_BUILD_SUITES)
     # single-quoted form was re-quoted by newer CMake versions and expanded to
     # a value the preprocessor rejected.
     target_compile_definitions(tcp_server_fsm_test PRIVATE
-        NEWH=\"tcp-server-mt.h\" OLDH=\"tcp-server-mt.prev.h\")
+        NEWH=\"tcp-server.h\" OLDH=\"tcp-server-mt.prev.h\")
 
     # TSan reserves a fixed shadow region and dies on kernels that hand out
     # high vm.mmap_rnd_bits. verify/run.sh wraps those runs in `setarch -R`,

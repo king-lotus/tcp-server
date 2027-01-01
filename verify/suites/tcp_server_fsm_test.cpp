@@ -25,7 +25,7 @@
 // be in has no enumerator.
 //
 // Build: verify/run.sh compiles this file with -Iinclude -Iverify/support and
-//   -DNEWH='"tcp-server-mt.h"' -DOLDH='"tcp-server-mt.prev.h"', so the machine
+//   -DNEWH='"tcp-server.h"' -DOLDH='"tcp-server-mt.prev.h"', so the machine
 //   under test and the branch-point oracle live in one binary.
 #include NEWH
 #include "../../tools/conn_fsm_model.h"

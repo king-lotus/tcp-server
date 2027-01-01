@@ -1,6 +1,6 @@
 # API reference
 
-`include/tcp-server-mt.h` is the whole library: one header, no translation unit
+`include/tcp-server.h` is the whole library: one header, no translation unit
 to link, no third-party dependency. This document covers the surface it exposes
 — the config struct, the server class, its three callbacks, `send_result`, and
 `server_stats` — and the behaviour a caller is entitled to rely on. It applies
@@ -87,7 +87,7 @@ Every frame is an 8-byte big-endian header followed by up to 64 KiB of payload.
 ## Quick start
 
 ```cpp
-#include "tcp-server-mt.h"
+#include "tcp-server.h"
 
 #include <cstdio>
 
@@ -203,8 +203,8 @@ using close_handler      = std::function<void(uint64_t conn_id,
   only for the call; it must not be stored.
 
 Both close-side callbacks (the `false` transition and `close_handler`) are
-**deferred**: they run on the owning worker after the connection's stack frame
-has unwound, which is what makes `stop()` from a callback safe. A throwing
+**deferred**: they run on the owning reactor thread after the connection's
+stack frame has unwound, which is what makes `stop()` from a callback safe. A throwing
 close-side callback is contained: the exception is counted in
 `callback_exceptions`, the other notification callback still runs, and the
 server keeps serving.
@@ -288,7 +288,7 @@ thread still has to call `stop()`, which wakes and joins them.
 returns once `is_running()` is false — including when the accept thread failed,
 or when the last live reactor failed; either sets `failed`. `request_stop()`
 also clears `is_running()` before the accept/reactor threads finish cleanup, so
-`wait()` may return while those workers are still winding down; call `stop()`
+`wait()` may return while those threads are still winding down; call `stop()`
 to join them. A reactor that fails while another is still alive is quarantined
 and does **not** make `wait()` return.
 
@@ -360,14 +360,17 @@ the pause exists precisely to leave bytes in the kernel.
 bool offload(uint64_t conn_id, std::function<void()> fn) noexcept;
 ```
 
-Runs `fn` on the handler pool instead of the reactor. Tasks for one `conn_id`
-run one at a time in submission order; different connections run in parallel.
-`fn` runs off the reactor thread, so a `send_to` from it takes the queued path.
-Returns `false` when no pool is configured or running, or when
-`handler_queue_limit` queued tasks are already outstanding. A `true` return
-means the task will run unless the server is stopped first — closing a
-connection does not cancel its queued tasks, and a `send_to` from one then
-returns `not_connected` or `closed`.
+Runs `fn` on the `handler_pool` member (`handlers_`) instead of the reactor.
+Tasks for one `conn_id` run one at a time in submission order; different
+connections run in parallel. `fn` runs off the reactor thread, so a `send_to`
+from it takes the queued path. Returns `false` when no pool is configured or
+running, when `handler_queue_limit` queued tasks are already outstanding, or
+when enqueueing cannot allocate. A `true` return means the task will run unless
+the server is stopped first — closing a connection does not cancel its queued
+tasks, and a `send_to` from one then returns `not_connected` or `closed`. `fn`
+runs inside the server's `callback_scope`, so calling `server.stop()` from
+inside it only requests shutdown, and `server.stop_gracefully(...)` requests
+shutdown and returns `false`; the controlling thread must still join.
 
 ### Introspection
 
@@ -468,7 +471,7 @@ after `stop()` when a stable snapshot matters.
 | `accept_thread_failures` | The accept thread failed at runtime (`epoll_wait` returned an error, or the accept loop threw). A descriptor-setup failure at start is reported by `start()` and is not counted here. Unlike a reactor failure this is always fatal: nothing else accepts connections, so the server stops. Kept apart from `reactor_failures` so that counter can be reconciled with `reactor_stats()` without a dead reactor that never existed. |
 | `reactor_stalls` | The accept thread's watchdog observed a live reactor whose last completed loop iteration was older than `stall_timeout_ms`. One increment per episode, not per sample: the episode ends when the reactor has made progress for a full window again. Sampled at least every `min(500 ms, timeout/2)`; shorter transients can fall between samples, and a server that is no longer running is not sampled. The server is not stopped. |
 | `reactor_stall_skips` | A new connection that would have gone to a stalled reactor went to a live one instead. Counted once per connection, not once per reactor passed over. Zero while the watchdog is off, and zero when every reactor is stalled: the accept loop then takes the bad hand-off rather than refusing the connection. |
-| `handler_installs_refused` | `set_message_handler`, `set_conn_state_handler` or `set_close_handler` was called while the server was not fully stopped, or the install itself failed, and the handler was left unchanged. Handlers are read by every worker without synchronization, so installing one while they run is a data race rather than a reconfiguration. |
+| `handler_installs_refused` | `set_message_handler`, `set_conn_state_handler` or `set_close_handler` was called while the server was not fully stopped, or the install itself failed, and the handler was left unchanged. Handlers are read by reactor threads and pool workers without synchronization, so installing one while they run is a data race rather than a reconfiguration. |
 | `accept_errors` | `accept4` failed with `EMFILE`/`ENFILE`. `EMFILE` is answered with the reserved descriptor; `ENFILE` is not, and the accept round backs off and returns to `epoll_wait`. Other `accept4` errors end the round without incrementing this counter. |
 | `fd_exhausted_drops` | A connection was reset because the process ran out of descriptors and the spare was spent on it. The peer learns immediately instead of waiting in the backlog. |
 | `fd_exhausted_system` | `accept4` failed with `ENFILE`: the system-wide descriptor table is full, which closing one's own spare cannot fix. |
@@ -549,6 +552,94 @@ translation unit in one binary must see the same backend, the same ODR rule as
 injection remain effective underneath it. `verify/suites/io_backend.cpp` pins
 the default backend contract; `verify/suites/io_backend_policy.cpp` runs a
 server on a recording backend selected by the macro.
+
+## Reactor and offload seams
+
+Most callers should use `server`. The pieces `server` is assembled from are
+also public types, so a test or a custom embedding can drive a `reactor` or a
+`handler_pool` without a `server` instance.
+
+### `reactor_env`, `reactor_host` and standalone `reactor`
+
+A `reactor` is constructed as `reactor(int idx, const reactor_env& env)` and
+owns a **value member `reactor_env env_`**. It never holds a `server*`.
+
+`reactor_env` fields:
+
+| Field | Kind | Meaning and rules |
+|---|---|---|
+| `owner` | `const void*` | Non-null owner identity used by `callback_scope` and `in_callback_of`. `in_callback_of(nullptr)` is always `false`, so with a null `owner` `stop()` from a callback is **not** treated as a self-stop. Must be non-null. |
+| `host` | `reactor_host&` | Cold-path interface: `connection_opened(id, shared_ptr<connection>) noexcept -> bool` (`false` declines the connection and the reactor rolls it back), `connection_closed(id) noexcept`, `reactor_failed(reactor*) noexcept`, `stop_requested() noexcept`. |
+| `settings` | `reactor_settings` (by value) | Resolved snapshot (`max_connections`, `reactor_run_count`, `tick_ms`, `idle_timeout_ms`, `close_linger_ms`, resolved `frame_assembly_timeout_ms` — never `0`, buffer and watermark capacities, `write_budget_bytes`, `socket_send_buffer_bytes`, `allow_unknown_frame_types`, `latency_histograms`). Fixed at construction; `reactor::start()` sizes buffer pools and queue cap from it. |
+| `stats` | `server_stats&` | Counter sink; traffic counters are published once per loop iteration and on exit. |
+| `message_handler` / `state_handler` / `close_handler` | `const std::function&` | Referenced, not copied. Aggregate initialization does **not** extend the lifetime of a temporary `std::function`; bind named objects that outlive the reactor. |
+| `run` | `run_view` | Two atomic references (`server_life life`, `bool failed`); `running()` is true iff `life == server_life::running && !failed`. Loop ends when `run.running()` is false. |
+| `faults` | `reactor_faults` | Atomic references to the four fault-injection switches; pass long-lived zero/false atomics for a non-test host. |
+| `slots` | `const std::atomic<reactor_slot*>&` | Reference to the published slot pointer used for the reactor's fixed stats slot (may reference an atomic holding `nullptr` for a host without slots). |
+
+Lifetime rule: **every object referenced by `reactor_env` must outlive the
+`reactor` object itself**, not merely its `loop()` — `~reactor()` and `stop()`
+still touch `env_.stats`, `env_.host` (via callbacks during `cleanup`) and
+`env_.slots`. Construct named backing objects first, then the `reactor`.
+
+Callbacks run inside `callback_scope(env_.owner)` (and `cleanup` too, so close
+callbacks fired during shutdown teardown also run in scope). Consequently:
+
+- Calling `r.stop()` from a callback of `env_.owner` calls
+  `env_.host.stop_requested()` and returns without joining. An external thread
+  must call `r.stop()` afterwards to set `running_ = false`, wake, join and run
+  final `cleanup()`.
+- Failure reporting is split from failure policy: on a fatal backend `wait`
+  error or an uncaught loop exception the reactor calls
+  `env_.host.reactor_failed(this)`, clears `running_`, and tears down its
+  remaining connections with RST. The reactor does **not** increment
+  `reactor_failures` or set `dead_` itself; `server::on_reactor_failed` does both,
+  which is why the close reason under `server` is `"reactor failure"` (and under
+  a minimal custom host that leaves `dead_` unset it is `"server shutdown"`,
+  though connections are still reset).
+
+Handoff and submission methods on a standalone reactor:
+
+- `submit_new_connection(fd_guard, peer, id, admission) -> bool`: single-socket
+  handoff for custom hosts. Stamps `accepted_ms = now_ms()` at submission, and
+  registration initialises `last_recv_ms` from `accepted_ms`, so time spent in
+  the handoff queue is not billed against the peer's idle timeout (nor can an
+  unstamped `0` timestamp cause immediate idle close).
+- `submit_new_connections(new_conn_task*, count) -> size_t`: batch variant used
+  by `server`'s accept loop (caller fills `accepted_ms` before calling).
+- `submit_send(id, frame)` / `submit_close(id)`: enqueue work through the
+  reactor's task queue with wakeup; refused once `running_` is false.
+
+See `verify/suites/reactor_isolated.cpp` (I1–I13) and
+`verify/suites/settings_snapshot.cpp` (T1–T5) for complete wiring examples.
+
+### `handler_pool`
+
+Standalone class extracted from `server`:
+
+```cpp
+explicit handler_pool(const void* owner) noexcept;   // owner used in callback_scope
+bool start(int threads, size_t queue_limit) noexcept;
+void stop() noexcept;
+bool offload(uint64_t conn_id, std::function<void()> fn) noexcept;
+bool running() const noexcept;
+size_t queued() const noexcept;                      // tasks queued, not yet started
+```
+
+- `start(threads, queue_limit)` with `threads <= 0` returns `true` immediately.
+  Otherwise it refuses (`false`) while already running or before a previous run
+  has finished `stop()`. A `stop()` from an external thread clears the pool
+  completely, after which `start()` may start it again. Partial thread creation
+  failure rolls back and returns `false`.
+- `stop()` sets `running_ = false`, wakes workers, joins them and drops still
+  queued tasks; tasks already running finish. Calling `stop()` **from one of the
+  pool's own workers** only sets the flag and notifies: it does not join or clear
+  `threads_`. A later `stop()` from an external thread performs the join. Never
+  destroy a `handler_pool` on one of its own worker threads.
+- `offload(conn_id, fn)` guarantees per-connection FIFO order and exclusion and
+  cross-connection parallelism. Each `fn` runs inside `callback_scope(owner_)`,
+  and exceptions thrown by `fn` are caught and dropped. Returns `false` (with
+  nothing enqueued) when not running, at `queue_limit`, or on allocation failure.
 
 ## What the library does not do
 

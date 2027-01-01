@@ -10,7 +10,7 @@ file.
 
 ```
 bash verify/run.sh                               # plain only
-ENABLE_ASAN=1 ENABLE_TSAN=1 bash verify/run.sh   # 69 configurations
+ENABLE_ASAN=1 ENABLE_TSAN=1 bash verify/run.sh   # all three configurations
 ```
 
 Each run is a separate build: ASan and TSan cannot be linked into one binary, and
@@ -31,7 +31,7 @@ reach the ceiling.
 
 `verify/suites/tcp_server_fsm_test.cpp` is the exception to the socket-based pattern.
 It includes two headers under different paths and namespaces: the working-tree
-`tcp-server-mt.h` (the closed-enum `conn_machine`) and the checked-in
+`tcp-server.h` (the closed-enum `conn_machine`) and the checked-in
 `verify/support/tcp-server-mt.prev.h`, a copy at the branch point where `close_fsm`
 still existed. It re-derives the 77 states from the five rules, checks every
 generated cell against the shipped `transition()`, applies each cell through
@@ -74,7 +74,7 @@ the same run. `--check` exits non-zero when any of the three is stale:
 
 ```bash
 g++ -std=c++17 -O1 tools/gen_conn_fsm.cpp -o gen
-./gen --header include/tcp-server-mt.h \
+./gen --header include/tcp-server.h \
       --cases verify/suites/conn_fsm_cases.inc --doc docs/conn-fsm.md
 ```
 ### The syscall seam
@@ -88,7 +88,7 @@ direct call at `-O0` and less at `-O2`: no virtual, no pointer, no branch, no
 per-server state.
 
 A test binary may replace the whole policy by defining
-`TCP_SERVER_SYSCALL_POLICY` before any include of `tcp-server-mt.h`.
+`TCP_SERVER_SYSCALL_POLICY` before any include of `tcp-server.h`.
 `verify/suites/syscall_seam.cpp` does that with `verify/support/syscall_seam_policy.h`, whose
 knobs are one-shot errnos consumed with `exchange(0)` on the reactor thread.
 That turns five failure paths into ordinary assertions, with no fork, no

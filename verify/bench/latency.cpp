@@ -1,4 +1,4 @@
-// Tail-latency instrument for tcp-server-mt.h.
+// Tail-latency instrument for tcp-server.h.
 //
 //   latency_bench batch  [M=64] [rounds=400]    controlled bursts of M simultaneous requests
 //   latency_bench tick   [idle=9000] [secs=8]   one paced connection beside N idle ones
@@ -99,7 +99,7 @@ struct measuring_policy {
     }
 };
 #define TCP_SERVER_SYSCALL_POLICY measuring_policy
-#include "tcp-server-mt.h"
+#include "tcp-server.h"
 #include <arpa/inet.h>
 #include <sys/epoll.h>
 

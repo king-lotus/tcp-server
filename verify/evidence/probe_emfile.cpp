@@ -15,7 +15,7 @@
 // runs the srv while the child connects from its own descriptor table. The
 // srv greets every accepted connection, so "greeted" separates "accepted"
 // from "stuck in the backlog".
-#include "tcp-server-mt.h"
+#include "tcp-server.h"
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>

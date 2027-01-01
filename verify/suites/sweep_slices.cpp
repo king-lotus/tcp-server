@@ -29,7 +29,7 @@ struct stamping_policy {
     static ssize_t wake_write(int fd, const uint64_t* v) noexcept { return ::write(fd, v, sizeof(*v)); }
 };
 #define TCP_SERVER_SYSCALL_POLICY stamping_policy
-#include "tcp-server-mt.h"
+#include "tcp-server.h"
 #include <sys/epoll.h>
 #include <sys/resource.h>
 #include <algorithm>

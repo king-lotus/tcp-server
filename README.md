@@ -4,12 +4,12 @@ A Linux TCP server as a single header: C++17, level-triggered epoll, one accept
 thread with N reactors. Everything is in that one file.
 
 ```cpp
-#include "tcp-server-mt.h"          // -I<repo>/include  -std=c++17  -pthread
+#include "tcp-server.h"          // -I<repo>/include  -std=c++17  -pthread
 tcp_server::server server(cfg);
 ```
 
 No `.cpp`, nothing to link, no third-party dependencies. To use it, copy
-`include/tcp-server-mt.h` into your project. It needs Linux (`epoll` +
+`include/tcp-server.h` into your project. It needs Linux (`epoll` +
 `eventfd`), so the machine that can compile it is also the machine that has to
 run it -- `verify/` is that machine.
 
@@ -19,7 +19,10 @@ run it -- `verify/` is that machine.
   thread and owning its own connections. A submission aimed at another thread
   travels through that reactor's queue, plus an `eventfd` wakeup; a send from
   the owning reactor (the common handler echo) writes straight into `wbuf` and
-  skips both.
+  skips both. A reactor does not depend on `server`: `server` privately
+  implements `reactor_host` and passes each `reactor` a `reactor_env`
+  (settings snapshot plus references); `offload` runs on a standalone
+  `handler_pool` member (see [`docs/api-reference.md`](docs/api-reference.md#reactor-and-offload-seams)).
 - **Closing is staged, not `close(fd)`.** A connection is marked `closing`
   first, drains the replies already queued, and only then FINs. That semantic is
   where ten rounds of review landed most often and where the probes are
@@ -133,7 +136,7 @@ shrinking; that one is open.
 ## Layout
 
 ```
-include/tcp-server-mt.h   the only deliverable
+include/tcp-server.h   the only deliverable
 tools/                    state-machine rules and generator
 verify/                   run.sh + suites/, support/, bench/, evidence/
 docs/api-reference.md     the public surface: config, lifecycle, send/close, stats

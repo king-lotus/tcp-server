@@ -4,7 +4,7 @@
 // add/mod/del/wait/wake independent of epoll_event at the call site, and
 // forget its descriptors on close. The server suites exercise the same type
 // indirectly; this one pins the backend contract itself.
-#include "tcp-server-mt.h"
+#include "tcp-server.h"
 
 #include <cerrno>
 #include <cstdio>

@@ -1,6 +1,6 @@
 // verify/suites/syscall_seam.cpp -- failure paths as deterministic unit tests.
 //
-// Build (the policy must be selected before any include of tcp-server-mt.h):
+// Build (the policy must be selected before any include of tcp-server.h):
 //   g++ -std=c++17 -Wall -Wextra -Wpedantic -Wshadow -pthread
 //       -Iinclude -Iverify/support -DTCP_SERVER_SYSCALL_POLICY=tcp_server::seam_policy
 //       verify/suites/syscall_seam.cpp -o syscall_seam

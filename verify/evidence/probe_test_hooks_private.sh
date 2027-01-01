@@ -30,7 +30,7 @@ tmp="$(mktemp -d "$out/probe-test-hooks.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 
 cat > "$tmp/direct.cpp" <<'EOF'
-#include "tcp-server-mt.h"
+#include "tcp-server.h"
 void fire(tcp_server::server& s) {
     s.fail_worker_reactor_for_test_.store(0);
 }

@@ -3,7 +3,7 @@
 Status: **implemented, with the baseline rows kept for comparison** · 2026-11-22.
 Target: the `EMFILE` branch reached from `accept_loop()` (now
 `salvage_fd_exhaustion()`). The change is in
-`include/tcp-server-mt.h` (landed in `33f0479`), and the probe is
+`include/tcp-server.h` (landed in `33f0479`), and the probe is
 `verify/evidence/probe_emfile.cpp`. It is driven by
 `verify/evidence/run_emfile.sh`, which CI runs in a separate step and which a
 local run can add with `ENABLE_SLOW=1 bash verify/run.sh`. The pre-change rows
