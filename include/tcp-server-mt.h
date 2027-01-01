@@ -3806,7 +3806,7 @@ inline const void*& callback_owner_slot() noexcept {
     return owner;
 }
 inline bool in_callback_of(const void* owner) noexcept {
-    return callback_owner_slot() == owner;
+    return owner != nullptr && callback_owner_slot() == owner;
 }
 class callback_scope {
  public:
@@ -3823,7 +3823,6 @@ class callback_scope {
 // are already decided, so nothing here is recomputed per frame.
 struct reactor_settings {
     int     max_connections = 0;
-    int     reactor_count = 1;
     int     reactor_run_count = 1;
     int     tick_ms = 500;
     int     idle_timeout_ms = 120000;
@@ -3880,9 +3879,13 @@ class reactor_host {
     virtual void stop_requested() noexcept = 0;
 };
 
-// Everything a reactor is built from.
+// Everything a reactor is built from. Every reference member (host, stats,
+// callbacks, run state, fault switches, slots) must bind to an object that
+// outlives the reactor object itself -- not merely its loop(). Aggregate
+// initialization of reference members does NOT extend the lifetime of a
+// temporary std::function: bind named, long-lived callback objects.
 struct reactor_env {
-    const void*                         owner;   // callback owner identity
+    const void*                         owner;   // non-null owner identity
     reactor_host&                       host;
     reactor_settings                    settings;
     server_stats&                       stats;
@@ -3910,10 +3913,10 @@ class reactor {
 
     // Submit through the server's lifetime barrier. A refused send requires a
     // byte-reservation rollback by the caller.
+    bool submit_send(uint64_t id, std::vector<uint8_t> frame) noexcept;
     // Single-connection handoff for isolated reactor hosts (and tests).
     bool submit_new_connection(fd_guard fd, std::string peer, uint64_t id,
                                admission_ticket admission) noexcept;
-    bool submit_send(uint64_t id, std::vector<uint8_t> frame) noexcept;
     bool submit_close(uint64_t id) noexcept;
     // False once this reactor's loop has left or start() failed; submissions
     // are refused from then on. close_connection() uses it to tell a full
@@ -4335,8 +4338,9 @@ inline void format_peer(const struct sockaddr_storage& ss,
 // different connections run in parallel. The queue is bounded: offload()
 // returns false when it is full or the pool is not running. stop() drops what
 // is still queued. Workers run inside a callback_scope for the owner, so a
-// task may call the owner's stop() (which then only requests a stop: a worker
-// cannot join itself).
+// task may call the owner's stop() (which then only requests a stop). Calling
+// pool.stop() from its own task likewise only requests stop; a later external
+// stop() must do the join, so destruction must also happen off the pool.
 class handler_pool {
  public:
     explicit handler_pool(const void* owner) noexcept : owner_(owner) {}
@@ -4380,6 +4384,9 @@ class handler_pool {
 
 inline bool handler_pool::start(int threads, size_t queue_limit) noexcept {
     if (threads <= 0) return true;
+    std::unique_lock<std::mutex> lk(mutex_);
+    if (running_.load(std::memory_order_acquire) || !threads_.empty())
+        return false;
     queue_limit_ = queue_limit;
     running_.store(true, std::memory_order_release);
     try {
@@ -4388,6 +4395,9 @@ inline bool handler_pool::start(int threads, size_t queue_limit) noexcept {
             threads_.emplace_back([this] { worker(); });
         return true;
     } catch (...) {
+        running_.store(false, std::memory_order_release);
+        cv_.notify_all();
+        lk.unlock();
         stop();
         return false;
     }
@@ -4396,8 +4406,17 @@ inline bool handler_pool::start(int threads, size_t queue_limit) noexcept {
 inline void handler_pool::stop() noexcept {
     {
         std::lock_guard<std::mutex> lk(mutex_);
-        const bool was = running_.exchange(false, std::memory_order_acq_rel);
-        if (!was && threads_.empty()) return;
+        running_.store(false, std::memory_order_release);
+        for (const auto& t : threads_) {
+            if (t.joinable() && t.get_id() == std::this_thread::get_id()) {
+                // A pool worker cannot join itself (and threads_.clear()
+                // would still destroy a joinable thread). Leave thread
+                // objects in place for an external stop() to join; exit
+                // after task() returns because running_ is now false.
+                cv_.notify_all();
+                return;
+            }
+        }
     }
     cv_.notify_all();
     for (auto& t : threads_) {
@@ -5336,13 +5355,12 @@ inline bool reactor::start() noexcept {
         running_.store(false); return false;
     }
 
-    // Computed here rather than in the constructor: the reactor count and the
-    // connection ceiling are both decisions the server makes later, and this is
-    // the first point at which both are final. Use the count the server
-    // actually started (published in reactor_run_count_ before these threads
-    // exist), not a fresh resolution of the config: start() may have applied
-    // resolved_reactor_count_for_test_, and dividing by the un-overridden
-    // number would shrink every queue below its intended share.
+    // Taken from the construction-time settings snapshot: the server resolves
+    // and publishes reactor_run_count_ in ensure_reactor_slots() before
+    // start_reactors() constructs these reactors, so the snapshot already
+    // reflects the run count this server actually started (including any
+    // resolved_reactor_count_for_test_ override), not a fresh config
+    // resolution that would shrink every queue below its intended share.
     const size_t run_reactors = std::max<size_t>(
         1, env_.settings.reactor_run_count);
     const size_t share =
@@ -5595,6 +5613,7 @@ inline bool reactor::submit_new_connection(
     t.peer = std::move(peer);
     t.id = id;
     t.admission = std::move(admission);
+    t.accepted_ms = now_ms();
     return submit_new_connections(&t, 1) == 1;
 }
 
@@ -7459,7 +7478,6 @@ inline void reactor::loop() noexcept {
 inline reactor_settings server::make_reactor_settings() const noexcept {
     reactor_settings r;
     r.max_connections = cfg_.max_connections;
-    r.reactor_count = cfg_.resolved_reactor_count();
     r.reactor_run_count = static_cast<int>(
         reactor_run_count_.load(std::memory_order_acquire));
     r.tick_ms = cfg_.tick_ms;
@@ -8861,9 +8879,6 @@ inline std::vector<uint64_t> server::conn_ids() const {
     }
     return out;
 }
-
-using sub_reactor = reactor;
-using multi_reactor_server = server;
 
 }  // namespace tcp_server
 #endif  // TCP_SERVER_CONN_FSM_VOCABULARY_ONLY

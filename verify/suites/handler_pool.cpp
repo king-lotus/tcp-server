@@ -3,6 +3,8 @@
 //   P2 bounded queue      P3 stop() drops queued work and is idempotent
 //   P4 no pool is not an error     P5 workers run in the owner's callback scope
 //   P6 a throwing task does not kill its worker     P7 restartable
+//   P8 duplicate start refused   P9 worker self-stop joins externally
+//   P10 concurrent offload during stop
 //   S1 offload from a handler through a real server, replies in order
 //   S2 offload() without a pool returns false
 #include "tcp-server-mt.h"
@@ -14,7 +16,7 @@
 #include <vector>
 
 using namespace tcp_server;
-using srv = multi_reactor_server;
+using srv = server;
 
 static int fails = 0;
 #define CHECK(c) do { if (!(c)) { std::printf("  FAIL line %d: %s\n", __LINE__, #c); ++fails; } } while (0)
@@ -119,14 +121,20 @@ static void p5_callback_scope() {
 }
 
 static void p6_throwing_task() {
-    std::puts("P6. a task that throws does not kill its worker");
-    int owner = 0;
+    std::puts("P6. a task that throws does not kill its worker or corrupt its callback scope");
+    int owner = 0, other = 0;
     handler_pool pool(&owner);
     CHECK(pool.start(1, 100));
-    std::atomic<int> after{0};
-    CHECK(pool.offload(1, [] { throw 42; }));
-    CHECK(pool.offload(1, [&] { ++after; }));
+    std::atomic<int> after{0}, scope_ok{0};
+    CHECK(pool.offload(1, [&] { callback_scope inner(&other); throw 42; }));
+    CHECK(pool.offload(1, [&] {
+        if (in_callback_of(&owner)) ++scope_ok;
+        if (!in_callback_of(&other)) ++scope_ok;
+        ++after;
+    }));
     CHECK(wait_for([&] { return after == 1; }));
+    CHECK(scope_ok == 2);
+    CHECK(!in_callback_of(&owner) && !in_callback_of(&other));
     pool.stop();
 }
 
@@ -197,8 +205,67 @@ static void s2_no_pool() {
     CHECK(!s.offload(1, [] {}));
 }
 
+static void p8_duplicate_start_rejected() {
+    std::puts("P8. a second start() while running is refused and leaves queue_limit unchanged");
+    int owner = 0;
+    handler_pool pool(&owner);
+    CHECK(pool.start(1, 3));
+    std::atomic<bool> gate{false}, started{false};
+    CHECK(pool.offload(1, [&] { started = true; while (!gate) std::this_thread::sleep_for(std::chrono::milliseconds(1)); }));
+    CHECK(wait_for([&] { return started.load(); }));
+    for (int i = 0; i < 3; ++i) CHECK(pool.offload(2, [] {}));
+    CHECK(pool.queued() == 3);
+    CHECK(!pool.start(2, 100));
+    CHECK(!pool.offload(2, [] {}));   // limit must still be 3, not 100
+    gate = true;
+    pool.stop();
+    CHECK(pool.queued() == 0);
+}
+
+static void p9_stop_from_worker_does_not_self_join() {
+    std::puts("P9. pool.stop() from a worker stops intake without self-joining");
+    int owner = 0;
+    handler_pool pool(&owner);
+    CHECK(pool.start(2, 10));
+    std::atomic<bool> called{false};
+    CHECK(pool.offload(1, [&] { pool.stop(); called = true; }));
+    CHECK(wait_for([&] { return called.load(); }));
+    CHECK(!pool.running());
+    pool.stop();   // external thread joins all workers cleanly
+    CHECK(pool.queued() == 0);
+    CHECK(!pool.offload(1, [] {}));
+}
+
+static void p10_concurrent_offload_during_stop() {
+    std::puts("P10. concurrent offload during stop is clean and leaves no queued tasks");
+    int owner = 0;
+    for (int round = 0; round < 10; ++round) {
+        handler_pool pool(&owner);
+        CHECK(pool.start(4, 10000));
+        std::atomic<bool> done{false};
+        std::atomic<int> ran{0};
+        std::vector<std::thread> senders;
+        for (int t = 0; t < 4; ++t) {
+            senders.emplace_back([&, t] {
+                uint64_t cid = static_cast<uint64_t>(t + 1);
+                while (!done.load(std::memory_order_relaxed)) {
+                    pool.offload(cid, [&] { ++ran; });
+                }
+            });
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        pool.stop();
+        done.store(true);
+        for (auto& th : senders) th.join();
+        CHECK(!pool.running());
+        CHECK(pool.queued() == 0);
+        pool.stop();
+    }
+}
+
 int main() {
     p1_order_serial_parallel(); p2_bounded_queue(); p3_stop(); p4_no_pool(); p5_callback_scope(); p6_throwing_task(); p7_restart();
+    p8_duplicate_start_rejected(); p10_concurrent_offload_during_stop(); p9_stop_from_worker_does_not_self_join();
     s1_through_server(); s2_no_pool();
     std::printf("\n%s (%d failures)\n", fails ? "FAILED" : "ALL PASSED", fails);
     return fails != 0;

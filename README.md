@@ -48,9 +48,8 @@ This project has no "just run it and see" position. Everything is settled by
 building and running it on Linux:
 
 ```bash
-# Twenty-one suites, twenty-three runs per configuration -- two of them run
-# twice, at different reactor counts -- over {plain, asan+ubsan, tsan}: 69
-# configurations, cpplint included.
+# Every suite over {plain, asan+ubsan, tsan} -- two of them run twice, at
+# different reactor counts -- with cpplint. The exact count lives in run.sh.
 ENABLE_ASAN=1 ENABLE_TSAN=1 bash verify/run.sh
 ```
 
@@ -74,7 +73,7 @@ because the three configurations, cpplint and the ordering live there.
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
-ctest --test-dir build --output-on-failure     # the same twenty-three runs
+ctest --test-dir build --output-on-failure     # the same runs as run.sh
 ```
 
 `-DTCP_SANITIZE=address,undefined` (or `thread`) rebuilds the suites under one
