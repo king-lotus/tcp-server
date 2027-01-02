@@ -44,6 +44,8 @@ if(TCP_BUILD_SUITES)
         ping_pong
         send_results
         backpressure
+        task_budget
+        lazy_buffers
         reactor_spread
         config_budget
         harness_selftest
@@ -127,6 +129,10 @@ if(TCP_BUILD_SUITES)
              COMMAND ${TCP_TEST_PREFIX} $<TARGET_FILE:send_results>)
     add_test(NAME backpressure
              COMMAND ${TCP_TEST_PREFIX} $<TARGET_FILE:backpressure>)
+    add_test(NAME task_budget
+             COMMAND ${TCP_TEST_PREFIX} $<TARGET_FILE:task_budget>)
+    add_test(NAME lazy_buffers
+             COMMAND ${TCP_TEST_PREFIX} $<TARGET_FILE:lazy_buffers>)
     add_test(NAME fault_injection
              COMMAND ${TCP_TEST_PREFIX} $<TARGET_FILE:fault_injection>)
     add_test(NAME reactor_spread
@@ -175,7 +181,7 @@ if(TCP_BUILD_SUITES)
     # failed by a slow runner.
     set_tests_properties(close_semantics close_semantics_1_reactor
                          idle_semantics ping_pong send_results backpressure
-                         fault_injection reactor_spread
+                         task_budget lazy_buffers fault_injection reactor_spread
                          reactor_spread_2_reactors config_budget
                          harness_selftest watermark hardening frame_codec
                          tcp_server_fsm_test syscall_seam latency_histograms
@@ -186,7 +192,7 @@ if(TCP_BUILD_SUITES)
 endif()
 
 if(TCP_BUILD_BENCH)
-    foreach(bench rss rx send floor latency busy_sweep cache_walk)
+    foreach(bench rss rx send floor latency busy_sweep cache_walk lifecycle)
         add_executable(bench_${bench} verify/bench/${bench}.cpp)
         target_link_libraries(bench_${bench} PRIVATE tcp_server_mt)
         if(NOT MSVC)

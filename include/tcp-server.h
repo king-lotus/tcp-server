@@ -694,6 +694,26 @@ class buffer_pool {
         release_all_locked();
     }
 
+    // Release every completely free chunk while keeping at least keep_slots
+    // free slots (whole-chunk granularity). Safe to call while a reactor is
+    // running: the mutex protects the chunk map, and only chunks with no live
+    // slot are freed. Used by server::trim_buffer_pools() to return retained
+    // chunks after a burst.
+    void trim(size_t keep_slots = 0) noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (auto it = chunks_.begin(); it != chunks_.end();) {
+            slab_chunk* ch = it->second;
+            const size_t fc = free_count_.load(std::memory_order_relaxed);
+            if (ch->free_n == ch->next_new && fc >= ch->slots &&
+                fc - ch->slots >= keep_slots) {
+                ++it;
+                free_chunk(ch);
+            } else {
+                ++it;
+            }
+        }
+    }
+
     size_t free_count() const noexcept {
         return free_count_.load(std::memory_order_relaxed);
     }
@@ -888,14 +908,15 @@ struct server_stats {
     // here too, each beside its own counter. Read it as "a client did not get
     // in", not as a capacity gauge.
     std::atomic<uint64_t> rejected{0};
-    // Rejections with a narrower cause than `rejected`, counted beside it:
-    // the global buffer budget had no room, or the peer's address already had
-    // max_connections_per_ip live connections.
+    // Refusals caused by the global buffer budget when a connection tries to
+    // attach rbuf or wbuf past max_total_buffer_bytes. Buffer bytes are
+    // reserved lazily at attach, not at accept, so idle connections do not
+    // consume this budget.
     std::atomic<uint64_t> buffer_budget_rejections{0};
     std::atomic<uint64_t> ip_rejections{0};
-    // Buffer bytes reserved by admitted connections (queued and live). Gauge,
-    // like pending_tasks_depth; admission is bounded by it when
-    // max_total_buffer_bytes is set.
+    // Buffer bytes reserved by attached (not detached) connection buffers.
+    // Gauge, like pending_tasks_depth; an attach is refused when it would
+    // exceed max_total_buffer_bytes.
     std::atomic<size_t> buffer_bytes{0};
     // Every connection that left, drained and FINed or aborted alike.
     std::atomic<uint64_t> closed{0};
@@ -1139,6 +1160,33 @@ struct admission_ticket {
         if (!ip_table || cap <= 0) return true;
         ip_held = ip_table->try_acquire(ip_key, cap);
         return ip_held;
+    }
+    // Reserve buffer bytes on demand (lazy buffer attach). The ceiling check
+    // and the increment are one CAS so concurrent reactors cannot overshoot
+    // the budget. limit == 0 means unlimited (direct reactor hosts that leave
+    // reactor_settings::max_total_buffer_bytes at its default). Owner-reactor
+    // only after handoff; false leaves reserved unchanged.
+    bool try_reserve_bytes(size_t n, size_t limit) noexcept {
+        if (n == 0 || bytes == nullptr) return true;
+        size_t cur = bytes->load(std::memory_order_relaxed);
+        for (;;) {
+            if (limit != 0 && (cur > limit || n > limit - cur))
+                return false;
+            if (bytes->compare_exchange_weak(
+                    cur, cur + n, std::memory_order_relaxed,
+                    std::memory_order_relaxed)) break;
+        }
+        reserved += n;
+        return true;
+    }
+    // Return bytes reserved by try_reserve_bytes() or the constructor. Only
+    // the bytes actually still reserved are subtracted, so a repeated or
+    // oversized release cannot underflow the global gauge.
+    void release_bytes(size_t n) noexcept {
+        if (n == 0 || reserved == 0) return;
+        const size_t take = n < reserved ? n : reserved;
+        if (bytes) bytes->fetch_sub(take, std::memory_order_relaxed);
+        reserved -= take;
     }
     admission_ticket(const admission_ticket&) = delete;
     admission_ticket& operator=(const admission_ticket&) = delete;
@@ -3830,6 +3878,10 @@ struct reactor_settings {
     int64_t frame_assembly_timeout_ms = 0;      // resolved: never 0
     size_t  rbuf_capacity = 0;
     size_t  wbuf_capacity = 0;
+    int     buffer_idle_detach_ms = 60000;
+    // 0 means unlimited for direct reactor hosts; server resolves the real
+    // ceiling from config::resolved_max_total_buffer().
+    size_t  max_total_buffer_bytes = 0;
     size_t  max_pending_bytes = 0;
     size_t  write_budget_bytes = 0;
     size_t  read_high_watermark_bytes = 0;      // resolved
@@ -3910,6 +3962,12 @@ class reactor {
 
     bool start() noexcept;
     void stop()  noexcept;
+    // Return all completely free slab chunks to the allocator. Safe while the
+    // reactor runs; live buffers are untouched.
+    void trim_pools() noexcept {
+        rbuf_pool_.trim(0);
+        wbuf_pool_.trim(0);
+    }
 
     // Submit through the server's lifetime barrier. A refused send requires a
     // byte-reservation rollback by the caller.
@@ -3952,7 +4010,13 @@ class reactor {
     void loop() noexcept;
     void wakeup() noexcept;
     void drain_wakeup() noexcept;
-    void process_pending() noexcept;
+    // Runs up to k_task_budget queued tasks. Returns true while active work
+    // remains for the next loop iteration, so the caller does not sleep.
+    bool process_pending() noexcept;
+    bool has_active_work() const noexcept {
+        return active_conns_pos_ < active_conns_.size() ||
+               active_tasks_pos_ < active_tasks_.size();
+    }
     // Returns the number of frames this call parsed and served (PING and PONG
     // included, since a PING produces a PONG). Zero means the read produced no
     // work at all, which drain_input_then_close() uses to tell "the peer asked
@@ -3962,6 +4026,10 @@ class reactor {
     // reactor moves to the next one (see the definition).
     void serve_readable(connection* c) noexcept;
     void handle_write(connection* c) noexcept;
+    // Attach the write buffer on first use; false means pool allocation failed.
+    bool ensure_wbuf(connection* c) noexcept;
+    // Attach the read buffer on first read; false means pool allocation failed.
+    bool ensure_rbuf(connection* c) noexcept;
     // Per-frame hot loop: keep its entry 128-byte aligned so the loop layout
     // does not vary with the rest of the header; the ingest benchmark was
     // ~10% slower when it straddled a 32/64-byte boundary.
@@ -4189,6 +4257,11 @@ class reactor {
     static constexpr size_t k_control_task_reserve = 64;
     static_assert(k_min_pending_tasks > k_control_task_reserve,
                   "the reserve must leave a data-task slot");
+    // One loop iteration runs at most this many queued tasks, shared by the
+    // connection and general-task batches. Bounds task-queue work the same way
+    // the read-continuation budget bounds parsing, so a reply flood cannot
+    // delay I/O events, close callbacks or sweep slices indefinitely.
+    static constexpr size_t k_task_budget = 64;
     size_t pending_task_cap_ = k_min_pending_tasks;
     size_t data_task_cap_ = k_min_pending_tasks - k_control_task_reserve;
     std::mutex              pending_mutex_;
@@ -4196,6 +4269,10 @@ class reactor {
     std::vector<timed_task> active_tasks_;
     std::vector<new_conn_task> pending_conns_;
     std::vector<new_conn_task> active_conns_;
+    // Active batches are consumed by cursor so a budget stop keeps the
+    // remaining tasks in order for the next iteration.
+    size_t active_conns_pos_ = 0;
+    size_t active_tasks_pos_ = 0;
 
     // Deferred close notifications, one entry per closed connection. The four
     // fields used to be four parallel vectors "cleared together so their
@@ -4217,8 +4294,12 @@ class reactor {
 
 inline void detail::release_buffers(connection* c) noexcept {
     if (!c || !c->owner) return;
+    const size_t rcap = c->rbuf.capacity();
+    const size_t wcap = c->wbuf.capacity();
     c->owner->release_rbuf(c->rbuf.detach());
     c->owner->release_wbuf(c->wbuf.detach());
+    c->admission.release_bytes(rcap);
+    c->admission.release_bytes(wcap);
 }
 
 // Defined after the class: GCC will not instantiate a member-function template
@@ -4589,11 +4670,13 @@ class server : private reactor_host {
         // max_connections * (rbuf_capacity + wbuf_capacity): lowering that one
         // caps bytes instead of connections.
         int         max_connections  = 10000;
-        // Ceiling on the buffer bytes admitted connections may reserve. 0 means
-        // max_connections * (rbuf_capacity + wbuf_capacity) -- the bill the
-        // connection count already implies. Set it lower to bound memory
-        // independently of the count; start() refuses a value smaller than one
-        // connection's buffers and warns when it admits fewer connections.
+        // Ceiling on the buffer bytes attached connections may reserve. 0 means
+        // max_connections * (rbuf_capacity + wbuf_capacity). Buffers attach
+        // lazily (rbuf on first read, wbuf on first send), so an idle
+        // connection reserves 0 bytes and this bounds the active working set,
+        // not the connection count. start() refuses a value smaller than one
+        // connection's full buffers and warns when fewer full-buffer
+        // connections fit than max_connections.
         size_t      max_total_buffer_bytes = 0;
         // Most live connections one numeric peer address may hold. 0 (default)
         // is unlimited. A peer over the cap is accepted and closed at once,
@@ -4667,6 +4750,12 @@ class server : private reactor_host {
         // forever. start() still accepts a smaller one on purpose --
         // send_results relies on that to exercise the send limits.
         size_t      wbuf_capacity    = MAX_FRAME_SIZE;
+        // Both data buffers are attached on first use: rbuf on the first read,
+        // wbuf on the first send. buffer_idle_detach_ms returns an empty
+        // buffer to its pool after this long without inbound or drain
+        // activity; 0 keeps attached buffers for the connection's lifetime.
+        // A detached buffer is re-attached on demand.
+        int         buffer_idle_detach_ms = 60000;
         // Matches the buffer above rather than repeating 256KB: start() clamps
         // this down to wbuf_capacity anyway, so a larger default would only be
         // a number that reads as a promise it does not keep.
@@ -4904,6 +4993,12 @@ class server : private reactor_host {
     // so a bad_alloc falls through to stop() and a returned false rather than
     // terminating the process.
     std::vector<uint64_t> conn_ids() const;
+
+    // Return completely free slab chunks in every reactor's rbuf/wbuf pool to
+    // the allocator. Live buffers are untouched; a later attach reallocates on
+    // demand. Takes the lifecycle mutex on a try-lock basis: returns without
+    // trimming when start()/stop() is in progress.
+    void trim_buffer_pools() noexcept;
 
     // Where the listening socket actually is. Equals config::port unless that
     // was 0, in which case this is the ephemeral port the kernel chose -- the
@@ -5449,6 +5544,8 @@ inline void reactor::cleanup(const char* reason) noexcept {
     flush_close_callbacks();
     active_tasks_.clear();
     active_conns_.clear();
+    active_tasks_pos_ = 0;
+    active_conns_pos_ = 0;
     conns_.clear();
     // The slot is read by operators after a stop/quarantine; leaving the last
     // published count behind reports connections that no longer exist.
@@ -5472,8 +5569,14 @@ inline void reactor::drain_wakeup() noexcept {
 // next loop iteration. One batch is delivered per flush; a callback that close-
 // s yet another connection defers that new notification to the next pass, rath-
 // er than looping inside this one.
-inline void reactor::process_pending() noexcept {
-    {
+inline bool reactor::process_pending() noexcept {
+    // A budget stop leaves the remainder in the active vectors. Do not swap a
+    // newer batch in front of it: older tasks must keep their FIFO order.
+    if (!has_active_work()) {
+        active_conns_.clear();
+        active_tasks_.clear();
+        active_conns_pos_ = 0;
+        active_tasks_pos_ = 0;
         std::lock_guard<std::mutex> lk(pending_mutex_);
         if (!pending_tasks_.empty())
             active_tasks_.swap(pending_tasks_);
@@ -5484,24 +5587,40 @@ inline void reactor::process_pending() noexcept {
             env_.stats.pending_tasks_depth.fetch_sub(
                 moved, std::memory_order_relaxed);
     }
-    for (auto& c : active_conns_) {
+    size_t budget = k_task_budget;
+    // When general tasks are also waiting, cap connection tasks at half the
+    // budget so a sustained accept stream cannot starve sends/closes.
+    const size_t conn_budget =
+        active_tasks_pos_ < active_tasks_.size() ? k_task_budget / 2
+                                                 : k_task_budget;
+    size_t conn_used = 0;
+    while (active_conns_pos_ < active_conns_.size() && budget > 0 &&
+           conn_used < conn_budget) {
         if (!running_.load() || !env_.run.running()) break;
         {
+            new_conn_task& c = active_conns_[active_conns_pos_++];
             detail::latency_sample sample(
                 env_.settings.latency_histograms
                     ? &env_.stats.queue_wait_us : nullptr,
                 c.enqueued_at);
             handle_task(c);
         }
+        --budget;
+        ++conn_used;
         flush_close_callbacks();
     }
-    // The tasks left after a break are dropped with their send_task frames;
+    if (active_conns_pos_ == active_conns_.size()) {
+        active_conns_.clear();
+        active_conns_pos_ = 0;
+    }
+    // The tasks left after a stop are dropped with their send_task frames;
     // their pending_bytes reservations are not returned (cleanup() explains
-    // why that cannot leak and is not counted). The same break drops remaining
+    // why that cannot leak and is not counted). The same stop drops remaining
     // connection tasks, whose fd_guard and ticket clean up on destruction.
-    for (auto& t : active_tasks_) {
+    while (budget > 0 && active_tasks_pos_ < active_tasks_.size()) {
         if (!running_.load() || !env_.run.running()) break;
         {
+            timed_task& t = active_tasks_[active_tasks_pos_++];
             detail::latency_sample sample(
                 env_.settings.latency_histograms
                     ? &env_.stats.queue_wait_us : nullptr,
@@ -5509,11 +5628,26 @@ inline void reactor::process_pending() noexcept {
             // One indirect call through the table, indexed by the alternative.
             k_task_dispatch[t.task.index()](this, t.task);
         }
+        --budget;
         flush_close_callbacks();
     }
-    active_conns_.clear();
-    active_tasks_.clear();
+    if (active_tasks_pos_ == active_tasks_.size()) {
+        active_tasks_.clear();
+        active_tasks_pos_ = 0;
+    }
+    if (!running_.load() || !env_.run.running()) {
+        active_conns_.clear();
+        active_tasks_.clear();
+        active_conns_pos_ = 0;
+        active_tasks_pos_ = 0;
+    }
     flush_close_callbacks();
+    if (has_active_work()) return true;
+    // A new batch may have arrived while the previous active batch was being
+    // processed; its eventfd wakeup may already have been consumed in this
+    // loop iteration, so the caller must not sleep before checking it.
+    std::lock_guard<std::mutex> lk(pending_mutex_);
+    return !pending_tasks_.empty() || !pending_conns_.empty();
 }
 
 inline bool reactor::enqueue(queue_task task) noexcept {
@@ -5629,8 +5763,6 @@ inline void reactor::handle_task(new_conn_task& t) noexcept {
         // add that delay to every idle timeout (observed: up to ~90 ms of
         // extra lateness against a 100 ms tick).
         c->last_recv_ms = t.accepted_ms;
-        c->rbuf.attach(rbuf_pool_.acquire(), env_.settings.rbuf_capacity);
-        c->wbuf.attach(wbuf_pool_.acquire(), env_.settings.wbuf_capacity);
         c->sm.attach(&c->wbuf, &c->rbuf, &c->pending_bytes);
 
         if (io_.add(t.fd.fd, io_read, t.id) < 0) {
@@ -5772,6 +5904,18 @@ inline void reactor::handle_task(send_task& task) noexcept {
     // counters now, as the close branch above does: a refusal is one event that
     // operations may want to read either way, and recording whichever one this
     // branch reached is what made them incomparable.
+    // A detached wbuf is attached on first use, so an idle connection that
+    // never sends holds no write buffer. Pool allocation failure is reported
+    // as a refusal, never as a partially attached buffer.
+    if (!ensure_wbuf(c)) {
+        c->pending_bytes.fetch_sub(f.size(), std::memory_order_relaxed);
+        env_.stats.bytes_dropped.fetch_add(
+            f.size(), std::memory_order_relaxed);
+        env_.stats.queue_drops.fetch_add(
+            1, std::memory_order_relaxed);
+        maybe_resume_read(c);
+        return;
+    }
     if (c->wbuf.writable() < f.size()) {
         c->pending_bytes.fetch_sub(f.size(), std::memory_order_relaxed);
         env_.stats.bytes_dropped.fetch_add(
@@ -5795,6 +5939,42 @@ inline void reactor::handle_task(send_task& task) noexcept {
     // not counted here either: a frame is counted as it leaves wbuf for the
     // kernel (see drain_wbuf), the same point as bytes_sent.
     arm_write(c);
+}
+
+inline bool reactor::ensure_wbuf(connection* c) noexcept {
+    if (c->wbuf.capacity() != 0) return true;
+    const size_t cap = env_.settings.wbuf_capacity;
+    if (!c->admission.try_reserve_bytes(
+            cap, env_.settings.max_total_buffer_bytes)) {
+        env_.stats.buffer_budget_rejections.fetch_add(
+            1, std::memory_order_relaxed);
+        return false;
+    }
+    try {
+        c->wbuf.attach(wbuf_pool_.acquire(), cap);
+        return true;
+    } catch (...) {
+        c->admission.release_bytes(cap);
+        return false;
+    }
+}
+
+inline bool reactor::ensure_rbuf(connection* c) noexcept {
+    if (c->rbuf.capacity() != 0) return true;
+    const size_t cap = env_.settings.rbuf_capacity;
+    if (!c->admission.try_reserve_bytes(
+            cap, env_.settings.max_total_buffer_bytes)) {
+        env_.stats.buffer_budget_rejections.fetch_add(
+            1, std::memory_order_relaxed);
+        return false;
+    }
+    try {
+        c->rbuf.attach(rbuf_pool_.acquire(), cap);
+        return true;
+    } catch (...) {
+        c->admission.release_bytes(cap);
+        return false;
+    }
 }
 
 // The owner-thread half of send_to(). A message handler already runs on the re-
@@ -5822,6 +6002,14 @@ inline bool reactor::try_send_local(const void* expected,
         return false;
 
     const size_t frame_size = FRAME_HEADER_SIZE + len;
+    if (!ensure_wbuf(c)) {
+        env_.stats.bytes_dropped.fetch_add(
+            frame_size, std::memory_order_relaxed);
+        env_.stats.queue_drops.fetch_add(
+            1, std::memory_order_relaxed);
+        *out = send_result::overloaded;
+        return true;
+    }
     // No room now: take the queued path, which reserves the frame and lets the
     // task decide later. That is what preserves the existing backpressure
     // accounting for a full wbuf.
@@ -6126,6 +6314,22 @@ inline int reactor::handle_read(connection* c) noexcept {
     // or a continuation queued before the pause was applied. Do not read, and
     // do not reschedule (schedule_read refuses while paused too).
     if (c->sm.read_paused()) return 0;
+    if (!ensure_rbuf(c)) {
+        // Budget or allocation failure: a peer FIN can still be honoured
+        // without a read buffer (recv(MSG_PEEK) returns 0), so an idle
+        // connection closing cleanly is not turned into an RST.
+        uint8_t probe = 0;
+        const ssize_t peek = syscall_policy::recv(
+            c->fd, &probe, 1, MSG_PEEK | MSG_DONTWAIT);
+        if (peek == 0) {
+            env_.stats.eof_reads.fetch_add(1, std::memory_order_relaxed);
+            c->sm.on_eof();
+            finish_peer_closed(c);
+            return 0;
+        }
+        close_conn(c, "rbuf attach failed", false);
+        return 0;
+    }
     constexpr int k_read_budget  = 64 * 1024;
     constexpr int k_frame_budget = 256;
     int bytes_left = k_read_budget, frames_left = k_frame_budget;
@@ -6547,6 +6751,7 @@ inline void reactor::parse_frames(connection* c,
         // below, and reserving just to subtract again would be a window in
         // which a PONG could stop a FIN.
         bool pong_reserved = false;
+        bool pong_dropped = false;
         if (type == frame_type::PING && !c->sm.closing()) {
             const auto& pong = pong_frame();
             size_t pending = c->pending_bytes.load(std::memory_order_relaxed);
@@ -6577,6 +6782,16 @@ inline void reactor::parse_frames(connection* c,
                     pause_read(c);
                     return;
                 }
+            } else if (!ensure_wbuf(c)) {
+                // A budget or pool failure drops the PONG like a refused DATA
+                // frame; it must not reset the connection.
+                c->pending_bytes.fetch_sub(
+                    pong.size(), std::memory_order_relaxed);
+                env_.stats.queue_drops.fetch_add(
+                    1, std::memory_order_relaxed);
+                env_.stats.bytes_dropped.fetch_add(
+                    pong.size(), std::memory_order_relaxed);
+                pong_dropped = true;
             } else if (c->wbuf.writable() < pong.size()) {
                 // Unreachable by the pending<=max_pending<=wbuf_capacity
                 // invariant; kept because the alternative to this branch is a
@@ -6602,13 +6817,15 @@ inline void reactor::parse_frames(connection* c,
 
         if (type == frame_type::PING) {
             if (!pong_reserved) {
-                // Mid-close: the FIN is already (or about to be) behind
-                // everything we owe the peer. Queueing a PONG after it would
-                // either be sent past the FIN -- which the kernel refuses --
-                // or silently lost. The peer is entitled to nothing more than
-                // the reply it asked for.
-                env_.stats.frames_dropped_on_close.fetch_add(
-                    1, std::memory_order_relaxed);
+                if (!pong_dropped) {
+                    // Mid-close: the FIN is already (or about to be) behind
+                    // everything we owe the peer. Queueing a PONG after it
+                    // would either be sent past the FIN -- which the kernel
+                    // refuses -- or silently lost. The peer is entitled to
+                    // nothing more than the reply it asked for.
+                    env_.stats.frames_dropped_on_close.fetch_add(
+                        1, std::memory_order_relaxed);
+                }
                 c->rbuf.consume(len);
                 continue;
             }
@@ -6940,7 +7157,10 @@ inline void reactor::drain_input_then_close(connection* c) noexcept {
     // refused as overloaded by send_to, which is a counted answer rather
     // than a teardown).
     c->sm.on_round_begin();
-    const int served = handle_read(c);
+    // A detached rbuf means no input is buffered for this connection. Do not
+    // attach one just to close: a graceful close of an idle connection must
+    // not consume buffer budget or turn into an abort when the budget is full.
+    const int served = (c->rbuf.capacity() != 0) ? handle_read(c) : 0;
     c->sm.on_round_end();
     // handle_read has its own exits: the peer's FIN may have arrived in the
     // same read, or the socket may have errored. Either way the connection is
@@ -7186,6 +7406,8 @@ inline void reactor::do_tick_impl() {
     std::vector<conn_ptr> idle;       // graceful: may still owe bytes
     std::vector<conn_ptr> expired;    // past its deadline: forced
     std::vector<conn_ptr> stalled;    // frame never completed
+    std::vector<conn_ptr> detach_wbuf;  // idle, empty, nothing owed
+    std::vector<conn_ptr> detach_rbuf;  // idle, empty, no frame in flight
     size_t visited = 0;
     sweep_.advance(now, [&](const conn_ptr& cp)
         __attribute__((always_inline)) {
@@ -7219,6 +7441,26 @@ inline void reactor::do_tick_impl() {
         }
         if (action != detail::sweep_action::wanted && claimed)
             (void)c->sm.take_close_wanted();
+        // Return an idle connection's data buffers to the pool. Only an empty
+        // buffer with no reserved bytes and no close/read work in flight is
+        // eligible; the next read or send re-attaches it on demand.
+        const bool idle_detachable =
+            action == detail::sweep_action::none &&
+            env_.settings.buffer_idle_detach_ms > 0 &&
+            !c->sm.closing() && !c->sm.closed() &&
+            !c->sm.read_paused() && !c->sm.close_request_pending() &&
+            std::max(c->last_recv_ms, c->last_drain_progress_ms) <=
+                now - env_.settings.buffer_idle_detach_ms;
+        if (idle_detachable &&
+            c->wbuf.capacity() != 0 && c->wbuf.empty() &&
+            c->pending_bytes.load(std::memory_order_relaxed) == 0) {
+            detach_wbuf.push_back(cp);
+        }
+        if (idle_detachable &&
+            c->rbuf.capacity() != 0 && c->rbuf.empty() &&
+            c->frame_started_at_ms == 0 && !c->read_pending) {
+            detach_rbuf.push_back(cp);
+        }
     });
     {
         server_stats& st = env_.stats;
@@ -7235,6 +7477,26 @@ inline void reactor::do_tick_impl() {
         close_conn(c.get(), "close linger expired", false);
     for (auto& c : stalled)
         close_conn(c.get(), "frame assembly timeout", false);
+    for (auto& c : detach_wbuf) {
+        if (c->wbuf.empty() &&
+            c->pending_bytes.load(std::memory_order_relaxed) == 0) {
+            uint8_t* p = c->wbuf.detach();
+            if (p) {
+                release_wbuf(p);
+                c->admission.release_bytes(env_.settings.wbuf_capacity);
+            }
+        }
+    }
+    for (auto& c : detach_rbuf) {
+        if (c->rbuf.empty() && c->frame_started_at_ms == 0 &&
+            !c->read_pending) {
+            uint8_t* p = c->rbuf.detach();
+            if (p) {
+                release_rbuf(p);
+                c->admission.release_bytes(env_.settings.rbuf_capacity);
+            }
+        }
+    }
 }
 
 inline void reactor::publish_stats() noexcept {
@@ -7287,6 +7549,7 @@ inline void reactor::loop() noexcept {
         std::array<io_event, 1024> events{};
         const int tick_ms = env_.settings.tick_ms;
         sweep_.begin(now_ms());
+        bool more_tasks = false;
 
         while (running_.load(std::memory_order_acquire) &&
                env_.run.running()) {
@@ -7330,7 +7593,7 @@ inline void reactor::loop() noexcept {
             // Sleep until the next sweep slice is due, at most tick_ms; with a
             // slice overdue there is nothing to wait for.
             const int64_t until_slice = sweep_.next_due_ms() - now_ms();
-            const int wait_ms = read_head_ ? 0
+            const int wait_ms = (read_head_ || more_tasks) ? 0
                 : static_cast<int>(std::min<int64_t>(
                       std::max<int64_t>(until_slice, 0), tick_ms));
             const bool measure_lag = env_.settings.latency_histograms;
@@ -7430,7 +7693,7 @@ inline void reactor::loop() noexcept {
             if (!running_.load(std::memory_order_acquire) ||
                 !env_.run.running())
                 break;
-            process_pending();
+            more_tasks = process_pending();
             if (!running_.load(std::memory_order_acquire) ||
                 !env_.run.running())
                 break;
@@ -7486,6 +7749,8 @@ inline reactor_settings server::make_reactor_settings() const noexcept {
     r.frame_assembly_timeout_ms = cfg_.resolved_frame_assembly_timeout_ms();
     r.rbuf_capacity = cfg_.rbuf_capacity;
     r.wbuf_capacity = cfg_.wbuf_capacity;
+    r.buffer_idle_detach_ms = cfg_.buffer_idle_detach_ms;
+    r.max_total_buffer_bytes = cfg_.resolved_max_total_buffer();
     r.max_pending_bytes = cfg_.max_pending_bytes;
     r.write_budget_bytes = cfg_.write_budget_bytes;
     r.read_high_watermark_bytes = cfg_.resolved_read_high_watermark();
@@ -7598,6 +7863,7 @@ inline bool server::validate_start_config() noexcept {
         cfg_.idle_timeout_ms <= 0 || cfg_.write_budget_bytes == 0 ||
         cfg_.close_linger_ms <= 0 || cfg_.backlog <= 0 ||
         cfg_.frame_assembly_timeout_ms < 0 ||
+        cfg_.buffer_idle_detach_ms < 0 ||
         cfg_.stall_timeout_ms < 0 ||
         cfg_.handler_threads < 0 ||
         cfg_.handler_threads > config::k_max_handler_threads ||
@@ -7674,8 +7940,9 @@ inline bool server::validate_start_config() noexcept {
         static_cast<size_t>(cfg_.max_connections)) {
         const size_t admittable = max_buffer_bytes_ / conn_buffer_bytes_;
         std::fprintf(stderr,
-                     "[warn] max_total_buffer_bytes=%zu admits about %zu of "
-                     "max_connections=%d (each reserves %zu bytes)\n",
+                     "[warn] max_total_buffer_bytes=%zu fits about %zu of "
+                     "max_connections=%d connections with both buffers "
+                     "attached (%zu bytes each)\n",
                      max_buffer_bytes_, admittable, cfg_.max_connections,
                      conn_buffer_bytes_);
     }
@@ -8441,22 +8708,10 @@ inline bool server::prepare_accept(
         reactor::new_conn_task& out) noexcept {
     fd_guard fd = std::move(entry.fd);
     bool reject = false;
-    bool over_budget = false;
     if (admitted_.load() >= static_cast<size_t>(cfg_.max_connections))
         reject = true;
-    // Advisory like the count above: this load races the reservations by
-    // definition, and the ceiling is a bound on the steady state, not a hard
-    // barrier.
-    const size_t committed =
-        stats_.buffer_bytes.load(std::memory_order_relaxed);
-    over_budget = committed > max_buffer_bytes_ ||
-                  conn_buffer_bytes_ > max_buffer_bytes_ - committed;
-    if (over_budget) reject = true;
     if (reject) {
         stats_.rejected.fetch_add(1, std::memory_order_relaxed);
-        if (over_budget)
-            stats_.buffer_budget_rejections.fetch_add(
-                1, std::memory_order_relaxed);
         return false;
     }
     try {
@@ -8499,11 +8754,11 @@ inline bool server::prepare_accept(
         // a task that fails during registration counts as rejected only.
         if (key_ptr) {
             admission_ticket ticket(
-                admitted_, stats_.buffer_bytes, conn_buffer_bytes_,
+                admitted_, stats_.buffer_bytes, 0,
                 ip_table_, std::move(*key_ptr));
             if (!ticket.acquire_ip(cfg_.max_connections_per_ip)) {
-                // The ticket's destructor gives back the global count and
-                // byte reservation; no per-IP slot was taken.
+                // The ticket's destructor gives back the global count; no
+                // per-IP slot was taken.
                 stats_.rejected.fetch_add(1, std::memory_order_relaxed);
                 stats_.ip_rejections.fetch_add(1, std::memory_order_relaxed);
                 return false;
@@ -8511,7 +8766,7 @@ inline bool server::prepare_accept(
             out.admission = std::move(ticket);
         } else {
             out.admission = admission_ticket(
-                admitted_, stats_.buffer_bytes, conn_buffer_bytes_);
+                admitted_, stats_.buffer_bytes, 0);
         }
         out.accepted_ms = entry.accepted_ms;
         out.id = id;
@@ -8761,35 +9016,46 @@ inline send_result server::send_to(uint64_t conn_id,
     if (c->sm.refuses_sends())
         return send_result::closed;
 
+    // Reserve credit before allocating or encoding the frame: an overloaded
+    // connection must refuse without paying for a copy that would be discarded.
+    // See pending_bytes for why this being a best-effort soft limit is what
+    // makes the relaxed orders there safe.
+    const size_t frame_size = FRAME_HEADER_SIZE + len;
+    size_t old = c->pending_bytes.load(std::memory_order_relaxed);
+    for (;;) {
+        if (old > cfg_.max_pending_bytes ||
+            frame_size > cfg_.max_pending_bytes - old) {
+            stats_.queue_drops.fetch_add(1, std::memory_order_relaxed);
+            return send_result::overloaded;
+        }
+        if (c->pending_bytes.compare_exchange_weak(
+                old, old + frame_size,
+                std::memory_order_relaxed,
+                std::memory_order_relaxed)) break;
+    }
+    // Return the reservation on either failure below (copy or queue refusal).
+    struct pending_rollback {
+        std::atomic<size_t>* pending;
+        size_t bytes;
+        void release() noexcept { pending = nullptr; }
+        ~pending_rollback() {
+            if (pending)
+                pending->fetch_sub(bytes, std::memory_order_relaxed);
+        }
+    } rollback{&c->pending_bytes, frame_size};
+
     std::vector<uint8_t> frame;
     try {
-        frame.resize(FRAME_HEADER_SIZE + len);
+        frame.resize(frame_size);
         encode_frame_into(frame.data(), frame_type::DATA, data, len);
     } catch (...) {
         return send_result::overloaded;
     }
 
-    // Ceiling check on the credit above. See pending_bytes for why this being a
-    // best-effort soft limit is what makes the relaxed orders there safe.
-    size_t old = c->pending_bytes.load(std::memory_order_relaxed);
-    for (;;) {
-        if (old > cfg_.max_pending_bytes ||
-            frame.size() > cfg_.max_pending_bytes - old) {
-            stats_.queue_drops.fetch_add(1, std::memory_order_relaxed);
-            return send_result::overloaded;
-        }
-        if (c->pending_bytes.compare_exchange_weak(
-                old, old + frame.size(),
-                std::memory_order_relaxed,
-                std::memory_order_relaxed)) break;
-    }
-
     reactor* owner = c->owner;
-    if (!owner || !owner->submit_send(conn_id, std::move(frame))) {
-        c->pending_bytes.fetch_sub(
-            FRAME_HEADER_SIZE + len, std::memory_order_relaxed);
+    if (!owner || !owner->submit_send(conn_id, std::move(frame)))
         return send_result::overloaded;
-    }
+    rollback.release();
     return send_result::ok;
 }
 
@@ -8878,6 +9144,17 @@ inline std::vector<uint64_t> server::conn_ids() const {
         for (const auto& kv : shard.map) out.push_back(kv.first);
     }
     return out;
+}
+
+inline void server::trim_buffer_pools() noexcept {
+    // Serialize against start()/stop(): reactors_ is mutated by stop() and
+    // cleared before the lifecycle mutex is released. try_to_lock keeps a
+    // caller from blocking behind a long stop().
+    std::unique_lock<std::mutex> lk(lifecycle_mutex_, std::try_to_lock);
+    if (!lk.owns_lock() || !is_running()) return;
+    for (auto& r : reactors_) {
+        if (r) r->trim_pools();
+    }
 }
 
 }  // namespace tcp_server

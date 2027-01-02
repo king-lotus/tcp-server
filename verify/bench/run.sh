@@ -42,6 +42,10 @@ echo "== building =="
 g++ "${flags[@]}" verify/bench/rss.cpp  -o "$out/bench_rss"
 g++ "${flags[@]}" verify/bench/rx.cpp   -o "$out/bench_rx"
 g++ "${flags[@]}" verify/bench/send.cpp -o "$out/bench_send"
+# Optional lifecycle benchmark (not part of the default matrix): run
+#   $out/bench_lifecycle idle 50 56
+#   $out/bench_lifecycle churn 1000 5 56
+g++ "${flags[@]}" verify/bench/lifecycle.cpp -o "$out/bench_lifecycle"
 # Instruments, not part of the measured loop below. latency_bench check is a
 # cheap syscall-budget smoke test; the single/batch/tick modes and busy_sweep
 # are run manually (see docs/deadline-sweep.md).

@@ -14,6 +14,16 @@
 #                   proven fixed rather than merely not observed.
 #   ENABLE_TSAN=1   rebuild under ThreadSanitizer, which is what every published
 #                   race in this file ultimately needed.
+#   SKIP_PLAIN=1    skip the plain build and run, for parallel CI jobs where
+#                   each matrix leg runs exactly one configuration on its own
+#                   runner. Requires ENABLE_ASAN=1 and/or ENABLE_TSAN=1.
+#                   Default 0.
+#                   Pre-checks (cpplint, FSM generator, hook privacy) still run.
+#   SKIP_PRECHECK=1 skip cpplint, the FSM generator check and the hook privacy
+#                   probe; used by the build/test matrix legs because a
+#                   separate precheck leg runs them once. Default 0.
+#   PRECHECK_ONLY=1 run only those pre-checks and exit; no build or tests.
+#                   Default 0. Cannot be combined with SKIP_PRECHECK=1.
 #   ENABLE_SLOW=1   also run the EMFILE probe, a separate kernel-behaviour
 #                   assertion with its own timeout. CI calls its script
 #                   directly instead of rerunning the matrix here.
@@ -23,6 +33,10 @@
 # that folding it into the default pass would stop people running it.
 #
 # Idempotent: safe to rerun; the toolchain install is skipped once g++ exists.
+# Parallel invocations on the SAME machine must each set their own
+# VERIFY_OUT_DIR: binaries and gen_conn_fsm share fixed names inside $out, and
+# concurrent suites that pick ports via harness::free_port() can race between
+# its close and re-bind.
 set -euo pipefail
 
 # Directory of this script -> project root (one level up from verify/).
@@ -70,6 +84,8 @@ build() {
     g++ "${base_flags[@]}" "$@" verify/suites/ping_pong.cpp -o "$out/ping_pong"
     g++ "${base_flags[@]}" "$@" verify/suites/send_results.cpp -o "$out/send_results"
     g++ "${base_flags[@]}" "$@" verify/suites/backpressure.cpp -o "$out/backpressure"
+    g++ "${base_flags[@]}" "$@" verify/suites/task_budget.cpp -o "$out/task_budget"
+    g++ "${base_flags[@]}" "$@" verify/suites/lazy_buffers.cpp -o "$out/lazy_buffers"
     g++ "${base_flags[@]}" "$@" verify/suites/fault_injection.cpp \
         -o "$out/fault_injection"
     g++ "${base_flags[@]}" "$@" verify/suites/reactor_spread.cpp -o "$out/reactor_spread"
@@ -134,6 +150,8 @@ run_all() {
                    "ping_pong:$out/ping_pong" \
                    "send_results:$out/send_results" \
                    "backpressure:$out/backpressure" \
+                   "task_budget:$out/task_budget" \
+                   "lazy_buffers:$out/lazy_buffers" \
                    "fault_injection:$out/fault_injection" \
                    "reactor_spread, default reactors:$out/reactor_spread" \
                    "reactor_spread, RS_REACTORS=2:env RS_REACTORS=2 $out/reactor_spread" \
@@ -166,6 +184,13 @@ run_all() {
 }
 
 overall=0
+
+if [ "${PRECHECK_ONLY:-0}" = "1" ] && [ "${SKIP_PRECHECK:-0}" = "1" ]; then
+    echo "PRECHECK_ONLY=1 and SKIP_PRECHECK=1 are mutually exclusive" >&2
+    exit 1
+fi
+
+if [ "${SKIP_PRECHECK:-0}" != "1" ]; then
 
 # ---- cpplint -------------------------------------------------------------
 # Two things here are traps and both cost real time when missed.
@@ -261,8 +286,23 @@ if ! bash verify/evidence/probe_test_hooks_private.sh; then
 fi
 echo
 
-build "plain"
-run_all "plain" || overall=1
+fi  # SKIP_PRECHECK
+
+if [ "${PRECHECK_ONLY:-0}" = "1" ]; then
+    echo "precheck-only: pre-checks $([ "$overall" -eq 0 ] && echo passed || echo FAILED)"
+    exit "$overall"
+fi
+
+if [ "${SKIP_PLAIN:-0}" = "1" ] && [ "${ENABLE_ASAN:-0}" != "1" ] &&
+   [ "${ENABLE_TSAN:-0}" != "1" ]; then
+    echo "SKIP_PLAIN=1 requires ENABLE_ASAN=1 and/or ENABLE_TSAN=1: refusing to run zero test configurations" >&2
+    exit 1
+fi
+
+if [ "${SKIP_PLAIN:-0}" != "1" ]; then
+    build "plain"
+    run_all "plain" || overall=1
+fi
 
 if [ "${ENABLE_ASAN:-0}" = "1" ]; then
     # -fno-sanitize=vptr: the vptr check false-positives on make_shared's

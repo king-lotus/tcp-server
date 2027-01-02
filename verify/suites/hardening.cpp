@@ -180,14 +180,42 @@ int main() {
             (void)a.connect(f.port());
             (void)b.connect(f.port());
             (void)c.connect(f.port());
+            // Buffers are lazy: idle connections reserve no bytes, so all
+            // three are admitted before any traffic.
             harness::expect(wait_for(3000, [&] {
-                                return f.server().conn_count() == 2;
-                            }), "two connections fit the budget");
+                                return f.server().conn_count() == 3;
+                            }), "three idle connections admitted");
+            harness::expect(f.stats().accepted.load() == 3,
+                            "accepted counts the three idle connections");
+            harness::expect(f.stats().buffer_bytes.load() == 0,
+                            "idle connections reserve no buffer bytes");
+            // Attach both buffers on a and b via echo traffic; they consume
+            // the whole 2 * per_conn budget.
+            harness::frame fa, fb;
+            (void)a.send(frame_type::DATA, "a", 1);
+            (void)b.send(frame_type::DATA, "b", 1);
+            harness::expect(static_cast<bool>(a.expect_frame(&fa, 2000)) &&
+                            fa.payload.size() == 1 && fa.payload[0] == 'a',
+                            "a echoed");
+            harness::expect(static_cast<bool>(b.expect_frame(&fb, 2000)) &&
+                            fb.payload.size() == 1 && fb.payload[0] == 'b',
+                            "b echoed");
+            harness::expect(wait_for(2000, [&] {
+                return f.stats().buffer_bytes.load() == 2 * per_conn;
+                            }), "two attached connections fill the budget");
+            // c's first read cannot reserve rbuf: the connection is closed
+            // and the budget refusal is counted.
+            const int closed_before_c = closed.load();
+            (void)c.send(frame_type::DATA, "c", 1);
             harness::expect(wait_for(3000, [&] {
                                 return f.stats().buffer_budget_rejections.load() >= 1;
-                            }), "the third was refused by the byte ceiling");
-            harness::expect(f.stats().rejected.load() >= 1,
-                            "and counted as rejected");
+                            }), "the third attach was refused by the byte ceiling");
+            harness::expect(wait_for(3000, [&] {
+                                return f.server().conn_count() == 2;
+                            }), "the refused connection was closed");
+            harness::expect(wait_for(2000, [&] {
+                                return closed.load() > closed_before_c;
+                            }), "the refused connection ran its close callback");
             c.close();
 
             const int before = closed.load();
@@ -195,12 +223,23 @@ int main() {
             harness::expect(wait_for(2000, [&] {
                                 return closed.load() > before;
                             }), "closing a connection released its reservation");
+            harness::expect(wait_for(2000, [&] {
+                                return f.stats().buffer_bytes.load() == per_conn;
+                            }), "buffer bytes fell to one attached connection");
             harness::peer d;
             harness::expect(static_cast<bool>(d.connect(f.port())),
-                            "the freed slot admits a new connection");
+                            "the freed budget admits a new connection");
+            harness::frame fd;
+            (void)d.send(frame_type::DATA, "d", 1);
+            harness::expect(static_cast<bool>(d.expect_frame(&fd, 2000)) &&
+                            fd.payload.size() == 1 && fd.payload[0] == 'd',
+                            "the new connection attaches buffers and answers");
             harness::expect(wait_for(2000, [&] {
-                                return f.server().conn_count() == 2;
-                            }), "the new connection is live");
+                                return f.stats().buffer_bytes.load() == 2 * per_conn;
+                            }), "the new connection refills the budget");
+            f.stop();
+            harness::expect(f.stats().buffer_bytes.load() == 0,
+                            "stop releases all reserved buffer bytes");
         }
     }
 
