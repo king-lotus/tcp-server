@@ -63,10 +63,10 @@
 #include <thread>
 #include <vector>
 
-#include "tcp-server-mt.h"
+#include "tcp-server.h"
 
-using industrial::FrameType;
-using industrial::MultiReactorServer;
+using tcp_server::FrameType;
+using tcp_server::MultiReactorServer;
 
 namespace {
 
@@ -127,8 +127,8 @@ int connectTo(uint16_t port) {
 
 std::vector<uint8_t> encode(size_t len, char fill) {
     std::string p(len, fill);
-    std::vector<uint8_t> f(industrial::FRAME_HEADER_SIZE + p.size());
-    industrial::encodeFrameInto(f.data(), FrameType::DATA, p.data(), p.size());
+    std::vector<uint8_t> f(tcp_server::FRAME_HEADER_SIZE + p.size());
+    tcp_server::encodeFrameInto(f.data(), FrameType::DATA, p.data(), p.size());
     return f;
 }
 
@@ -152,7 +152,7 @@ Run runScenario(int cap) {
     cfg.tickMs           = 100;
     cfg.idleTimeoutMs    = 60000;
     cfg.closeLingerMs    = 3000;
-    cfg.rbufCapacity     = industrial::FRAME_HEADER_SIZE + industrial::MAX_FRAME_PAYLOAD;
+    cfg.rbufCapacity     = tcp_server::FRAME_HEADER_SIZE + tcp_server::MAX_FRAME_PAYLOAD;
     cfg.wbufCapacity     = 8u * 1024 * 1024;
     cfg.maxPendingBytes  = 8u * 1024 * 1024;
     cfg.writeBudgetBytes = 8u * 1024 * 1024;
@@ -166,7 +166,7 @@ Run runScenario(int cap) {
         if (isPost) handled.fetch_add(1, std::memory_order_relaxed);
         const auto r = server.sendTo(cid, p, len);
         if (isPost) {
-            if (r == industrial::SendResult::Ok)
+            if (r == tcp_server::SendResult::Ok)
                 accepted.fetch_add(1, std::memory_order_relaxed);
             else
                 refused.fetch_add(1, std::memory_order_relaxed);

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Break the `finSent => closing` invariant in a COPY of tcp-server-mt.h.
+"""Break the `finSent => closing` invariant in a COPY of tcp-server.h.
 
 doTick() walks conns_ with a range-for while calling closeConn(). A graceful
 close is only *parked*; one that has already sent its FIN goes straight to

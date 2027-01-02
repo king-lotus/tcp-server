@@ -52,18 +52,18 @@
 #include <vector>
 
 #include "harness.h"
-#include "tcp-server-mt.h"
+#include "tcp-server.h"
 
-using industrial::frame_type;
-using industrial::multi_reactor_server;
+using tcp_server::frame_type;
+using tcp_server::server;
 
 namespace {
 
 // 600ms idle, checked every 50ms: a transfer that keeps sending crosses the
 // deadline twice over the ~1.6s each case runs, so "the deadline did not fire"
 // cannot be explained by the tick simply not having come around yet.
-multi_reactor_server::config idle_config() {
-    multi_reactor_server::config cfg;
+server::config idle_config() {
+    server::config cfg;
     cfg.bind_addr      = "127.0.0.1";
     cfg.port          = 0;   // kernel picks; the fixture reports it
     cfg.num_reactors   = 1;
@@ -101,8 +101,8 @@ void case_half_frame() {
 
     const size_t k_chunk = 2000;
     const size_t k_total = 14000;
-    uint8_t hdr[industrial::FRAME_HEADER_SIZE];
-    industrial::write_frame_header(hdr, frame_type::DATA, k_total);
+    uint8_t hdr[tcp_server::FRAME_HEADER_SIZE];
+    tcp_server::write_frame_header(hdr, frame_type::DATA, k_total);
     if (!peer.send_raw(hdr, sizeof(hdr))) {
         harness::expect(false, "header sent");
         return;
@@ -184,9 +184,9 @@ void case_full_frames() {
     size_t sent = 0;
     for (int i = 0; i < 7; ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(150));
-        std::vector<uint8_t> f(industrial::FRAME_HEADER_SIZE + k_chunk);
-        industrial::encode_frame_into(f.data(), frame_type::DATA, nullptr, k_chunk);
-        std::memset(f.data() + industrial::FRAME_HEADER_SIZE, 'x', k_chunk);
+        std::vector<uint8_t> f(tcp_server::FRAME_HEADER_SIZE + k_chunk);
+        tcp_server::encode_frame_into(f.data(), frame_type::DATA, nullptr, k_chunk);
+        std::memset(f.data() + tcp_server::FRAME_HEADER_SIZE, 'x', k_chunk);
         if (!peer.send_raw(f.data(), f.size())) break;
         sent += f.size();
         if (hung_up(fd)) { fin = true; break; }
@@ -229,9 +229,9 @@ void case_half_frame_then_silent() {
     const int fd = peer.fd();
 
     const size_t k_chunk = 2000;
-    const size_t k_total = industrial::MAX_FRAME_PAYLOAD;
-    uint8_t hdr[industrial::FRAME_HEADER_SIZE];
-    industrial::write_frame_header(hdr, frame_type::DATA, k_total);
+    const size_t k_total = tcp_server::MAX_FRAME_PAYLOAD;
+    uint8_t hdr[tcp_server::FRAME_HEADER_SIZE];
+    tcp_server::write_frame_header(hdr, frame_type::DATA, k_total);
     if (!peer.send_raw(hdr, sizeof(hdr))) {
         harness::expect(false, "header sent");
         return;
@@ -273,8 +273,8 @@ void case_half_frame_then_silent() {
 // completes a frame is not silent, so it needs its own deadline: this case
 // makes that deadline the short one and confirms the close is counted as a
 // frame-assembly timeout, not an idle one.
-multi_reactor_server::config stuck_frame_config() {
-    multi_reactor_server::config cfg = idle_config();
+server::config stuck_frame_config() {
+    server::config cfg = idle_config();
     cfg.idle_timeout_ms = 5000;             // the frame deadline must win
     cfg.frame_assembly_timeout_ms = 300;     // not the 5 x idle default
     return cfg;
@@ -293,8 +293,8 @@ void case_stuck_frame() {
     }
 
     const size_t k_total = 2000;
-    uint8_t hdr[industrial::FRAME_HEADER_SIZE];
-    industrial::write_frame_header(hdr, frame_type::DATA, k_total);
+    uint8_t hdr[tcp_server::FRAME_HEADER_SIZE];
+    tcp_server::write_frame_header(hdr, frame_type::DATA, k_total);
     if (!peer.send_raw(hdr, sizeof hdr)) {
         harness::expect(false, "header sent");
         return;

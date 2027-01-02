@@ -66,11 +66,11 @@
 #include <vector>
 
 #include "harness.h"
-#include "tcp-server-mt.h"
+#include "tcp-server.h"
 
-using industrial::frame_type;
-using industrial::multi_reactor_server;
-using industrial::send_result;
+using tcp_server::frame_type;
+using tcp_server::server;
+using tcp_server::send_result;
 
 namespace {
 
@@ -106,8 +106,8 @@ uint16_t pick_port() {
     return ntohs(sa.sin_port);
 }
 
-multi_reactor_server::config base_config() {
-    multi_reactor_server::config cfg;
+server::config base_config() {
+    server::config cfg;
     cfg.bind_addr      = "127.0.0.1";
     cfg.num_reactors   = 1;
     cfg.tick_ms        = 50;
@@ -119,20 +119,20 @@ multi_reactor_server::config base_config() {
 // ---- 1. the five answers -------------------------------------------------
 void case_five_outcomes() {
     std::printf("send_to(): one of each of the five answers\n");
-    multi_reactor_server::config cfg = base_config();
+    server::config cfg = base_config();
     // A ceiling low enough that "over it" is a property of the frame rather
     // than of timing: any frame larger than 32 bytes is refused on sight, so
     // overloaded does not have to outrun the drain to be observed.
-    cfg.max_pending_bytes = industrial::FRAME_HEADER_SIZE * 4;
-    cfg.wbuf_capacity    = industrial::FRAME_HEADER_SIZE * 64;
-    harness::fixture server(cfg, [](uint64_t, const uint8_t*, size_t) {});
-    if (!server.started()) { harness::expect(false, "start() ok"); return; }
+    cfg.max_pending_bytes = tcp_server::FRAME_HEADER_SIZE * 4;
+    cfg.wbuf_capacity    = tcp_server::FRAME_HEADER_SIZE * 64;
+    harness::fixture srv(cfg, [](uint64_t, const uint8_t*, size_t) {});
+    if (!srv.started()) { harness::expect(false, "start() ok"); return; }
 
     harness::peer peer;
-    if (!peer.connect(server.port())) { harness::expect(false, "client connected"); return; }
+    if (!peer.connect(srv.port())) { harness::expect(false, "client connected"); return; }
     std::this_thread::sleep_for(std::chrono::milliseconds(120));
 
-    const std::vector<uint64_t> ids = server.server().connection_ids();
+    const std::vector<uint64_t> ids = srv.server().conn_ids();
     if (ids.empty()) { harness::expect(false, "connection registered"); return; }
     const uint64_t id = ids[0];
 
@@ -142,14 +142,14 @@ void case_five_outcomes() {
     // this case is the only thing running.
     const uint64_t never_issued = 999999;
 
-    const send_result ok      = server.server().send_to(id, small.data(), small.size());
-    const send_result unknown = server.server().send_to(never_issued, small.data(), small.size());
-    const send_result too_big  = server.server().send_to(id, small.data(),
-                                             industrial::MAX_FRAME_PAYLOAD + 1);
-    const send_result no_data  = server.server().send_to(id, nullptr, 5);
-    const send_result over    = server.server().send_to(id, big.data(), big.size());
+    const send_result ok      = srv.server().send_to(id, small.data(), small.size());
+    const send_result unknown = srv.server().send_to(never_issued, small.data(), small.size());
+    const send_result too_big  = srv.server().send_to(id, small.data(),
+                                             tcp_server::MAX_FRAME_PAYLOAD + 1);
+    const send_result no_data  = srv.server().send_to(id, nullptr, 5);
+    const send_result over    = srv.server().send_to(id, big.data(), big.size());
     const bool offload_off =
-        server.server().offload(id, [] {});
+        srv.server().offload(id, [] {});
     harness::expect(!offload_off,
                     "offload with handler_threads == 0: refused, not queued");
 
@@ -166,28 +166,28 @@ void case_five_outcomes() {
     // The fifth value, on the state R6-3 is about: a close this caller asked
     // for. Baselines are taken after the close is in effect, so the backlog the
     // close itself refuses is not confused with the send under test.
-    server.server().close_connection(id);
+    srv.server().close_connection(id);
     std::this_thread::sleep_for(std::chrono::milliseconds(400));
-    const unsigned long long qd0 = server.stats().queue_drops.load();
-    const unsigned long long bd0 = server.stats().bytes_dropped.load();
-    harness::expect(server.server().connection_count() == 1,
+    const unsigned long long qd0 = srv.stats().queue_drops.load();
+    const unsigned long long bd0 = srv.stats().bytes_dropped.load();
+    harness::expect(srv.server().conn_count() == 1,
                     "the closing connection is still in the table");
-    const send_result closing = server.server().send_to(id, small.data(), small.size());
+    const send_result closing = srv.server().send_to(id, small.data(), small.size());
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
     std::printf("      while closing: %s (queue_drops +%llu, bytes_dropped +%llu)\n",
-                name(closing), server.stats().queue_drops.load() - qd0,
-                server.stats().bytes_dropped.load() - bd0);
+                name(closing), srv.stats().queue_drops.load() - qd0,
+                srv.stats().bytes_dropped.load() - bd0);
     harness::expect(closing == send_result::closed, "a connection whose close is in progress: closed");
-    harness::expect(server.stats().queue_drops.load() - qd0 == 0 &&
-           server.stats().bytes_dropped.load() - bd0 == 0,
+    harness::expect(srv.stats().queue_drops.load() - qd0 == 0 &&
+           srv.stats().bytes_dropped.load() - bd0 == 0,
            "and it bought no drops: the refusal happens before any accounting");
 
     peer.close();
-    server.stop();
+    srv.stop();
 }
 
 // ---- 2. accept_errors ----------------------------------------------------
-// The ceiling is per-process, so the server has to be the one that runs out
+// The ceiling is per-process, so the srv has to be the one that runs out
 // while something else keeps knocking: a forked child with a lowered hard
 // limit, and this process opening peers it will never close.
 int server_under_ceiling(uint16_t port) {
@@ -201,26 +201,26 @@ int server_under_ceiling(uint16_t port) {
         std::fflush(stdout);
         return 2;
     }
-    multi_reactor_server::config cfg;
+    server::config cfg;
     cfg.bind_addr        = "127.0.0.1";
     cfg.port            = port;
     cfg.num_reactors     = 1;
     cfg.max_connections  = 10000;   // the ceiling under test is descriptors, not admission
     cfg.tick_ms          = 50;
     cfg.idle_timeout_ms   = 60000;
-    multi_reactor_server server(cfg);
-    server.set_message_handler([](uint64_t, const uint8_t*, size_t) {});
-    if (!server.start()) {
+    server srv(cfg);
+    srv.set_message_handler([](uint64_t, const uint8_t*, size_t) {});
+    if (!srv.start()) {
         std::printf("      child: start() failed\n");
         std::fflush(stdout);
         return 2;
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(1500));
-    const unsigned long long acc  = server.stats().accepted.load();
-    const unsigned long long errs = server.stats().accept_errors.load();
+    const unsigned long long acc  = srv.stats().accepted.load();
+    const unsigned long long errs = srv.stats().accept_errors.load();
     std::printf("      child: accepted %llu, accept_errors %llu\n", acc, errs);
     std::fflush(stdout);
-    server.stop();
+    srv.stop();
     return errs > 0 ? 0 : 1;
 }
 
@@ -255,20 +255,20 @@ void case_accept_errors() {
 // is helped by retrying the same round, so both stop it.
 void case_accept_retry_policy() {
     std::printf("accept rescue: which failures keep the accept round alive\n");
-    harness::expect(industrial::accept_salvage_retries(EINTR),
+    harness::expect(tcp_server::accept_salvage_retries(EINTR),
                     "EINTR retries");
-    harness::expect(industrial::accept_salvage_retries(ECONNABORTED),
+    harness::expect(tcp_server::accept_salvage_retries(ECONNABORTED),
                     "ECONNABORTED retries");
-    harness::expect(!industrial::accept_salvage_retries(EAGAIN),
+    harness::expect(!tcp_server::accept_salvage_retries(EAGAIN),
                     "EAGAIN stops the round");
-    harness::expect(!industrial::accept_salvage_retries(EMFILE),
+    harness::expect(!tcp_server::accept_salvage_retries(EMFILE),
                     "EMFILE stops the round");
 }
 
 // ---- 3. hup/err ---------------------------------------------------------
 // Asked, not assumed. An abort that the host reports as an ordinary FIN never
 // reaches the branch, so the question "can this host break a socket in a way
-// epoll reports?" is settled with a raw socket pair before the server is
+// epoll reports?" is settled with a raw socket pair before the srv is
 // involved at all.
 bool kernel_reports_broken_socket() {
     const int ln = ::socket(AF_INET, SOCK_STREAM, 0);
@@ -327,19 +327,19 @@ void case_hup_err() {
     }
 
     std::atomic<int> hups{0};
-    harness::fixture server(
+    harness::fixture srv(
         base_config(),
         [](uint64_t, const uint8_t*, size_t) {},
         [&hups](uint64_t, const std::string&, const char* reason) {
             if (reason && std::strcmp(reason, "hup/err") == 0) hups.fetch_add(1);
         });
-    if (!server.started()) { harness::expect(false, "start() ok"); return; }
+    if (!srv.started()) { harness::expect(false, "start() ok"); return; }
 
     harness::peer peer;
-    if (!peer.connect(server.port())) { harness::expect(false, "client connected"); return; }
+    if (!peer.connect(srv.port())) { harness::expect(false, "client connected"); return; }
     const int fd = peer.fd();
     std::this_thread::sleep_for(std::chrono::milliseconds(120));
-    const std::vector<uint64_t> ids = server.server().connection_ids();
+    const std::vector<uint64_t> ids = srv.server().conn_ids();
     if (ids.empty()) { harness::expect(false, "connection registered"); return; }
 
     // A request first, so the connection is one that has carried traffic in
@@ -350,7 +350,7 @@ void case_hup_err() {
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
     const std::string payload(64, 'x');
-    (void)server.server().send_to(ids[0], payload.data(), payload.size());
+    (void)srv.server().send_to(ids[0], payload.data(), payload.size());
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
     struct linger lg{};
     lg.l_onoff  = 1;
@@ -361,7 +361,7 @@ void case_hup_err() {
 
     std::printf("      close reasons matching hup/err: %d\n", hups.load());
     harness::expect(hups.load() >= 1, "a broken socket is closed as hup/err, without a drain attempt");
-    server.stop();
+    srv.stop();
 }
 
 // Offloading a handler must move the slow work off the reactor without
@@ -371,23 +371,23 @@ void case_hup_err() {
 // the first task runs.
 void case_offload() {
     std::printf("handler offload: serial per connection, off the reactor\n");
-    multi_reactor_server::config bad = base_config();
+    server::config bad = base_config();
     bad.handler_threads   = 1;
     bad.handler_queue_limit = 0;
-    multi_reactor_server refused(bad);
+    server refused(bad);
     harness::expect(!refused.start(),
                     "handler_threads without a queue limit: start() refuses");
 
-    multi_reactor_server::config cfg = base_config();
+    server::config cfg = base_config();
     cfg.handler_threads   = 2;
     cfg.handler_queue_limit = 32;
 
-    std::atomic<multi_reactor_server*> srv{nullptr};
+    std::atomic<server*> srv{nullptr};
     std::atomic<int> offloaded{0};
-    harness::fixture server(
+    harness::fixture srv_fix(
         cfg, [&](uint64_t id, const uint8_t* p, size_t n) {
             std::vector<uint8_t> payload(p, p + n);
-            multi_reactor_server* s = srv.load();
+            server* s = srv.load();
             if (!s) return;
             const bool ok = s->offload(id, [s, id, payload] {
                 // The first request is deliberately the slower one.
@@ -399,11 +399,11 @@ void case_offload() {
             });
             if (ok) offloaded.fetch_add(1);
         });
-    if (!server.started()) { harness::expect(false, "start() ok"); return; }
-    srv.store(&server.server());
+    if (!srv_fix.started()) { harness::expect(false, "start() ok"); return; }
+    srv.store(&srv_fix.server());
 
     harness::peer a, b;
-    if (!a.connect(server.port()) || !b.connect(server.port())) {
+    if (!a.connect(srv_fix.port()) || !b.connect(srv_fix.port())) {
         harness::expect(false, "clients connected");
         return;
     }
@@ -440,23 +440,23 @@ void case_offload() {
     harness::expect(std::string(f2.payload.begin(), f2.payload.end()) == second,
                     "second reply is the second request");
     harness::expect(offloaded.load() == 2, "both frames were offloaded");
-    server.server().stop();
+    srv_fix.server().stop();
 }
 
 // The queue limit is shared by every connection. One worker blocked in a task,
 // one more task queued behind it, and the third submission has nowhere to go.
 void case_offload_queue_limit() {
     std::printf("handler offload: the global queue limit\n");
-    multi_reactor_server::config cfg = base_config();
+    server::config cfg = base_config();
     cfg.handler_threads   = 1;
     cfg.handler_queue_limit = 1;
-    multi_reactor_server server(cfg);
-    if (!server.start()) { harness::expect(false, "start() ok"); return; }
+    server srv(cfg);
+    if (!srv.start()) { harness::expect(false, "start() ok"); return; }
 
     std::atomic<bool> started{false};
     std::promise<void> gate;
     const std::shared_future<void> released = gate.get_future().share();
-    const bool first = server.offload(1, [&, released] {
+    const bool first = srv.offload(1, [&, released] {
         started.store(true);
         released.wait();
     });
@@ -465,10 +465,10 @@ void case_offload_queue_limit() {
     }
     harness::expect(started.load(), "the blocking task reached a worker");
 
-    const bool second = server.offload(2, [] {});
-    const bool third  = server.offload(3, [] {});
+    const bool second = srv.offload(2, [] {});
+    const bool third  = srv.offload(3, [] {});
     gate.set_value();
-    server.stop();
+    srv.stop();
 
     harness::expect(first, "the blocking task was accepted");
     harness::expect(second, "one queued task fits the limit");
@@ -479,19 +479,19 @@ void case_offload_queue_limit() {
 // next task still runs. The exception is swallowed, as documented.
 void case_offload_throwing_task() {
     std::printf("handler offload: a throwing task leaves the worker alive\n");
-    multi_reactor_server::config cfg = base_config();
+    server::config cfg = base_config();
     cfg.handler_threads   = 1;
     cfg.handler_queue_limit = 8;
-    multi_reactor_server server(cfg);
-    if (!server.start()) { harness::expect(false, "start() ok"); return; }
+    server srv(cfg);
+    if (!srv.start()) { harness::expect(false, "start() ok"); return; }
 
     std::atomic<bool> ran_after{false};
-    const bool threw = server.offload(1, [] { throw 1; });
-    const bool next  = server.offload(2, [&] { ran_after.store(true); });
+    const bool threw = srv.offload(1, [] { throw 1; });
+    const bool next  = srv.offload(2, [&] { ran_after.store(true); });
     for (int i = 0; i < 500 && !ran_after.load(); ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
-    server.stop();
+    srv.stop();
 
     harness::expect(threw, "the throwing task was accepted");
     harness::expect(next, "the following task was accepted");

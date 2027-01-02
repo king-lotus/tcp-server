@@ -27,6 +27,11 @@ if(TCP_SANITIZE)
     # ASan and TSan cannot share a binary, which is why the shell runner builds
     # one configuration at a time and so does this option.
     add_compile_options(-g -fsanitize=${TCP_SANITIZE} -fno-omit-frame-pointer)
+    if(NOT MSVC AND TCP_SANITIZE MATCHES "address|undefined")
+        # Keep the CMake configuration equivalent to verify/run.sh: UBSan's
+        # vptr check false-positives on make_shared's in-place control blocks.
+        add_compile_options(-fno-sanitize=vptr)
+    endif()
     add_link_options(-fsanitize=${TCP_SANITIZE})
 endif()
 
@@ -39,13 +44,24 @@ if(TCP_BUILD_SUITES)
         ping_pong
         send_results
         backpressure
+        task_budget
+        lazy_buffers
         reactor_spread
         config_budget
         harness_selftest
         watermark
         hardening
         frame_codec
-        latency_histograms)
+        latency_histograms
+        sweep_slices
+        sweep_cursor
+        write_through
+        review_stress
+        io_backend
+        io_backend_policy
+        reactor_isolated
+        handler_pool
+        settings_snapshot)
 
     # The seam suite selects a policy type at compile time. It is a separate
     # target because that macro must not leak into the other suites: one
@@ -55,7 +71,7 @@ if(TCP_BUILD_SUITES)
     target_include_directories(syscall_seam PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/verify/support")
     target_compile_definitions(syscall_seam PRIVATE
-        TCP_SERVER_SYSCALL_POLICY=industrial::seam_policy)
+        TCP_SERVER_SYSCALL_POLICY=tcp_server::seam_policy)
 
     foreach(suite IN LISTS TCP_SUITES)
         add_executable(${suite} verify/suites/${suite}.cpp)
@@ -79,8 +95,12 @@ if(TCP_BUILD_SUITES)
     target_link_libraries(tcp_server_fsm_test PRIVATE tcp_server_mt)
     target_include_directories(tcp_server_fsm_test PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/verify/support")
+    # The escaped quotes are deliberate: CMake passes them through to the
+    # compiler, which needs a string literal for `#include NEWH`. The old
+    # single-quoted form was re-quoted by newer CMake versions and expanded to
+    # a value the preprocessor rejected.
     target_compile_definitions(tcp_server_fsm_test PRIVATE
-        NEWH='"tcp-server-mt.h"' OLDH='"tcp-server-mt.prev.h"')
+        NEWH=\"tcp-server.h\" OLDH=\"tcp-server-mt.prev.h\")
 
     # TSan reserves a fixed shadow region and dies on kernels that hand out
     # high vm.mmap_rnd_bits. verify/run.sh wraps those runs in `setarch -R`,
@@ -93,8 +113,8 @@ if(TCP_BUILD_SUITES)
         endif()
     endif()
 
-    # The same seventeen runs run.sh performs: fifteen suites, plus the two
-    # that run a second time at a different reactor count.
+    # The same runs run.sh performs: every suite plus the two that run a
+    # second time at a different reactor count.
     add_test(NAME close_semantics
              COMMAND ${TCP_TEST_PREFIX} $<TARGET_FILE:close_semantics>)
     add_test(NAME close_semantics_1_reactor
@@ -109,6 +129,10 @@ if(TCP_BUILD_SUITES)
              COMMAND ${TCP_TEST_PREFIX} $<TARGET_FILE:send_results>)
     add_test(NAME backpressure
              COMMAND ${TCP_TEST_PREFIX} $<TARGET_FILE:backpressure>)
+    add_test(NAME task_budget
+             COMMAND ${TCP_TEST_PREFIX} $<TARGET_FILE:task_budget>)
+    add_test(NAME lazy_buffers
+             COMMAND ${TCP_TEST_PREFIX} $<TARGET_FILE:lazy_buffers>)
     add_test(NAME fault_injection
              COMMAND ${TCP_TEST_PREFIX} $<TARGET_FILE:fault_injection>)
     add_test(NAME reactor_spread
@@ -129,6 +153,24 @@ if(TCP_BUILD_SUITES)
              COMMAND ${TCP_TEST_PREFIX} $<TARGET_FILE:syscall_seam>)
     add_test(NAME latency_histograms
              COMMAND ${TCP_TEST_PREFIX} $<TARGET_FILE:latency_histograms>)
+    add_test(NAME sweep_slices
+             COMMAND ${TCP_TEST_PREFIX} $<TARGET_FILE:sweep_slices>)
+    add_test(NAME sweep_cursor
+             COMMAND ${TCP_TEST_PREFIX} $<TARGET_FILE:sweep_cursor>)
+    add_test(NAME write_through
+             COMMAND ${TCP_TEST_PREFIX} $<TARGET_FILE:write_through>)
+    add_test(NAME review_stress
+             COMMAND ${TCP_TEST_PREFIX} $<TARGET_FILE:review_stress>)
+    add_test(NAME io_backend
+             COMMAND ${TCP_TEST_PREFIX} $<TARGET_FILE:io_backend>)
+    add_test(NAME io_backend_policy
+             COMMAND ${TCP_TEST_PREFIX} $<TARGET_FILE:io_backend_policy>)
+    add_test(NAME reactor_isolated
+             COMMAND ${TCP_TEST_PREFIX} $<TARGET_FILE:reactor_isolated>)
+    add_test(NAME handler_pool
+             COMMAND ${TCP_TEST_PREFIX} $<TARGET_FILE:handler_pool>)
+    add_test(NAME settings_snapshot
+             COMMAND ${TCP_TEST_PREFIX} $<TARGET_FILE:settings_snapshot>)
     add_test(NAME frame_codec
              COMMAND ${TCP_TEST_PREFIX} $<TARGET_FILE:frame_codec>)
     add_test(NAME tcp_server_fsm_test
@@ -139,15 +181,18 @@ if(TCP_BUILD_SUITES)
     # failed by a slow runner.
     set_tests_properties(close_semantics close_semantics_1_reactor
                          idle_semantics ping_pong send_results backpressure
-                         fault_injection reactor_spread
+                         task_budget lazy_buffers fault_injection reactor_spread
                          reactor_spread_2_reactors config_budget
                          harness_selftest watermark hardening frame_codec
                          tcp_server_fsm_test syscall_seam latency_histograms
+                         sweep_slices sweep_cursor write_through review_stress
+                         io_backend io_backend_policy reactor_isolated
+                         handler_pool settings_snapshot
                          PROPERTIES TIMEOUT 300)
 endif()
 
 if(TCP_BUILD_BENCH)
-    foreach(bench rss rx send floor)
+    foreach(bench rss rx send floor latency busy_sweep cache_walk lifecycle)
         add_executable(bench_${bench} verify/bench/${bench}.cpp)
         target_link_libraries(bench_${bench} PRIVATE tcp_server_mt)
         if(NOT MSVC)

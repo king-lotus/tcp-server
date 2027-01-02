@@ -71,7 +71,7 @@
 #include <thread>
 #include <vector>
 
-#include "tcp-server-mt.h"
+#include "tcp-server.h"
 
 // Plain globals: read from inside the linker wrappers, which must have C
 // linkage and therefore cannot capture anything.
@@ -114,8 +114,8 @@ int __wrap_epoll_ctl(int epfd, int op, int fd, struct epoll_event* ev) {
 }
 }
 
-using industrial::FrameType;
-using industrial::MultiReactorServer;
+using tcp_server::FrameType;
+using tcp_server::MultiReactorServer;
 
 namespace {
 

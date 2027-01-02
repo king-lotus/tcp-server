@@ -1,7 +1,7 @@
 // verify/suites/fault_injection.cpp -- what a worker dying is supposed to look like.
 //
-// The fault switches these cases flip are private members of the server,
-// reachable through industrial::test_access (see harness.h). A switch nobody
+// The fault switches these cases flip are private members of the srv,
+// reachable through tcp_server::test_access (see harness.h). A switch nobody
 // flips is no more a test than a commented-out assert.
 //
 // The exception switches (A and B) raise the same question: what recovery
@@ -11,11 +11,11 @@
 //   A. fail_worker_for_test -- exactly one reactor throws out of loop(), and it
 //      must be quarantined rather than fatal: reactor_failures moves once,
 //      is_running() stays true, the survivor answers, reactor_stats() reports
-//      the dead slot, a second failure kills the last reactor, and the server
+//      the dead slot, a second failure kills the last reactor, and the srv
 //      still stops and restarts cleanly.
 //   B. fail_accept_for_test -- the accept loop's exception is still fatal,
 //      plus: the listening socket it owned must go away, or the port is held
-//      by a server that is not listening.
+//      by a srv that is not listening.
 //   C. Injecting across repeated restarts -- anything that claims a failed worker
 //      is recoverable has to survive being restarted after one died, because that
 //      is the only shape "recoverable" can take that anyone would rely on.
@@ -23,7 +23,7 @@
 //      close when linger > 0, so a non-positive value turns every peer that never
 //      answers our FIN into a permanent fd + admission leak. Same for backlog <= 0:
 //      listen() takes the value as given, and a zero-length accept queue looks
-//      exactly like a server that randomly refuses connections under load.
+//      exactly like a srv that randomly refuses connections under load.
 //   E. a message handler that throws is the application's bug, not a reactor
 //      failure. The throw happens inside parse_frames(), which is noexcept, so
 //      an uncaught one is std::terminate() -- every connection, not just the
@@ -44,12 +44,12 @@
 //   I. fail_reactor_start_after_for_test -- a reactor refusing after earlier
 //      ones started must leave no partial set (epoll/eventfd/thread) behind,
 //      and the retry must succeed.
-//   J. reactor_stall_timeout_ms -- per-reactor stats sum to the lifetime
+//   J. stall_timeout_ms -- per-reactor stats sum to the lifetime
 //      aggregate, survive a restart, zero their connection counts on teardown,
-//      and expose a blocked reactor without stopping the server.
+//      and expose a blocked reactor without stopping the srv.
 //   K. fail_worker_reactor_for_test -- quarantining the reactor that owns a
 //      connection resets that peer with the close reason "reactor failure"
-//      while the surviving reactor keeps the server running.
+//      while the surviving reactor keeps the srv running.
 //
 // Build (Linux only), one line, so nothing here can be copied wrong:
 //   g++ -std=c++17 -Wall -Wextra -pthread verify/suites/fault_injection.cpp -o fault_injection
@@ -57,7 +57,7 @@
 // No -D any more. The switches used to live behind INDUSTRIAL_TCP_TESTING,
 // which made the class definition depend on a build flag -- an ODR hazard, and
 // the reason they became unconditional members. They are now private members
-// reachable only through industrial::test_access (verify/support/harness.h), so there
+// reachable only through tcp_server::test_access (verify/support/harness.h), so there
 // is nothing left for the macro to unlock and the file builds like every other
 // suite.
 //
@@ -82,9 +82,9 @@
 #include <vector>
 
 #include "harness.h"
-#include "tcp-server-mt.h"
+#include "tcp-server.h"
 
-using industrial::multi_reactor_server;
+using tcp_server::server;
 
 namespace {
 
@@ -158,7 +158,7 @@ int count_open_fds() {
 int main() {
     setvbuf(stdout, nullptr, _IONBF, 0);
 
-    multi_reactor_server::config base;
+    server::config base;
     base.bind_addr = "127.0.0.1";
     base.num_reactors = 2;
 
@@ -169,19 +169,19 @@ int main() {
     // an assertion about the design rather than about the scheduler.
     {
         std::printf("A. one reactor leaves its loop; the survivor serves\n");
-        multi_reactor_server::config cfg = base;
+        server::config cfg = base;
         cfg.port = free_port();
         cfg.num_reactors = 2;
         cfg.tick_ms = 20;
-        multi_reactor_server server(cfg);
-        harness::expect(server.start(), "start() ok");
-        const uint64_t before = server.stats().reactor_failures.load();
-        harness::expect(server.is_running(), "running before the fault");
+        server srv(cfg);
+        harness::expect(srv.start(), "start() ok");
+        const uint64_t before = srv.stats().reactor_failures.load();
+        harness::expect(srv.is_running(), "running before the fault");
 
         auto dead_slots = [&](size_t* count, size_t* first) {
             *count = 0;
             *first = 0;
-            const auto v = server.reactor_stats();
+            const auto v = srv.reactor_stats();
             for (size_t i = 0; i < v.size(); ++i) {
                 if (!v[i].dead) continue;
                 if (*count == 0) *first = i;
@@ -189,50 +189,50 @@ int main() {
             }
         };
 
-        industrial::test_access::fail_worker_once(server);
+        tcp_server::test_access::fail_worker_once(srv);
         harness::expect(wait_for(3000, [&] {
                             size_t n = 0, first = 0;
                             dead_slots(&n, &first);
                             return n == 1 &&
-                                   server.stats().reactor_failures.load() ==
+                                   srv.stats().reactor_failures.load() ==
                                        before + 1;
                         }),
                         "exactly one reactor was quarantined");
-        harness::expect(server.is_running(),
-                        "the server keeps running while a reactor survives");
+        harness::expect(srv.is_running(),
+                        "the srv keeps running while a reactor survives");
 
         // The survivor is the only reactor pick_reactor() can hand the new
         // connection to, so a PING answered here proves it is serving.
         harness::peer p;
-        harness::expect(static_cast<bool>(p.connect(server.port())),
+        harness::expect(static_cast<bool>(p.connect(srv.port())),
                         "a client connects");
         harness::expect(static_cast<bool>(
-                            p.send(industrial::frame_type::PING, nullptr, 0)),
+                            p.send(tcp_server::frame_type::PING, nullptr, 0)),
                         "PING sent");
         harness::frame reply;
         harness::expect(static_cast<bool>(p.expect_frame(&reply, 2000)),
                         "the surviving reactor answered");
-        harness::expect(reply.type == industrial::frame_type::PONG,
+        harness::expect(reply.type == tcp_server::frame_type::PONG,
                         "the answer is a PONG");
 
         // A second failure leaves no reactor alive, which is fatal.
-        industrial::test_access::fail_worker_once(server);
-        harness::expect(wait_for(3000, [&] { return !server.is_running(); }),
-                        "the last reactor's failure stops the server");
-        harness::expect(server.stats().reactor_failures.load() == before + 2,
+        tcp_server::test_access::fail_worker_once(srv);
+        harness::expect(wait_for(3000, [&] { return !srv.is_running(); }),
+                        "the last reactor's failure stops the srv");
+        harness::expect(srv.stats().reactor_failures.load() == before + 2,
                         "the second failure was counted exactly once");
         {
             size_t n = 0, first = 0;
             dead_slots(&n, &first);
             harness::expect(n == 2, "both reactor slots report dead");
         }
-        harness::expect(within(3000, "stop()", [&] { server.stop(); }),
+        harness::expect(within(3000, "stop()", [&] { srv.stop(); }),
                         "stop() still completes");
 
-        harness::expect(server.start(),
-                        "the server restarts after a quarantine");
-        harness::expect(server.is_running(), "the restarted server runs");
-        harness::expect(within(3000, "stop()", [&] { server.stop(); }),
+        harness::expect(srv.start(),
+                        "the srv restarts after a quarantine");
+        harness::expect(srv.is_running(), "the restarted srv runs");
+        harness::expect(within(3000, "stop()", [&] { srv.stop(); }),
                         "the second stop completes");
         p.close();
     }
@@ -240,45 +240,45 @@ int main() {
     // ---- B: the accept loop throwing ----------------------------------------
     {
         std::printf("B. the accept loop leaves through an exception\n");
-        multi_reactor_server::config cfg = base;
+        server::config cfg = base;
         cfg.port = free_port();
         const uint16_t port = cfg.port;
-        multi_reactor_server server(cfg);
-        harness::expect(server.start(), "start() ok");
+        server srv(cfg);
+        harness::expect(srv.start(), "start() ok");
         harness::expect(port_is_listening(port), "listening before the fault");
         const uint64_t before_reactor =
-            server.stats().reactor_failures.load();
+            srv.stats().reactor_failures.load();
         const uint64_t before_accept =
-            server.stats().accept_thread_failures.load();
+            srv.stats().accept_thread_failures.load();
 
-        industrial::test_access::fail_accept_once(server);
-        harness::expect(wait_for(3000, [&] { return !server.is_running(); }),
-               "the server stops reporting itself as running");
+        tcp_server::test_access::fail_accept_once(srv);
+        harness::expect(wait_for(3000, [&] { return !srv.is_running(); }),
+               "the srv stops reporting itself as running");
         harness::expect(
-            server.stats().accept_thread_failures.load() > before_accept,
+            srv.stats().accept_thread_failures.load() > before_accept,
             "accept_thread_failures counted it");
         harness::expect(
-            server.stats().reactor_failures.load() == before_reactor,
+            srv.stats().reactor_failures.load() == before_reactor,
             "reactor_failures stayed put");
         harness::expect(wait_for(3000, [&] { return !port_is_listening(port); }),
                "the listening socket it owned was released");
-        harness::expect(within(3000, "stop()", [&] { server.stop(); }),
+        harness::expect(within(3000, "stop()", [&] { srv.stop(); }),
                "stop() still completes");
     }
 
     // ---- C: fails, restarts, fails again ------------------------------------
     {
         std::printf("C. 12 rounds of start -> fault -> stop -> start\n");
-        multi_reactor_server::config cfg = base;
+        server::config cfg = base;
         cfg.port = free_port();
         // One reactor, so there is no question about which worker picked it up
         // and no round passes by targeting a worker that has already left.
         cfg.num_reactors = 1;
-        multi_reactor_server server(cfg);
+        server srv(cfg);
 
         int usable_again = 0;
         for (int round = 0; round < 12; ++round) {
-            if (!server.start()) {
+            if (!srv.start()) {
                 std::printf("  [FAIL] round %d: start() refused after %d "
                             "recoveries\n", round, usable_again);
                 ++harness::failure_count();
@@ -287,19 +287,19 @@ int main() {
             const bool accept_round = (round % 2) != 0;
             const uint64_t before =
                 accept_round
-                    ? server.stats().accept_thread_failures.load()
-                    : server.stats().reactor_failures.load();
-            if (round % 2 == 0) industrial::test_access::fail_worker_once(server);
-            else                industrial::test_access::fail_accept_once(server);
-            if (!wait_for(3000, [&] { return !server.is_running(); })) {
+                    ? srv.stats().accept_thread_failures.load()
+                    : srv.stats().reactor_failures.load();
+            if (round % 2 == 0) tcp_server::test_access::fail_worker_once(srv);
+            else                tcp_server::test_access::fail_accept_once(srv);
+            if (!wait_for(3000, [&] { return !srv.is_running(); })) {
                 std::printf("  [FAIL] round %d: the fault never took effect\n", round);
                 ++harness::failure_count();
                 break;
             }
             const uint64_t after =
                 accept_round
-                    ? server.stats().accept_thread_failures.load()
-                    : server.stats().reactor_failures.load();
+                    ? srv.stats().accept_thread_failures.load()
+                    : srv.stats().reactor_failures.load();
             if (after <= before) {
                 std::printf("  [FAIL] round %d: %s did not move\n", round,
                             accept_round ? "accept_thread_failures"
@@ -307,30 +307,30 @@ int main() {
                 ++harness::failure_count();
                 break;
             }
-            if (!within(3000, "stop()", [&] { server.stop(); })) break;
+            if (!within(3000, "stop()", [&] { srv.stop(); })) break;
             ++usable_again;
         }
-        harness::expect(usable_again == 12, "every round left a server that could start again");
+        harness::expect(usable_again == 12, "every round left a srv that could start again");
         std::printf("      completed %d of 12 rounds\n", usable_again);
     }
 
     // ---- D: a configuration that cannot be honoured is refused --------------
     {
         std::printf("D. close_linger_ms <= 0 is refused at start()\n");
-        multi_reactor_server::config cfg = base;
+        server::config cfg = base;
         cfg.port = free_port();
 
         cfg.close_linger_ms = 0;
-        multi_reactor_server server0(cfg);
+        server server0(cfg);
         harness::expect(!server0.start(), "close_linger_ms=0 refused");
-        harness::expect(!server0.is_running(), "a refused start leaves the server stopped");
+        harness::expect(!server0.is_running(), "a refused start leaves the srv stopped");
 
         cfg.close_linger_ms = -1;
-        multi_reactor_server server_neg(cfg);
+        server server_neg(cfg);
         harness::expect(!server_neg.start(), "close_linger_ms=-1 refused");
 
         cfg.close_linger_ms = 1;
-        multi_reactor_server server_ok(cfg);
+        server server_ok(cfg);
         harness::expect(server_ok.start(), "close_linger_ms=1 still accepted");
         if (server_ok.is_running())
             harness::expect(within(3000, "stop()", [&] { server_ok.stop(); }),
@@ -341,15 +341,15 @@ int main() {
         // zero-length queue.
         cfg.close_linger_ms = 5000;
         cfg.backlog = 0;
-        multi_reactor_server server_b_0(cfg);
+        server server_b_0(cfg);
         harness::expect(!server_b_0.start(), "backlog=0 refused");
 
         cfg.backlog = -1;
-        multi_reactor_server server_b_neg(cfg);
+        server server_b_neg(cfg);
         harness::expect(!server_b_neg.start(), "backlog=-1 refused");
 
         cfg.backlog = 1;
-        multi_reactor_server server_b_ok(cfg);
+        server server_b_ok(cfg);
         harness::expect(server_b_ok.start(), "backlog=1 still accepted");
         if (server_b_ok.is_running())
             harness::expect(within(3000, "stop()", [&] { server_b_ok.stop(); }),
@@ -359,7 +359,7 @@ int main() {
     // ---- E: a message handler that throws --------------------------------
     {
         std::printf("E. a throwing message handler is the application's to keep\n");
-        multi_reactor_server::config cfg = base;
+        server::config cfg = base;
         cfg.port = free_port();
         cfg.num_reactors = 1;
         std::atomic<int> handled{0};
@@ -391,7 +391,7 @@ int main() {
         harness::peer p;
         harness::expect(static_cast<bool>(p.connect(f.port())), "connect()");
         harness::expect(static_cast<bool>(p.send(
-                            industrial::frame_type::DATA, "one", 3)),
+                            tcp_server::frame_type::DATA, "one", 3)),
                         "first frame sent");
         harness::expect(wait_for(3000, [&] { return threw.load() == 1; }),
                         "the handler ran and threw");
@@ -399,12 +399,12 @@ int main() {
                         "the throwing handler received the complete first "
                         "payload");
         harness::expect(f.server().is_running(),
-                        "the server still reports itself as running");
+                        "the srv still reports itself as running");
         harness::expect(f.stats().reactor_failures.load() == failures_before,
                         "reactor_failures did not move");
 
         harness::expect(static_cast<bool>(p.send(
-                            industrial::frame_type::DATA, "two", 3)),
+                            tcp_server::frame_type::DATA, "two", 3)),
                         "second frame sent on the same connection");
         harness::expect(wait_for(3000, [&] { return handled.load() >= 2; }),
                         "the connection kept dispatching after the throw");
@@ -423,7 +423,7 @@ int main() {
     // only way to reach the path on an otherwise empty queue.
     {
         std::printf("F. a queue-refused close still reaches the connection\n");
-        multi_reactor_server::config cfg = base;
+        server::config cfg = base;
         cfg.port = free_port();
         cfg.num_reactors = 1;
         cfg.tick_ms = 20;
@@ -444,7 +444,7 @@ int main() {
         harness::peer p;
         harness::expect(static_cast<bool>(p.connect(f.port())), "client connected");
         harness::expect(static_cast<bool>(p.send(
-                            industrial::frame_type::DATA, "x", 1)),
+                            tcp_server::frame_type::DATA, "x", 1)),
                         "request sent");
         harness::expect(wait_for(2000, [&] { return id.load() != 0; }),
                         "connection id observed");
@@ -452,7 +452,7 @@ int main() {
 
         const uint64_t dropped_before =
             f.stats().close_requests_dropped.load();
-        industrial::test_access::fail_close_enqueue_once(f.server());
+        tcp_server::test_access::fail_close_enqueue_once(f.server());
         // The queue refused the hand-off, but the request is honoured by the
         // tick sweep, so close_connection() reports acceptance. Everything
         // below this line -- the counted refusal, the FIN, the gone connection
@@ -463,7 +463,7 @@ int main() {
         harness::expect(f.stats().close_requests_dropped.load() >
                             dropped_before,
                         "the refusal is counted");
-        harness::expect(f.server().connection_ids().size() == 1,
+        harness::expect(f.server().conn_ids().size() == 1,
                         "the refused request did not close inline");
 
         harness::expect(static_cast<bool>(
@@ -473,7 +473,7 @@ int main() {
         harness::expect(wait_for(2000, [&] { return closed.load() >= 1; }),
                         "the close reached the callback");
         harness::expect(wait_for(2000, [&] {
-                            return f.server().connection_count() == 0;
+                            return f.server().conn_count() == 0;
                         }),
                         "the connection is gone");
     }
@@ -491,14 +491,14 @@ int main() {
         harness::expect(before > 0, "the process descriptor count is readable");
         if (before > 0) {
             {
-                multi_reactor_server::config cfg = base;
+                server::config cfg = base;
                 cfg.num_reactors = 1;
-                multi_reactor_server server(cfg);
-                industrial::test_access::fail_epoll_add_once(server);
+                server srv(cfg);
+                tcp_server::test_access::fail_epoll_add_once(srv);
                 bool started = true;
                 harness::expect(
                     within(3000, "start() (epoll add fails)",
-                           [&] { started = server.start(); }),
+                           [&] { started = srv.start(); }),
                     "start() returns");
                 harness::expect(!started,
                                 "start() fails when epoll registration fails");
@@ -509,25 +509,25 @@ int main() {
                 bool retried = false;
                 harness::expect(
                     within(3000, "start() (retry)",
-                           [&] { retried = server.start(); }),
+                           [&] { retried = srv.start(); }),
                     "the retry returns");
                 harness::expect(retried, "the retry starts");
-                harness::expect(server.is_running(), "the retried server runs");
+                harness::expect(srv.is_running(), "the retried srv runs");
                 harness::expect(within(3000, "stop()",
-                                       [&] { server.stop(); }),
+                                       [&] { srv.stop(); }),
                                 "stop() completes");
                 const int after_stop = count_open_fds();
                 std::printf("      open fds: before=%d after_fail=%d "
                             "after_stop=%d\n", before, after_fail, after_stop);
                 harness::expect(after_stop == before,
-                                "the retried server released its descriptors");
+                                "the retried srv released its descriptors");
             }
             harness::expect(count_open_fds() == before,
                             "destruction leaked no descriptors");
         }
     }
 
-    // ---- H: a failed handler-pool start rolls a live server back -----------
+    // ---- H: a failed handler-pool start rolls a live srv back -----------
     //
     // By the time start_handler_pool() refuses, the listening socket, every
     // reactor and the accept thread exist. The rollback must join the accept
@@ -541,17 +541,17 @@ int main() {
                         "descriptor count and port are available");
         if (before > 0 && port != 0) {
             {
-                multi_reactor_server::config cfg = base;
+                server::config cfg = base;
                 cfg.port = port;
                 cfg.num_reactors = 1;
                 cfg.handler_threads = 1;
                 cfg.handler_queue_limit = 64;
-                multi_reactor_server server(cfg);
-                industrial::test_access::fail_handler_pool_once(server);
+                server srv(cfg);
+                tcp_server::test_access::fail_handler_pool_once(srv);
                 bool started = true;
                 harness::expect(
                     within(3000, "start() (handler pool refuses)",
-                           [&] { started = server.start(); }),
+                           [&] { started = srv.start(); }),
                     "start() returns");
                 harness::expect(!started,
                                 "start() fails when the handler pool refuses");
@@ -564,18 +564,18 @@ int main() {
                 bool retried = false;
                 harness::expect(
                     within(3000, "start() (retry)",
-                           [&] { retried = server.start(); }),
+                           [&] { retried = srv.start(); }),
                     "the retry returns");
                 harness::expect(retried, "the retry starts");
-                harness::expect(server.is_running(), "the retried server runs");
+                harness::expect(srv.is_running(), "the retried srv runs");
                 harness::expect(within(3000, "stop()",
-                                       [&] { server.stop(); }),
+                                       [&] { srv.stop(); }),
                                 "stop() completes");
                 const int after_stop = count_open_fds();
                 std::printf("      open fds: before=%d after_fail=%d "
                             "after_stop=%d\n", before, after_fail, after_stop);
                 harness::expect(after_stop == before,
-                                "the retried server released its descriptors");
+                                "the retried srv released its descriptors");
             }
             harness::expect(count_open_fds() == before,
                             "destruction leaked no descriptors");
@@ -595,15 +595,15 @@ int main() {
                         "descriptor count and port are available");
         if (before > 0 && port != 0) {
             {
-                multi_reactor_server::config cfg = base;
+                server::config cfg = base;
                 cfg.port = port;
                 cfg.num_reactors = 2;
-                multi_reactor_server server(cfg);
-                industrial::test_access::fail_reactor_start_after(server, 1);
+                server srv(cfg);
+                tcp_server::test_access::fail_reactor_start_after(srv, 1);
                 bool started = true;
                 harness::expect(
                     within(3000, "start() (second reactor refuses)",
-                           [&] { started = server.start(); }),
+                           [&] { started = srv.start(); }),
                     "start() returns");
                 harness::expect(!started,
                                 "start() fails when the second reactor refuses");
@@ -616,18 +616,18 @@ int main() {
                 bool retried = false;
                 harness::expect(
                     within(3000, "start() (retry)",
-                           [&] { retried = server.start(); }),
+                           [&] { retried = srv.start(); }),
                     "the retry returns");
                 harness::expect(retried, "the retry starts");
-                harness::expect(server.is_running(), "the retried server runs");
+                harness::expect(srv.is_running(), "the retried srv runs");
                 harness::expect(within(3000, "stop()",
-                                       [&] { server.stop(); }),
+                                       [&] { srv.stop(); }),
                                 "stop() completes");
                 const int after_stop = count_open_fds();
                 std::printf("      open fds: before=%d after_fail=%d "
                             "after_stop=%d\n", before, after_fail, after_stop);
                 harness::expect(after_stop == before,
-                                "the retried server released its descriptors");
+                                "the retried srv released its descriptors");
             }
             harness::expect(count_open_fds() == before,
                             "destruction leaked no descriptors");
@@ -647,11 +647,11 @@ int main() {
         std::printf("J. per-reactor stats and the stall watchdog\n");
 
         {
-            multi_reactor_server::config bad = base;
+            server::config bad = base;
             bad.port = free_port();
             bad.tick_ms = 500;
-            bad.reactor_stall_timeout_ms = 100;
-            multi_reactor_server s(bad);
+            bad.stall_timeout_ms = 100;
+            server s(bad);
             harness::expect(!s.start(),
                             "a stall timeout below the floor is refused");
             harness::expect(s.reactor_stats().empty(),
@@ -659,24 +659,24 @@ int main() {
 
             bad.port = free_port();
             bad.tick_ms = 20;
-            bad.reactor_stall_timeout_ms = 21;
-            multi_reactor_server hair_trigger(bad);
+            bad.stall_timeout_ms = 21;
+            server hair_trigger(bad);
             harness::expect(!hair_trigger.start(),
                             "tick_ms + 1 does not pass the watchdog floor");
             harness::expect(hair_trigger.reactor_stats().empty(),
                             "the second refusal publishes no slots either");
         }
 
-        multi_reactor_server::config cfg = base;
+        server::config cfg = base;
         cfg.port = free_port();
         cfg.tick_ms = 20;
-        cfg.reactor_stall_timeout_ms = 100;
+        cfg.stall_timeout_ms = 100;
         std::atomic<bool> in_handler{false};
         std::atomic<bool> release{false};
-        multi_reactor_server server(cfg);
+        server srv(cfg);
         // Only "x" blocks. The routing case below needs the other reactor to
         // keep serving while this one is stuck in here.
-        server.set_message_handler([&](uint64_t, const uint8_t* p, size_t n) {
+        srv.set_message_handler([&](uint64_t, const uint8_t* p, size_t n) {
             if (n != 1 || p[0] != 'x') return;
             in_handler.store(true, std::memory_order_release);
             for (int i = 0; i < 3000 &&
@@ -684,24 +684,24 @@ int main() {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
         });
-        harness::expect(server.start(), "start() ok");
-        harness::expect(server.reactor_stats().size() == 2,
+        harness::expect(srv.start(), "start() ok");
+        harness::expect(srv.reactor_stats().size() == 2,
                         "one stats slot per reactor");
 
         harness::peer peer;
-        harness::expect(static_cast<bool>(peer.connect(server.port())),
+        harness::expect(static_cast<bool>(peer.connect(srv.port())),
                         "client connected");
         harness::expect(static_cast<bool>(
-                            peer.send(industrial::frame_type::DATA, "x", 1)),
+                            peer.send(tcp_server::frame_type::DATA, "x", 1)),
                         "frame sent");
         harness::expect(wait_for(2000, [&] {
                             return in_handler.load(std::memory_order_acquire);
                         }), "the handler is blocking a reactor");
         harness::expect(wait_for(2500, [&] {
-                            return server.stats().reactor_stalls.load() >= 1;
+                            return srv.stats().reactor_stalls.load() >= 1;
                         }), "a stalled reactor was counted");
-        harness::expect(server.is_running(),
-                        "a stalled reactor does not stop the server");
+        harness::expect(srv.is_running(),
+                        "a stalled reactor does not stop the srv");
 
         // Routing. Six connections opened while one reactor is blocked must all
         // land on the other one. Without the skip the round-robin hands every
@@ -712,15 +712,15 @@ int main() {
             std::vector<std::unique_ptr<harness::peer>> routed;
             for (int i = 0; i < 6; ++i) {
                 auto p = std::make_unique<harness::peer>();
-                if (!p->connect(server.port())) break;
-                (void)p->send(industrial::frame_type::DATA, "y", 1);
+                if (!p->connect(srv.port())) break;
+                (void)p->send(tcp_server::frame_type::DATA, "y", 1);
                 routed.push_back(std::move(p));
             }
             harness::expect(routed.size() == 6, "six connections opened");
             size_t stalled_conns = 0, live_conns = 0;
             bool   saw_stalled = false;
             harness::expect(wait_for(2000, [&] {
-                const auto v = server.reactor_stats();
+                const auto v = srv.reactor_stats();
                 stalled_conns = live_conns = 0;
                 saw_stalled = false;
                 for (const auto& r : v) {
@@ -734,7 +734,7 @@ int main() {
                 }
                 return saw_stalled && stalled_conns == 1 && live_conns == 6;
             }), "new connections are routed to the live reactor");
-            harness::expect(server.stats().reactor_stall_skips.load() >= 1,
+            harness::expect(srv.stats().reactor_stall_skips.load() >= 1,
                             "the reroutes are counted");
         }
 
@@ -745,16 +745,16 @@ int main() {
         // episode -- a re-admit-and-drop cycle would show up as reactor_stalls
         // climbing past 1.
         harness::expect(wait_for(3000, [&] {
-                            for (const auto& r : server.reactor_stats())
+                            for (const auto& r : srv.reactor_stats())
                                 if (!r.retired && r.stalled) return false;
                             return true;
                         }), "the stalled reactor is re-admitted after recovery");
-        harness::expect(server.stats().reactor_stalls.load() == 1,
+        harness::expect(srv.stats().reactor_stalls.load() == 1,
                         "one episode, counted once");
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
 
         {
-            const auto v = server.reactor_stats();
+            const auto v = srv.reactor_stats();
             uint64_t recv = 0, sent = 0, brecv = 0, bsent = 0;
             size_t   conns = 0;
             bool     progress = false, dead = false;
@@ -767,7 +767,7 @@ int main() {
                 if (r.last_progress_ms != 0) progress = true;
                 dead = dead || r.dead;
             }
-            const auto& st = server.stats();
+            const auto& st = srv.stats();
             harness::expect(recv == st.frames_recv.load(),
                             "per-reactor frames_recv sums to the aggregate");
             harness::expect(sent == st.frames_sent.load(),
@@ -776,39 +776,39 @@ int main() {
                             "per-reactor bytes_recv sums to the aggregate");
             harness::expect(bsent == st.bytes_sent.load(),
                             "per-reactor bytes_sent sums to the aggregate");
-            harness::expect(conns == server.connection_count(),
+            harness::expect(conns == srv.conn_count(),
                             "per-reactor connections sum to the count");
             harness::expect(progress,
                             "reactors publish a progress timestamp");
             harness::expect(!dead, "a healthy reactor is not marked dead");
         }
 
-        harness::expect(within(3000, "stop()", [&] { server.stop(); }),
+        harness::expect(within(3000, "stop()", [&] { srv.stop(); }),
                         "stop() completes");
         {
-            const auto v = server.reactor_stats();
+            const auto v = srv.reactor_stats();
             uint64_t recv = 0;
             size_t   conns = 0;
             for (const auto& r : v) {
                 recv += r.frames_recv;
                 conns += r.connections;
             }
-            harness::expect(conns == 0 && server.connection_count() == 0,
+            harness::expect(conns == 0 && srv.conn_count() == 0,
                             "connections are zero after stop");
-            harness::expect(recv == server.stats().frames_recv.load(),
+            harness::expect(recv == srv.stats().frames_recv.load(),
                             "traffic counters remain cumulative across stop");
         }
 
-        harness::expect(server.start(), "the restart starts");
+        harness::expect(srv.start(), "the restart starts");
         {
-            const auto v = server.reactor_stats();
+            const auto v = srv.reactor_stats();
             uint64_t recv = 0;
             for (const auto& r : v) recv += r.frames_recv;
             harness::expect(v.size() == 2, "the restart republishes both slots");
-            harness::expect(recv == server.stats().frames_recv.load(),
+            harness::expect(recv == srv.stats().frames_recv.load(),
                             "traffic counters stay cumulative across restart");
         }
-        harness::expect(within(3000, "stop()", [&] { server.stop(); }),
+        harness::expect(within(3000, "stop()", [&] { srv.stop(); }),
                         "the second stop completes");
         peer.close();
 
@@ -817,14 +817,14 @@ int main() {
         // stall flag and must not count a reactor that died before the flag
         // was published.
         {
-            multi_reactor_server::config cfg_race = base;
+            server::config cfg_race = base;
             cfg_race.port = free_port();
             cfg_race.tick_ms = 20;
-            cfg_race.reactor_stall_timeout_ms = 100;
+            cfg_race.stall_timeout_ms = 100;
             cfg_race.num_reactors = 2;
             std::atomic<bool> race_handler{false};
             std::atomic<bool> race_release{false};
-            multi_reactor_server race(cfg_race);
+            server race(cfg_race);
             race.set_message_handler(
                 [&](uint64_t, const uint8_t*, size_t) {
                     race_handler.store(true, std::memory_order_release);
@@ -836,7 +836,7 @@ int main() {
                     }
                 });
             harness::expect(race.start(),
-                            "the watchdog-race server starts");
+                            "the watchdog-race srv starts");
 
             harness::peer rp;
             harness::expect(static_cast<bool>(rp.connect(race.port())),
@@ -854,22 +854,22 @@ int main() {
             }), "the race connection has an owner");
 
             if (owner >= 0) {
-                industrial::test_access::pause_stall_check(race, owner);
+                tcp_server::test_access::pause_stall_check(race, owner);
                 harness::expect(static_cast<bool>(rp.send(
-                                    industrial::frame_type::DATA, "x", 1)),
+                                    tcp_server::frame_type::DATA, "x", 1)),
                                 "the blocking frame is sent");
                 harness::expect(wait_for(2000, [&] {
                                     return race_handler.load(
                                         std::memory_order_acquire);
                                 }), "the handler is blocking the owner");
                 harness::expect(wait_for(3000, [&] {
-                                    return industrial::test_access::
+                                    return tcp_server::test_access::
                                         stall_check_entered(race);
                                 }), "the watchdog is parked before publishing");
 
                 const uint64_t stalls_before =
                     race.stats().reactor_stalls.load();
-                industrial::test_access::fail_reactor_now(race, owner);
+                tcp_server::test_access::fail_reactor_now(race, owner);
                 harness::expect(wait_for(2000, [&] {
                     const auto v = race.reactor_stats();
                     return static_cast<size_t>(owner) < v.size() &&
@@ -877,10 +877,10 @@ int main() {
                 }), "the interleaved quarantine wins over the stall");
 
                 const uint64_t finished =
-                    industrial::test_access::stall_check_finished(race);
-                industrial::test_access::pause_stall_check(race, -1);
+                    tcp_server::test_access::stall_check_finished(race);
+                tcp_server::test_access::pause_stall_check(race, -1);
                 harness::expect(wait_for(2000, [&] {
-                    return industrial::test_access::stall_check_finished(race) >
+                    return tcp_server::test_access::stall_check_finished(race) >
                            finished;
                 }), "the parked watchdog call returns");
                 {
@@ -898,7 +898,7 @@ int main() {
             race_release.store(true, std::memory_order_release);
             rp.close();
             harness::expect(within(3000, "stop()", [&] { race.stop(); }),
-                            "the watchdog-race server stops");
+                            "the watchdog-race srv stops");
         }
 
         // A later run that resolves fewer reactors must not hide the traffic
@@ -906,12 +906,12 @@ int main() {
         // cumulative, and the per-reactor sums must keep matching
         // server_stats().
         {
-            multi_reactor_server::config cfg_small = base;
+            server::config cfg_small = base;
             cfg_small.port = free_port();
             cfg_small.tick_ms = 20;
-            cfg_small.reactor_stall_timeout_ms = 100;
+            cfg_small.stall_timeout_ms = 100;
             cfg_small.num_reactors = 4;
-            multi_reactor_server shrinking(cfg_small);
+            server shrinking(cfg_small);
             shrinking.set_message_handler(
                 [](uint64_t, const uint8_t*, size_t) {});
             harness::expect(shrinking.start(), "the four-reactor run starts");
@@ -930,7 +930,7 @@ int main() {
                         peers.back().connect(shrinking.port())),
                     "a client connected");
                 harness::expect(static_cast<bool>(peers.back().send(
-                                    industrial::frame_type::DATA, "x", 1)),
+                                    tcp_server::frame_type::DATA, "x", 1)),
                                 "frame sent");
             }
             harness::expect(wait_for(2000, [&] {
@@ -943,7 +943,7 @@ int main() {
                                    [&] { shrinking.stop(); }),
                             "the four-reactor run stops");
 
-            industrial::test_access::force_reactor_count(shrinking, 2);
+            tcp_server::test_access::force_reactor_count(shrinking, 2);
             harness::expect(shrinking.start(), "the shrunken run starts");
             {
                 const auto v = shrinking.reactor_stats();
@@ -982,7 +982,7 @@ int main() {
                                 "the shrunken sums still match bytes_recv");
                 harness::expect(bsent == st.bytes_sent.load(),
                                 "the shrunken sums still match bytes_sent");
-                harness::expect(conns == shrinking.connection_count(),
+                harness::expect(conns == shrinking.conn_count(),
                                 "the shrunken sums still match connections");
             }
             harness::expect(within(3000, "stop()",
@@ -992,7 +992,7 @@ int main() {
             // A start that fails after the slots exist must leave them
             // published and retired, not empty: the lifetime counters are
             // still in the aggregate and must remain reconcilable.
-            industrial::test_access::fail_handler_pool_once(shrinking);
+            tcp_server::test_access::fail_handler_pool_once(shrinking);
             bool failed = true;
             harness::expect(
                 within(3000, "start() (handler pool refuses)",
@@ -1015,9 +1015,9 @@ int main() {
                                 "the failed start kept the sums reconcilable");
             }
 
-            industrial::test_access::force_reactor_count(shrinking, -1);
+            tcp_server::test_access::force_reactor_count(shrinking, -1);
             harness::expect(shrinking.start(),
-                            "the server starts again after the refusal");
+                            "the srv starts again after the refusal");
             harness::expect(within(3000, "stop()",
                                    [&] { shrinking.stop(); }),
                             "the final stop completes");
@@ -1030,10 +1030,10 @@ int main() {
     // reactor_stats()[i].connections; the indexed failpoint then targets that
     // reactor. The peer must see a reset (the reactor is gone, so a graceful
     // FIN exchange cannot be completed) and the close callback must name
-    // "reactor failure". The other reactor keeps the server running.
+    // "reactor failure". The other reactor keeps the srv running.
     {
         std::printf("K. a quarantined reactor resets its connections\n");
-        multi_reactor_server::config cfg = base;
+        server::config cfg = base;
         cfg.port = free_port();
         cfg.num_reactors = 2;
         cfg.tick_ms = 20;
@@ -1041,15 +1041,15 @@ int main() {
         cfg.close_linger_ms = 1000;
         // The reactor has to be *stalled* before it is quarantined, or the
         // assertion that quarantine drops the flag tests nothing.
-        cfg.reactor_stall_timeout_ms = 100;
+        cfg.stall_timeout_ms = 100;
 
         std::atomic<uint64_t> id{0};
         std::atomic<int> closed{0};
         std::atomic<int> reason_ok{0};
         std::atomic<bool> in_handler{false};
         std::atomic<bool> release{false};
-        multi_reactor_server server(cfg);
-        server.set_message_handler(
+        server srv(cfg);
+        srv.set_message_handler(
             [&](uint64_t cid, const uint8_t* p, size_t n) {
                 id.store(cid, std::memory_order_release);
                 if (n == 1 && p[0] == 'x') {
@@ -1059,7 +1059,7 @@ int main() {
                             std::chrono::milliseconds(1));
                 }
             });
-        server.set_close_handler(
+        srv.set_close_handler(
             [&](uint64_t, const std::string&, const char* reason) {
                 if (reason != nullptr &&
                     std::strcmp(reason, "reactor failure") == 0) {
@@ -1067,13 +1067,13 @@ int main() {
                 }
                 closed.fetch_add(1, std::memory_order_relaxed);
             });
-        harness::expect(server.start(), "start() ok");
+        harness::expect(srv.start(), "start() ok");
 
         harness::peer p;
-        harness::expect(static_cast<bool>(p.connect(server.port())),
+        harness::expect(static_cast<bool>(p.connect(srv.port())),
                         "client connected");
         harness::expect(static_cast<bool>(
-                            p.send(industrial::frame_type::DATA, "x", 1)),
+                            p.send(tcp_server::frame_type::DATA, "x", 1)),
                         "frame sent");
         harness::expect(wait_for(2000, [&] { return id.load() != 0; }),
                         "the connection is admitted");
@@ -1084,7 +1084,7 @@ int main() {
         // reactor_stats() is the only public way to learn which slot owns it.
         int owner = -1;
         harness::expect(wait_for(2000, [&] {
-                            const auto v = server.reactor_stats();
+                            const auto v = srv.reactor_stats();
                             for (size_t i = 0; i < v.size(); ++i) {
                                 if (v[i].connections == 1) {
                                     owner = static_cast<int>(i);
@@ -1097,19 +1097,19 @@ int main() {
 
         if (owner >= 0) {
             harness::expect(wait_for(2500, [&] {
-                                const auto v = server.reactor_stats();
+                                const auto v = srv.reactor_stats();
                                 return static_cast<size_t>(owner) < v.size() &&
                                        v[owner].stalled;
                             }), "the watchdog marks the doomed reactor stalled");
             const uint64_t failures_before =
-                server.stats().reactor_failures.load();
+                srv.stats().reactor_failures.load();
             // Arm the failure while the reactor is still inside the handler,
             // then let it return: its next loop iteration throws, so the slot
             // goes from stalled to dead with both flags set for an instant.
-            industrial::test_access::fail_worker_reactor_once(server, owner);
+            tcp_server::test_access::fail_worker_reactor_once(srv, owner);
             release.store(true, std::memory_order_release);
             harness::expect(wait_for(3000, [&] {
-                                return server.stats().reactor_failures.load() >
+                                return srv.stats().reactor_failures.load() >
                                        failures_before;
                             }),
                             "the targeted reactor failed");
@@ -1121,10 +1121,10 @@ int main() {
                                        closed.load() == 1;
                             }),
                             "the close callback reported \"reactor failure\"");
-            harness::expect(server.is_running(),
-                            "the surviving reactor keeps the server running");
+            harness::expect(srv.is_running(),
+                            "the surviving reactor keeps the srv running");
             {
-                const auto v = server.reactor_stats();
+                const auto v = srv.reactor_stats();
                 harness::expect(v.size() == 2 &&
                                     static_cast<size_t>(owner) < v.size() &&
                                     v[owner].dead,
@@ -1137,7 +1137,7 @@ int main() {
         // If the owner was never identified the handler must still be let go,
         // or stop() joins a reactor parked in it and the suite hangs.
         release.store(true, std::memory_order_release);
-        harness::expect(within(3000, "stop()", [&] { server.stop(); }),
+        harness::expect(within(3000, "stop()", [&] { srv.stop(); }),
                         "stop() completes");
         p.close();
     }

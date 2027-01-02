@@ -17,7 +17,7 @@
 //   C. A protocol violation (bad magic) is still an explicit abort -> RST, so the
 //      peer cannot mistake a truncated stream for a complete one.
 //   D. Every connection ends up accounted for: accepted == closed when idle, and
-//      the reservation for dropped output does not leak into connection_count.
+//      the reservation for dropped output does not leak into conn_count.
 //   E. A peer that half-closes (request, then shutdown(SHUT_WR)) is still owed
 //      the answer: every reply the handler queued must reach it, ahead of the
 //      FIN. And while that answer drains, the reactor must not busy-poll --
@@ -61,15 +61,15 @@
 #include <vector>
 
 #include "harness.h"
-#include "tcp-server-mt.h"
+#include "tcp-server.h"
 
-using industrial::close_action;
-using industrial::conn_machine;
-using industrial::drain_outcome;
-using industrial::frame_type;
-using industrial::multi_reactor_server;
-using industrial::ring_buffer;
-using industrial::send_result;
+using tcp_server::close_action;
+using tcp_server::conn_machine;
+using tcp_server::drain_outcome;
+using tcp_server::frame_type;
+using tcp_server::server;
+using tcp_server::ring_buffer;
+using tcp_server::send_result;
 
 namespace {
 
@@ -85,8 +85,8 @@ void expect(bool ok, const char* what) {
 
 // ---- client side -----------------------------------------------------------
 
-// Is anything listening on this port at all? Used to tell "server failed to
-// bind" apart from "server bound but the accept loop never ran".
+// Is anything listening on this port at all? Used to tell "srv failed to
+// bind" apart from "srv bound but the accept loop never ran".
 bool port_is_listening(uint16_t port) {
     int fd = ::socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return false;
@@ -103,7 +103,7 @@ bool port_is_listening(uint16_t port) {
 // arrived" and "RST" all leave recv() in a state that reads like success to a
 // caller who only asks "was it a reset?", and only the third is what case C is
 // actually about. Collapsing them is how a missing RST hides behind a clean FIN
-// and looks like a server that merely forgot to abort.
+// and looks like a srv that merely forgot to abort.
 enum class read_end { invalid, fin, timeout, reset };
 
 const char* read_end_name(read_end e) {
@@ -144,7 +144,7 @@ std::vector<uint8_t> read_to_end(int fd, read_end& end, int timeout_ms) {
 // Does this kernel turn SO_LINGER{on,0} into an RST the peer can observe?
 //
 // Case C depends on it, and it is a property of the machine rather than of the
-// server: the same object code produces a reset on one kernel and an orderly FIN
+// srv: the same object code produces a reset on one kernel and an orderly FIN
 // on another. Asking first keeps the suite comparable across machines instead of
 // turning a platform limitation into a standing "known failure" that eventually
 // stops being read.
@@ -212,13 +212,13 @@ bool wait_for(int ms, const std::function<bool()>& pred) {
 // task, epoll_ctl_errors/rejected inside registers say whether the reactor took it
 // and then dropped it, and reactor_failures says whether the worker is still
 // alive at all. any one of those three looks identical from the client side.
-void dump_stats(multi_reactor_server& server, const char* phase) {
-    auto& st = server.stats();
+void dump_stats(server& srv, const char* phase) {
+    auto& st = srv.stats();
     std::printf("    [%s] conns=%zu run=%d acc=%llu rej=%llu cls=%llu abt=%llu "
                 "perr=%llu qdrop=%llu ctl=%llu rfail=%llu tasks=%llu depth=%llu "
                 "frecv=%llu fsent=%llu eof=%llu\n",
                 phase,
-                server.connection_count(), (int)server.is_running(),
+                srv.conn_count(), (int)srv.is_running(),
                 (unsigned long long)st.accepted.load(),
                 (unsigned long long)st.rejected.load(),
                 (unsigned long long)st.closed.load(),
@@ -326,16 +326,16 @@ void run_conn_machine_unit_cases() {
                "on_input_defer_failed under peer_closed -> none");
     }
     {
-        expect(industrial::conn_sm::on_drain_result(
+        expect(tcp_server::conn_sm::on_drain_result(
                    drain_outcome::drained) == close_action::drain_complete,
                "on_drain_result(drained) -> drain_complete");
-        expect(industrial::conn_sm::on_drain_result(
+        expect(tcp_server::conn_sm::on_drain_result(
                    drain_outcome::stalled) == close_action::none,
                "on_drain_result(stalled) -> none");
-        expect(industrial::conn_sm::on_drain_result(
+        expect(tcp_server::conn_sm::on_drain_result(
                    drain_outcome::dead) == close_action::close_abort,
                "on_drain_result(dead) -> close_abort");
-        expect(industrial::conn_sm::on_drain_result(
+        expect(tcp_server::conn_sm::on_drain_result(
                    drain_outcome::error) == close_action::close_abort,
                "on_drain_result(error) -> close_abort");
     }
@@ -390,7 +390,7 @@ void run_conn_machine_unit_cases() {
 }  // namespace
 
 int main() {
-    // Unbuffered stdout: the server prints its warnings to stderr, which is
+    // Unbuffered stdout: the srv prints its warnings to stderr, which is
     // unbuffered. Without this the two streams interleave when piped, and an
     // interleaved failure log is worse than none.
     setvbuf(stdout, nullptr, _IONBF, 0);
@@ -401,7 +401,7 @@ int main() {
     std::printf("== kernel turns SO_LINGER{on,0} into an observable RST: %s ==\n",
                 g_zero_linger ? "yes" : "NO - case C cannot assert it");
 
-    // ---- server wiring -----------------------------------------------------
+    // ---- srv wiring -----------------------------------------------------
     std::atomic<int> handled{0};
     // Case A needs close-then-send-safe ordering, i.e. the close *after* the
     // echo. It is driven from the client side below: the handler only echoes.
@@ -412,7 +412,7 @@ int main() {
     // drain is still in progress while the client below is asleep.
     std::atomic<int> big_reply_frames{0};
 
-    multi_reactor_server::config cfg;
+    server::config cfg;
     cfg.port = pick_port();
     cfg.bind_addr = "127.0.0.1";
     cfg.num_reactors = 2;
@@ -430,34 +430,34 @@ int main() {
     cfg.max_pending_bytes = 32 * 1024 * 1024;
     std::printf("== target port: %u, bind_addr=%s, reactors=%d ==\n",
                 (unsigned)cfg.port, cfg.bind_addr.c_str(), cfg.num_reactors);
-    multi_reactor_server server(cfg);
+    server srv(cfg);
 
-    server.set_message_handler([&](uint64_t id, const uint8_t* p, size_t n) {
+    srv.set_message_handler([&](uint64_t id, const uint8_t* p, size_t n) {
         handled.fetch_add(1);
         if (big_reply_frames.load() > 0) {
             const std::vector<uint8_t> chunk(32 * 1024, 0x5A);
             for (int i = 0, total = big_reply_frames.load(); i < total; ++i)
-                server.send_to(id, chunk.data(), chunk.size());
+                srv.send_to(id, chunk.data(), chunk.size());
             reply_queued.store(true);
             return;
         }
-        server.send_to(id, p, n);                     // queue the reply
+        srv.send_to(id, p, n);                     // queue the reply
         reply_queued.store(true);
         if (close_after_reply.exchange(false)) {
             // Exactly the application pattern P1-4 is about: "answer, then hang
             // up". Both calls land on the same reactor queue, reply first.
-            server.close_connection(id);
+            srv.close_connection(id);
         }
     });
 
-    if (!server.start()) {
-        std::printf("server.start() FAILED (port %u) - nothing is listening; "
+    if (!srv.start()) {
+        std::printf("srv.start() FAILED (port %u) - nothing is listening; "
                     "every case below will fail for that reason alone\n",
                     (unsigned)cfg.port);
         return 1;
     }
-    std::printf("== server.start() ok; is_running=%d ==\n", (int)server.is_running());
-    if (!server.is_running()) {
+    std::printf("== srv.start() ok; is_running=%d ==\n", (int)srv.is_running());
+    if (!srv.is_running()) {
         std::printf("WARNING: start() returned true but is_running() is false "
                     "- a component raised the failure flag during bring-up\n");
     }
@@ -470,25 +470,25 @@ int main() {
                     (unsigned)cfg.port);
     }
 
-    dump_stats(server, "started");
+    dump_stats(srv, "started");
 
     const uint16_t port = cfg.port;
 
     // ---- A: reply queued, then close (answer-then-hang-up) -----------------
     {
         std::printf("A. reply + close\n");
-        dump_stats(server, "A.begin");
+        dump_stats(srv, "A.begin");
         harness::peer peer;
         expect(static_cast<bool>(peer.connect(port)), "client connected");
         const int fd = peer.fd();
         reply_queued.store(false);
         close_after_reply.store(true);
-        // This case ends with the ordinary server-initiated graceful close: our
+        // This case ends with the ordinary srv-initiated graceful close: our
         // FIN goes out, and the peer answers with its own. On Linux that leaves
         // the socket with EPOLLHUP set. loop() used to look at HUP before
         // EPOLLIN, so it classified this final step as a broken connection --
         // counted it in `aborted` and dropped whatever the peer had sent.
-        const uint64_t aborted_before = server.stats().aborted.load();
+        const uint64_t aborted_before = srv.stats().aborted.load();
         const std::string payload = "ANSWER-42";
         peer.send(frame_type::DATA, payload.data(), payload.size());
         expect(wait_for(2000, [&] { return reply_queued.load(); }), "handler ran");
@@ -498,26 +498,26 @@ int main() {
         peer.close();
 
         expect(end != read_end::reset, "peer got FIN, not RST");
-        expect(got.size() == industrial::FRAME_HEADER_SIZE + payload.size(),
+        expect(got.size() == tcp_server::FRAME_HEADER_SIZE + payload.size(),
                "peer got exactly one framed reply");
-        if (got.size() >= industrial::FRAME_HEADER_SIZE) {
-            expect(std::memcmp(got.data() + industrial::FRAME_HEADER_SIZE,
+        if (got.size() >= tcp_server::FRAME_HEADER_SIZE) {
+            expect(std::memcmp(got.data() + tcp_server::FRAME_HEADER_SIZE,
                                payload.data(), payload.size()) == 0,
                    "reply payload intact");
         }
-        expect(wait_for(2000, [&] { return server.connection_count() == size_t(0); }),
+        expect(wait_for(2000, [&] { return srv.conn_count() == size_t(0); }),
                "connection torn down after the FIN exchange");
-        expect(server.stats().aborted.load() == aborted_before,
+        expect(srv.stats().aborted.load() == aborted_before,
                "the peer's FIN after our own is an orderly close, not an abort");
-        dump_stats(server, "A.end");
+        dump_stats(srv, "A.end");
     }
 
     // ---- A2: close requested by a handler after two borrowed payloads ------
     {
         std::printf("A2. close_connection inside the message handler\n");
-        multi_reactor_server::config close_cfg = harness::quiet_config(1);
+        server::config close_cfg = harness::quiet_config(1);
         close_cfg.close_linger_ms = 300;
-        std::atomic<multi_reactor_server*> closing_server{nullptr};
+        std::atomic<server*> closing_server{nullptr};
         std::atomic<int> seen{0};
         std::atomic<bool> payloads_ok{true};
         std::atomic<bool> close_accepted{false};
@@ -537,15 +537,15 @@ int main() {
             });
         closing_server.store(&closing.server());
         if (!closing.started()) {
-            expect(false, "close-in-handler server started");
+            expect(false, "close-in-handler srv started");
         } else {
             harness::peer peer;
             expect(static_cast<bool>(peer.connect(closing.port())),
                    "client connected");
-            uint8_t stream[2 * (industrial::FRAME_HEADER_SIZE + 3)];
-            industrial::encode_frame_into(stream, frame_type::DATA, "one", 3);
-            industrial::encode_frame_into(
-                stream + industrial::FRAME_HEADER_SIZE + 3,
+            uint8_t stream[2 * (tcp_server::FRAME_HEADER_SIZE + 3)];
+            tcp_server::encode_frame_into(stream, frame_type::DATA, "one", 3);
+            tcp_server::encode_frame_into(
+                stream + tcp_server::FRAME_HEADER_SIZE + 3,
                 frame_type::DATA, "two", 3);
             expect(static_cast<bool>(peer.send_raw(stream, sizeof(stream))),
                    "two frames sent together");
@@ -559,23 +559,139 @@ int main() {
             expect(static_cast<bool>(st) && end == harness::close_kind::fin,
                    "the handler-requested close ended with FIN");
             expect(wait_for(2000, [&] {
-                       return closing.server().connection_count() == 0;
+                       return closing.server().conn_count() == 0;
                    }), "the closed connection was reclaimed");
             expect(closing.stats().aborted.load() == 0,
                    "the handler-requested close did not abort");
         }
     }
 
+    // ---- A4: repeated close_connection is idempotent; send after is closed -
+    {
+        std::printf("A4. repeated close_connection and send ordering\n");
+        auto repeat_cfg = harness::quiet_config(1);
+        repeat_cfg.close_linger_ms = 500;
+        harness::fixture repeated(repeat_cfg);
+        if (!repeated.started()) {
+            expect(false, "repeated-close srv started");
+        } else {
+            harness::peer peer;
+            expect(static_cast<bool>(peer.connect(repeated.port())),
+                   "client connected");
+            expect(wait_for(2000, [&] {
+                       return repeated.server().conn_count() == 1;
+                   }), "connection registered before close");
+            const auto ids = repeated.server().conn_ids();
+            const uint64_t id = ids.empty() ? 0 : ids[0];
+            const std::string payload = "ANSWER-REPEAT";
+            expect(ids.size() == 1, "exactly one connection id");
+            expect(repeated.server().send_to(id, payload.data(),
+                                             payload.size()) ==
+                       send_result::ok,
+                   "reply queued before close");
+            expect(repeated.server().close_connection(id),
+                   "first close accepted");
+            expect(repeated.server().close_connection(id),
+                   "second close is accepted idempotently");
+            harness::close_kind end = harness::close_kind::any;
+            std::vector<uint8_t> got;
+            const harness::status read_st =
+                peer.read_to_end(&got, &end, 2000);
+            peer.close();
+            expect(static_cast<bool>(read_st) && end == harness::close_kind::fin,
+                   "peer got FIN, not RST");
+            expect(got.size() ==
+                       tcp_server::FRAME_HEADER_SIZE + payload.size(),
+                   "peer got exactly one framed reply");
+            if (got.size() >= tcp_server::FRAME_HEADER_SIZE) {
+                expect(std::memcmp(got.data() +
+                                       tcp_server::FRAME_HEADER_SIZE,
+                                   payload.data(), payload.size()) == 0,
+                       "reply payload intact");
+            }
+            expect(wait_for(2000, [&] {
+                       return repeated.server().conn_count() == 0;
+                   }), "connection torn down after repeated close");
+        }
+    }
+
+    // ---- A5: park_close after the peer FIN was already consumed ------------
+    {
+        std::printf("A5. park_close after peer FIN completes promptly\n");
+        auto eof_cfg = harness::quiet_config(1);
+        eof_cfg.tick_ms = 20;
+        eof_cfg.close_linger_ms = 2000;
+        std::atomic<bool> in_handler{false};
+        std::atomic<bool> release_handler{false};
+        std::atomic<bool> saw_peer_closed{false};
+        std::atomic<server*> eof_server{nullptr};
+        harness::fixture eof_fix(
+            eof_cfg,
+            [&](uint64_t id, const uint8_t* p, size_t n) {
+                server* s =
+                    eof_server.load(std::memory_order_acquire);
+                if (s != nullptr) (void)s->send_to(id, p, n);
+                in_handler.store(true, std::memory_order_release);
+                while (!release_handler.load(std::memory_order_acquire))
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            },
+            [&](uint64_t, const std::string&, const char* reason) {
+                if (reason != nullptr &&
+                    std::strcmp(reason, "peer closed") == 0)
+                    saw_peer_closed.store(true, std::memory_order_relaxed);
+            });
+        eof_server.store(&eof_fix.server(), std::memory_order_release);
+        if (!eof_fix.started()) {
+            expect(false, "peer-EOF park srv started");
+        } else {
+            harness::peer peer;
+            expect(static_cast<bool>(peer.connect(eof_fix.port())),
+                   "client connected");
+            expect(wait_for(2000, [&] {
+                       return eof_fix.server().conn_count() == 1;
+                   }), "connection registered");
+            const auto ids = eof_fix.server().conn_ids();
+            const uint64_t id = ids.empty() ? 0 : ids[0];
+            const std::string payload = "PEER-EOF-REPLY";
+            expect(!!peer.send(frame_type::DATA, payload.data(),
+                               payload.size()), "request sent");
+            expect(wait_for(2000, [&] { return in_handler.load(); }),
+                   "handler running");
+            ::shutdown(peer.fd(), SHUT_WR);
+            expect(eof_fix.server().close_connection(id),
+                   "close requested while peer FIN is pending");
+            release_handler.store(true, std::memory_order_release);
+            harness::close_kind end = harness::close_kind::any;
+            std::vector<uint8_t> got;
+            const harness::status read_st =
+                peer.read_to_end(&got, &end, 2000);
+            peer.close();
+            expect(static_cast<bool>(read_st) && end == harness::close_kind::fin,
+                   "peer got a prompt FIN");
+            expect(got.size() ==
+                       tcp_server::FRAME_HEADER_SIZE + payload.size(),
+                   "queued reply survived the peer FIN");
+            expect(wait_for(500, [&] {
+                       return eof_fix.server().conn_count() == 0;
+                   }), "connection released before close_linger");
+            expect(eof_fix.stats().aborted.load() == 0,
+                   "peer-EOF park did not abort");
+            expect(wait_for(200, [&] {
+                       return saw_peer_closed.load(std::memory_order_relaxed);
+                   }), "close reason is peer closed");
+        }
+    }
+
     // ---- A3: a wrapped payload goes through parse_frames -------------------
     {
         std::printf("A3. wrapped payload reaches the handler intact\n");
-        multi_reactor_server::config wrap_cfg = harness::quiet_config(1);
-        wrap_cfg.rbuf_capacity = industrial::MAX_FRAME_SIZE;
+        server::config wrap_cfg = harness::quiet_config(1);
+        wrap_cfg.rbuf_capacity = tcp_server::MAX_FRAME_SIZE;
         const std::vector<uint8_t> filler(wrap_cfg.rbuf_capacity - 18, 0xA5);
         const std::vector<uint8_t> wrapped{
             0x00, 0x01, 0x7F, 0x80, 0xFE, 0xFF, 0x10, 0x20,
             0x30, 0x40, 0x50, 0x60, 0x70, 0x55, 0xAA, 0x5A};
-        std::atomic<multi_reactor_server*> wrap_server{nullptr};
+        std::atomic<server*> wrap_server{nullptr};
         std::atomic<bool> first_seen{false};
         std::atomic<bool> first_ok{false};
         std::atomic<bool> wrapped_seen{false};
@@ -598,7 +714,7 @@ int main() {
             });
         wrap_server.store(&wrapping.server());
         if (!wrapping.started()) {
-            expect(false, "wrapped-payload server started");
+            expect(false, "wrapped-payload srv started");
         } else {
             harness::peer peer;
             expect(static_cast<bool>(peer.connect(wrapping.port())),
@@ -628,19 +744,19 @@ int main() {
     // ---- B: close while the client still has data unread -------------------
     {
         std::printf("B. close with request in flight\n");
-        dump_stats(server, "B.begin");
+        dump_stats(srv, "B.begin");
         // Take the ids that already exist: everything below must talk about the
         // connection this block creates. Taking "whichever one is first" used to
         // hand back a stale connection left behind by an earlier case, and each
         // assertion then passed against the wrong socket while the one under test
         // was quietly never closed.
-        const auto preexisting = server.connection_ids();
+        const auto preexisting = srv.conn_ids();
         harness::peer peer;
         expect(static_cast<bool>(peer.connect(port)), "client connected");
         const int fd = peer.fd();
         uint64_t id = 0;
         expect(wait_for(2000, [&] {
-                   for (uint64_t seen : server.connection_ids()) {
+                   for (uint64_t seen : srv.conn_ids()) {
                        bool stale = false;
                        for (uint64_t old : preexisting) if (old == seen) stale = true;
                        if (!stale) { id = seen; return true; }
@@ -651,20 +767,20 @@ int main() {
                     (unsigned long long)id);
 
         // Two complete requests, then close. This case is about a request the
-        // server has been handed but has not necessarily read yet, and whether
+        // srv has been handed but has not necessarily read yet, and whether
         // that stays true until the close lands cannot be left to timing: the
         // client would be asking the network stack to win a race against itself,
-        // and sometimes it loses. bytes_recv says the bytes reached the server;
+        // and sometimes it loses. bytes_recv says the bytes reached the srv;
         // whether the reactor has read them is deliberately left open, which is
         // precisely what a graceful close has to cope with.
-        const uint64_t sent_at = server.stats().bytes_recv.load();
+        const uint64_t sent_at = srv.stats().bytes_recv.load();
         peer.send(frame_type::DATA, "one", 3);
         peer.send(frame_type::DATA, "two", 3);
         wait_for(2000, [&] {
-            return server.stats().bytes_recv.load() >=
-                   sent_at + 2 * (industrial::FRAME_HEADER_SIZE + 3);
+            return srv.stats().bytes_recv.load() >=
+                   sent_at + 2 * (tcp_server::FRAME_HEADER_SIZE + 3);
         });
-        server.close_connection(id);
+        srv.close_connection(id);
 
         read_end end = read_end::invalid;
         auto got = read_to_end(fd, end, 2000);
@@ -672,13 +788,13 @@ int main() {
         expect(end != read_end::reset, "close did not degenerate into RST");
         std::printf("      wire ended with: %s\n", read_end_name(end));
         expect(!got.empty(), "at least the first reply was delivered");
-        dump_stats(server, "B.end");
+        dump_stats(srv, "B.end");
     }
 
     // ---- C: protocol violation must be an explicit abort -------------------
     {
         std::printf("C. bad magic -> abort\n");
-        dump_stats(server, "C.begin");
+        dump_stats(srv, "C.begin");
         harness::peer peer;
         expect(static_cast<bool>(peer.connect(port)), "client connected");
         const int fd = peer.fd();
@@ -692,34 +808,36 @@ int main() {
         if (g_zero_linger) {
             expect(end == read_end::reset, "peer observes RST on a protocol violation");
         } else {
-            // Not assertable here, and not because the server declined to abort:
+            // Not assertable here, and not because the srv declined to abort:
             // the two counters below say it did. A bare socket pair asked for the
             // same thing ends in an orderly FIN on this kernel, so there is no
             // close -- however forceful -- that reaches a peer as a reset.
             std::printf("  [SKIP] no wire RST is observable on this kernel: it "
                         "ignores SO_LINGER{on,0} (checked against a bare socket "
-                        "pair), so case C can only assert the server's own "
+                        "pair), so case C can only assert the srv's own "
                         "evidence here\n");
         }
-        expect(wait_for(2000, [&] { return server.stats().parse_errors.load() >= 1; }),
+        expect(wait_for(2000, [&] { return srv.stats().parse_errors.load() >= 1; }),
                "parse_errors counted");
-        expect(wait_for(2000, [&] { return server.stats().aborted.load() >= 1; }),
+        expect(wait_for(2000, [&] { return srv.stats().aborted.load() >= 1; }),
                "aborted counted");
-        dump_stats(server, "C.end");
+        dump_stats(srv, "C.end");
     }
 
     // ---- E: peer half-closes while its answer is still queued ---------------
     {
         std::printf("E. peer FIN with replies still queued\n");
-        dump_stats(server, "E.begin");
+        dump_stats(srv, "E.begin");
         harness::peer peer;
         expect(static_cast<bool>(peer.connect(port)), "client connected");
         const int fd = peer.fd();
         // Shrink the peer's receive buffer so the answer cannot drain into it
-        // while the client sleeps: the server must park with bytes in wbuf,
+        // while the client sleeps: the srv must park with bytes in wbuf,
         // which is exactly the state this case is about. (The kernel doubles
-        // whatever is asked for here.)
-        int rcvbuf = 16384;
+        // whatever is asked for here.) 64KB still leaves several megabytes of
+        // the 8MB reply in wbuf, without 16KB's 200ms window-update trickle
+        // making the drain take ~50s.
+        int rcvbuf = 65536;
         setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
 
         reply_queued.store(false);
@@ -733,15 +851,15 @@ int main() {
         big_reply_frames.store(0);
 
         const size_t want_bytes =
-            250 * (industrial::FRAME_HEADER_SIZE + 32 * 1024);
+            250 * (tcp_server::FRAME_HEADER_SIZE + 32 * 1024);
 
         // The parked-drain window: nobody reads at this end for 250ms, so wbuf
         // stays non-empty the whole time. eof_reads counts how often the reactor
         // woke to the same FIN -- with read interest left armed that is once
         // per epoll_wait, i.e. thousands of times in this window.
-        const uint64_t e0 = server.stats().eof_reads.load();
+        const uint64_t e0 = srv.stats().eof_reads.load();
         std::this_thread::sleep_for(std::chrono::milliseconds(250));
-        const uint64_t e1 = server.stats().eof_reads.load();
+        const uint64_t e1 = srv.stats().eof_reads.load();
         std::printf("      eof_reads +%llu over the 250ms parked window\n",
                     (unsigned long long)(e1 - e0));
         expect(e1 - e0 <= 20, "no busy-poll on the peer's FIN while draining");
@@ -754,7 +872,7 @@ int main() {
                     read_end_name(end), got.size(), want_bytes);
         expect(got.size() == want_bytes,
                "every queued reply survived the peer's half-close");
-        dump_stats(server, "E.end");
+        dump_stats(srv, "E.end");
     }
 
     // ---- F: a close racing the reply it is racing ---------------------------
@@ -766,16 +884,16 @@ int main() {
     // been executed yet. When the close arrives in that window, drainInput
     // ThenClose finds nothing left to read, parks immediately, and the reply
     // tasks then run against a connection that is already `closing` -- which
-    // submit_send refuses. From the client this looks like a server that took
+    // submit_send refuses. From the client this looks like a srv that took
     // the request in, ran the handler, delivered nothing, and hung up politely.
     {
         std::printf("F. 20 rounds of close racing the reply\n");
-        dump_stats(server, "F.begin");
-        const auto preexisting = server.connection_ids();
+        dump_stats(srv, "F.begin");
+        const auto preexisting = srv.conn_ids();
         const int rounds = 20;
         // Two requests of three bytes, answered by an echo: exactly these bytes
         // every round, or an answer was produced and then refused.
-        const size_t want_round = 2 * (industrial::FRAME_HEADER_SIZE + 3);
+        const size_t want_round = 2 * (tcp_server::FRAME_HEADER_SIZE + 3);
         int lost = 0;
 
         for (int round = 0; round < rounds; ++round) {
@@ -792,16 +910,16 @@ int main() {
             // the earliest the application could know there is anything to wait
             // for -- polling every millimetre rather than every 10ms widens the
             // window from "almost never" to "most attempts".
-            const uint64_t sent_at = server.stats().bytes_recv.load();
+            const uint64_t sent_at = srv.stats().bytes_recv.load();
             for (int i = 0; i < 2000; ++i) {
-                if (server.stats().bytes_recv.load() >=
-                    sent_at + 2 * (industrial::FRAME_HEADER_SIZE + 3)) break;
+                if (srv.stats().bytes_recv.load() >=
+                    sent_at + 2 * (tcp_server::FRAME_HEADER_SIZE + 3)) break;
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
-            for (uint64_t id : server.connection_ids()) {
+            for (uint64_t id : srv.conn_ids()) {
                 bool stale = false;
                 for (uint64_t old : preexisting) if (old == id) stale = true;
-                if (!stale) server.close_connection(id);
+                if (!stale) srv.close_connection(id);
             }
 
             read_end end = read_end::invalid;
@@ -820,7 +938,7 @@ int main() {
         std::printf("      %d of %d rounds lost a reply they had produced\n",
                     lost, rounds);
         expect(lost == 0, "no round loses an answer it had already produced");
-        dump_stats(server, "F.end");
+        dump_stats(srv, "F.end");
     }
 
     // ---- F2: the peer FINs in the window F is about -------------------------
@@ -833,10 +951,10 @@ int main() {
     // only the byte count shows what the deferral lost.
     {
         std::printf("F2. 20 rounds of close racing the peer's FIN\n");
-        dump_stats(server, "F2.begin");
-        const auto preexisting = server.connection_ids();
+        dump_stats(srv, "F2.begin");
+        const auto preexisting = srv.conn_ids();
         const int rounds = 20;
-        const size_t want_round = 2 * (industrial::FRAME_HEADER_SIZE + 3);
+        const size_t want_round = 2 * (tcp_server::FRAME_HEADER_SIZE + 3);
         int lost = 0;
 
         for (int round = 0; round < rounds; ++round) {
@@ -852,7 +970,7 @@ int main() {
             // round serves them and defers the park with the replies queued.
             uint64_t id = 0;
             wait_for(2000, [&] {
-                for (uint64_t seen : server.connection_ids()) {
+                for (uint64_t seen : srv.conn_ids()) {
                     bool stale = false;
                     for (uint64_t old : preexisting) if (old == seen) stale = true;
                     if (!stale) { id = seen; return true; }
@@ -861,7 +979,7 @@ int main() {
             });
             peer.send(frame_type::DATA, "one", 3);
             peer.send(frame_type::DATA, "two", 3);
-            server.close_connection(id);
+            srv.close_connection(id);
             // Immediately after the close request: the FIN and the deferred
             // park round now race.
             ::shutdown(fd, SHUT_WR);
@@ -878,7 +996,7 @@ int main() {
         std::printf("      %d of %d rounds lost an answer to the racing FIN\n",
                     lost, rounds);
         expect(lost == 0, "a racing FIN does not cut off queued answers");
-        dump_stats(server, "F2.end");
+        dump_stats(srv, "F2.end");
     }
 
     // ---- G: the sent-counters describe one exchange, not two ---------------
@@ -891,7 +1009,7 @@ int main() {
     // bytes_sent / wireSize names the same number.
     {
         std::printf("G. counters across an aborted drain\n");
-        multi_reactor_server::config gcfg;
+        server::config gcfg;
         gcfg.bind_addr = "127.0.0.1";
         gcfg.port = pick_port();
         gcfg.num_reactors = 1;
@@ -901,16 +1019,16 @@ int main() {
         gcfg.wbuf_capacity = 32 * 1024 * 1024;
         gcfg.max_pending_bytes = 32 * 1024 * 1024;
 
-        multi_reactor_server gserver(gcfg);
+        server gserver(gcfg);
         gserver.set_message_handler([&](uint64_t id, const uint8_t*, size_t) {
             // ~33MB of answer against a peer that will not read a byte: the
             // socket buffer takes what it takes, everything else waits in
             // wbuf for the linger deadline.
-            const std::string blob(industrial::MAX_FRAME_PAYLOAD, 'g');
+            const std::string blob(tcp_server::MAX_FRAME_PAYLOAD, 'g');
             for (int i = 0; i < 512; ++i)
                 if (gserver.send_to(id, blob.data(), blob.size()) != send_result::ok) break;
         });
-        expect(gserver.start(), "second server starts");
+        expect(gserver.start(), "second srv starts");
         harness::peer peer;
         expect(static_cast<bool>(peer.connect(gcfg.port)), "client connects");
         peer.send(frame_type::DATA, "go", 2);
@@ -919,7 +1037,7 @@ int main() {
         std::this_thread::sleep_for(std::chrono::milliseconds(1500));
 
         const auto& gst = gserver.stats();
-        const uint64_t wire = industrial::MAX_FRAME_SIZE;
+        const uint64_t wire = tcp_server::MAX_FRAME_SIZE;
         const uint64_t fsent = gst.frames_sent.load();
         const uint64_t bsent = gst.bytes_sent.load();
         std::printf("      frames_sent=%llu bytes_sent=%llu bytes_dropped=%llu aborted=%llu\n",
@@ -936,14 +1054,14 @@ int main() {
         gserver.stop();
     }
 
-    // ---- H: whole-server graceful stop -------------------------------------
+    // ---- H: whole-srv graceful stop -------------------------------------
     //
     // stop() is abortive: whatever is still open is aborted. stop_gracefully()
     // first stops accepting, then asks every connection to close, and waits
     // for the replies already queued to leave before the normal stop.
     {
-        std::printf("H. graceful whole-server stop\n");
-        multi_reactor_server::config hcfg;
+        std::printf("H. graceful whole-srv stop\n");
+        server::config hcfg;
         hcfg.bind_addr        = "127.0.0.1";
         hcfg.port            = 0;
         hcfg.num_reactors     = 2;
@@ -953,16 +1071,16 @@ int main() {
         hcfg.wbuf_capacity    = 1 << 20;
         hcfg.max_pending_bytes = 1 << 20;
 
-        std::atomic<multi_reactor_server*> hserver{nullptr};
+        std::atomic<server*> hserver{nullptr};
         std::atomic<bool> replied{false};
         harness::fixture hfix(
             hcfg, [&](uint64_t id, const uint8_t*, size_t) {
-                if (multi_reactor_server* hs = hserver.load())
+                if (server* hs = hserver.load())
                     (void)hs->send_to(id, "reply", 5);
                 replied.store(true);
             });
         if (!hfix.started()) {
-            expect(false, "graceful server starts");
+            expect(false, "graceful srv starts");
         } else {
             hserver.store(&hfix.server());
             harness::peer peer;
@@ -992,7 +1110,7 @@ int main() {
                 peer.close();
                 stopper.join();
                 expect(drained, "stop_gracefully drained every connection");
-                expect(hfix.server().connection_count() == 0,
+                expect(hfix.server().conn_count() == 0,
                        "no connections left after the drain");
             }
         }
@@ -1003,14 +1121,14 @@ int main() {
     // The retry loop runs every 10ms for the whole timeout. close_connection()
     // queues a close task on every successful call, so asking every still-open
     // id on every pass made one parked connection accumulate a request per
-    // tick -- on a server with many connections, enough to fill the reactor
+    // tick -- on a srv with many connections, enough to fill the reactor
     // queues and compete with the drain/park continuations the close itself
     // needs. A connection parked after its FIN (the peer has not answered it)
     // exposes the difference: there is nothing left to do but wait for
     // close_linger, and the old loop still queued ~30 requests in 300ms.
     {
         std::printf("I. stop_gracefully requests each close once\n");
-        multi_reactor_server::config icfg;
+        server::config icfg;
         icfg.bind_addr     = "127.0.0.1";
         icfg.port          = 0;
         icfg.num_reactors  = 1;
@@ -1020,7 +1138,7 @@ int main() {
 
         harness::fixture ifix(icfg);
         if (!ifix.started()) {
-            expect(false, "flood-test server starts");
+            expect(false, "flood-test srv starts");
         } else {
             harness::peer peer;
             if (!peer.connect(ifix.port())) {
@@ -1029,10 +1147,10 @@ int main() {
                 // A partial frame is enough to register the connection and
                 // gives the close nothing to serve, so the only task the close
                 // itself queues is the request under test. The peer then never
-                // answers the server's FIN, keeping the close parked.
+                // answers the srv's FIN, keeping the close parked.
                 (void)peer.send(frame_type::DATA, "x", 1);
                 expect(wait_for(2000, [&] {
-                           return !ifix.server().connection_ids().empty();
+                           return !ifix.server().conn_ids().empty();
                        }), "flood-test connection registered");
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
 
@@ -1073,12 +1191,12 @@ int main() {
             harness::fixture f(jcfg);
             harness::peer peer;
             if (!f.started() || !peer.connect(f.port())) {
-                expect(false, "J1 server/client");
+                expect(false, "J1 srv/client");
             } else {
-                uint8_t hdr[industrial::FRAME_HEADER_SIZE];
-                industrial::write_frame_header(
+                uint8_t hdr[tcp_server::FRAME_HEADER_SIZE];
+                tcp_server::write_frame_header(
                     hdr, static_cast<frame_type>(kUnknown),
-                    industrial::MAX_FRAME_PAYLOAD);
+                    tcp_server::MAX_FRAME_PAYLOAD);
                 expect(static_cast<bool>(peer.send_raw(hdr, sizeof(hdr))),
                        "J1 header sent without its payload");
                 harness::close_kind end = harness::close_kind::any;
@@ -1099,12 +1217,12 @@ int main() {
             harness::fixture f(jcfg);
             harness::peer peer;
             if (!f.started() || !peer.connect(f.port())) {
-                expect(false, "J2 server/client");
+                expect(false, "J2 srv/client");
             } else {
-                uint8_t hdr[industrial::FRAME_HEADER_SIZE];
-                industrial::write_frame_header(
+                uint8_t hdr[tcp_server::FRAME_HEADER_SIZE];
+                tcp_server::write_frame_header(
                     hdr, static_cast<frame_type>(kUnknown),
-                    industrial::MAX_FRAME_PAYLOAD + 1);
+                    tcp_server::MAX_FRAME_PAYLOAD + 1);
                 expect(static_cast<bool>(peer.send_raw(hdr, sizeof(hdr))),
                        "J2 foreign header with an arbitrary length sent");
                 harness::close_kind end = harness::close_kind::any;
@@ -1132,7 +1250,7 @@ int main() {
                 });
             harness::peer peer;
             if (!f.started() || !peer.connect(f.port())) {
-                expect(false, "J3 server/client");
+                expect(false, "J3 srv/client");
             } else {
                 expect(static_cast<bool>(peer.send(
                            static_cast<frame_type>(kUnknown), "x", 1)),
@@ -1157,9 +1275,9 @@ int main() {
     // ---- D: accounting ------------------------------------------------------
     {
         std::printf("D. accounting\n");
-        server.stop();
-        dump_stats(server, "D.stopped");
-        const auto& st = server.stats();
+        srv.stop();
+        dump_stats(srv, "D.stopped");
+        const auto& st = srv.stats();
         expect(st.accepted.load() == st.closed.load(),
                "accepted == closed after all connections ended");
         expect(st.accepted.load() >= 3, "all three clients were accepted");

@@ -34,7 +34,7 @@
 
 #include "harness.h"
 
-using industrial::frame_type;
+using tcp_server::frame_type;
 
 namespace {
 
@@ -130,7 +130,7 @@ void case_send_framing() {
                              | (static_cast<uint32_t>(wire[5]) << 16)
                              | (static_cast<uint32_t>(wire[6]) <<  8)
                              |  static_cast<uint32_t>(wire[7]);
-        harness::expect(magic == industrial::FRAME_MAGIC, "magic is the protocol's");
+        harness::expect(magic == tcp_server::FRAME_MAGIC, "magic is the protocol's");
         harness::expect(type == static_cast<uint16_t>(frame_type::DATA), "type is DATA");
         harness::expect(len == 3, "length is the payload's");
         harness::expect(std::memcmp(wire + 8, body, 3) == 0, "payload is unchanged");
@@ -151,7 +151,7 @@ void case_split_frame() {
     if (fd < 0) { harness::expect(false, "raw side accepted"); return; }
 
     uint8_t frame[16];
-    industrial::encode_frame_into(frame, frame_type::PONG, "xy", 2);
+    tcp_server::encode_frame_into(frame, frame_type::PONG, "xy", 2);
     (void)send_all(fd, frame, 4);                                  // half a header
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
     (void)send_all(fd, frame + 4, 6);                              // rest of header
@@ -247,10 +247,10 @@ void case_read_to_end_after_expect_frame() {
 
     // Two small frames in one write: expect_frame() reads both into rx_buf_,
     // returns the first, and leaves the second buffered.
-    uint8_t stream[2 * (industrial::FRAME_HEADER_SIZE + 1)];
-    industrial::encode_frame_into(stream, frame_type::DATA, "a", 1);
-    industrial::encode_frame_into(
-        stream + industrial::FRAME_HEADER_SIZE + 1, frame_type::DATA, "b", 1);
+    uint8_t stream[2 * (tcp_server::FRAME_HEADER_SIZE + 1)];
+    tcp_server::encode_frame_into(stream, frame_type::DATA, "a", 1);
+    tcp_server::encode_frame_into(
+        stream + tcp_server::FRAME_HEADER_SIZE + 1, frame_type::DATA, "b", 1);
     harness::expect(send_all(fd, stream, sizeof(stream)),
                     "both frames sent");
     ::close(fd);                                                  // FIN
@@ -263,8 +263,8 @@ void case_read_to_end_after_expect_frame() {
     const harness::status st = peer.read_to_end(&rest, &end, 1000);
     harness::expect(static_cast<bool>(st), "the stream ended", st.why);
     harness::expect(end == harness::close_kind::fin, "the ending was a FIN");
-    harness::expect(rest.size() == industrial::FRAME_HEADER_SIZE + 1 &&
-                        rest[industrial::FRAME_HEADER_SIZE] == 'b',
+    harness::expect(rest.size() == tcp_server::FRAME_HEADER_SIZE + 1 &&
+                        rest[tcp_server::FRAME_HEADER_SIZE] == 'b',
                     "the over-read second frame was not lost");
     peer.close();
 }

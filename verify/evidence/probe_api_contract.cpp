@@ -30,10 +30,10 @@
 #include <thread>
 #include <vector>
 
-#include "tcp-server-mt.h"
+#include "tcp-server.h"
 
-using industrial::MultiReactorServer;
-using industrial::SendResult;
+using tcp_server::MultiReactorServer;
+using tcp_server::SendResult;
 
 namespace {
 
@@ -150,8 +150,8 @@ void caseSendResults() {
     MultiReactorServer::Config cfg;
     cfg.port            = pickPort();
     cfg.numReactors     = 1;
-    cfg.maxPendingBytes = industrial::FRAME_HEADER_SIZE * 4;   // tiny on purpose
-    cfg.wbufCapacity    = industrial::FRAME_HEADER_SIZE * 4;
+    cfg.maxPendingBytes = tcp_server::FRAME_HEADER_SIZE * 4;   // tiny on purpose
+    cfg.wbufCapacity    = tcp_server::FRAME_HEADER_SIZE * 4;
     MultiReactorServer server(cfg);
     server.setMessageHandler([](uint64_t, const uint8_t*, size_t) {});
     if (!server.start()) { std::printf("   start failed\n\n"); return; }
@@ -169,7 +169,7 @@ void caseSendResults() {
     std::printf("   to an id that was never issued: %s\n",
                 name(server.sendTo(999999, "abcd", 4)));
     std::printf("   payload over MAX_FRAME_PAYLOAD: %s\n",
-                name(server.sendTo(id, "abcd", industrial::MAX_FRAME_PAYLOAD + 1)));
+                name(server.sendTo(id, "abcd", tcp_server::MAX_FRAME_PAYLOAD + 1)));
     std::printf("   data = nullptr with len = 5   : %s\n",
                 name(server.sendTo(id, nullptr, 5)));
 

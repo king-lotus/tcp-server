@@ -1,25 +1,28 @@
 # tcp-server
 
 A Linux TCP server as a single header: C++17, level-triggered epoll, one accept
-thread with N sub-reactors. Everything is in that one file.
+thread with N reactors. Everything is in that one file.
 
 ```cpp
-#include "tcp-server-mt.h"          // -I<repo>/include  -std=c++17  -pthread
-industrial::multi_reactor_server server(cfg);
+#include "tcp-server.h"          // -I<repo>/include  -std=c++17  -pthread
+tcp_server::server server(cfg);
 ```
 
 No `.cpp`, nothing to link, no third-party dependencies. To use it, copy
-`include/tcp-server-mt.h` into your project. It needs Linux (`epoll` +
+`include/tcp-server.h` into your project. It needs Linux (`epoll` +
 `eventfd`), so the machine that can compile it is also the machine that has to
 run it -- `verify/` is that machine.
 
 ## Shape of it
 
-- **One accept thread plus N sub-reactors**, each reactor running on its own
+- **One accept thread plus N reactors**, each reactor running on its own
   thread and owning its own connections. A submission aimed at another thread
   travels through that reactor's queue, plus an `eventfd` wakeup; a send from
   the owning reactor (the common handler echo) writes straight into `wbuf` and
-  skips both.
+  skips both. A reactor does not depend on `server`: `server` privately
+  implements `reactor_host` and passes each `reactor` a `reactor_env`
+  (settings snapshot plus references); `offload` runs on a standalone
+  `handler_pool` member (see [`docs/api-reference.md`](docs/api-reference.md#reactor-and-offload-seams)).
 - **Closing is staged, not `close(fd)`.** A connection is marked `closing`
   first, drains the replies already queued, and only then FINs. That semantic is
   where ten rounds of review landed most often and where the probes are
@@ -48,9 +51,8 @@ This project has no "just run it and see" position. Everything is settled by
 building and running it on Linux:
 
 ```bash
-# Fifteen suites, seventeen runs per configuration -- two of them run twice, at
-# different reactor counts -- over {plain, asan+ubsan, tsan}: 51 configurations,
-# cpplint included.
+# Every suite over {plain, asan+ubsan, tsan} -- two of them run twice, at
+# different reactor counts -- with cpplint. The exact count lives in run.sh.
 ENABLE_ASAN=1 ENABLE_TSAN=1 bash verify/run.sh
 ```
 
@@ -74,12 +76,12 @@ because the three configurations, cpplint and the ordering live there.
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
-ctest --test-dir build --output-on-failure     # the same seventeen runs
+ctest --test-dir build --output-on-failure     # the same runs as run.sh
 ```
 
 `-DTCP_SANITIZE=address,undefined` (or `thread`) rebuilds the suites under one
 sanitizer set; the tsan configuration wraps every test in `setarch -R` for the
-same reason `run.sh` does. `-DTCP_BUILD_BENCH=ON` adds the four benchmarks.
+same reason `run.sh` does. `-DTCP_BUILD_BENCH=ON` adds the seven benchmarks.
 
 `verify/bench/run.sh` is the third kind of check, and it is deliberately not in CI:
 it measures resident memory per idle connection, ingest rate at one, two and
@@ -134,7 +136,7 @@ shrinking; that one is open.
 ## Layout
 
 ```
-include/tcp-server-mt.h   the only deliverable
+include/tcp-server.h   the only deliverable
 tools/                    state-machine rules and generator
 verify/                   run.sh + suites/, support/, bench/, evidence/
 docs/api-reference.md     the public surface: config, lifecycle, send/close, stats

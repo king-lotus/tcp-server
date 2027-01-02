@@ -2,8 +2,8 @@
 // descriptors?
 //
 // Shape: fork first (single-threaded), then the parent lowers RLIMIT_NOFILE and
-// runs the server while the child connects from its own descriptor table. The
-// server greets every accepted connection, so "greeted" separates "accepted"
+// runs the srv while the child connects from its own descriptor table. The
+// srv greets every accepted connection, so "greeted" separates "accepted"
 // from "stuck in the backlog". The last connection opened while exhausted is the
 // one measured: before the spare-descriptor change it blocked until the client's
 // own timeout, after it is reset immediately.
@@ -12,10 +12,10 @@
 // teardown_closed() -- see verify/evidence/repro_ubsan_vptr.sh.
 //
 // Shape: fork first (single-threaded), then the parent lowers RLIMIT_NOFILE and
-// runs the server while the child connects from its own descriptor table. The
-// server greets every accepted connection, so "greeted" separates "accepted"
+// runs the srv while the child connects from its own descriptor table. The
+// srv greets every accepted connection, so "greeted" separates "accepted"
 // from "stuck in the backlog".
-#include "tcp-server-mt.h"
+#include "tcp-server.h"
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -32,7 +32,7 @@
 #include <thread>
 #include <vector>
 
-using industrial::multi_reactor_server;
+using tcp_server::server;
 
 namespace {
 
@@ -61,7 +61,7 @@ long long now_ms() {
 void run_client(int wfd) {
     client_report rep{};
 
-    // Wait for the listener. The parent starts the server after the fork.
+    // Wait for the listener. The parent starts the srv after the fork.
     int probe = -1;
     for (int i = 0; i < 500 && probe < 0; ++i) {
         int fd = ::socket(AF_INET, SOCK_STREAM, 0);
@@ -73,9 +73,9 @@ void run_client(int wfd) {
             probe = fd;
         else
             ::close(fd);
-        // The parent starts the server after the fork; under a slow runtime
+        // The parent starts the srv after the fork; under a slow runtime
         // (valgrind, a loaded box) 500 immediate attempts can all land before
-        // the listener exists, which looks like "the server refused everything".
+        // the listener exists, which looks like "the srv refused everything".
         if (probe < 0)
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
@@ -83,7 +83,7 @@ void run_client(int wfd) {
         ssize_t w = ::write(wfd, &rep, sizeof rep); (void)w;
         _exit(0);
     }
-    ::close(probe);   // hand the fd back; the server sees a FIN and reaps it
+    ::close(probe);   // hand the fd back; the srv sees a FIN and reaps it
 
     std::vector<int> socks;
     for (int i = 0; i < kClientSockets; ++i) {
@@ -102,7 +102,7 @@ void run_client(int wfd) {
         socks.push_back(fd);
     }
 
-    // Let every connection the server could accept be greeted.
+    // Let every connection the srv could accept be greeted.
     std::this_thread::sleep_for(std::chrono::milliseconds(400));
 
     // Classify by what the socket actually yields, not by poll flags: a reset
@@ -206,7 +206,7 @@ int main(int argc, char** argv) {
     if (::setrlimit(RLIMIT_NOFILE, &rl) != 0)
         std::printf("setrlimit failed: %s\n", std::strerror(errno));
 
-    multi_reactor_server::config cfg;
+    server::config cfg;
     cfg.bind_addr       = "127.0.0.1";
     cfg.port            = g_port;
     cfg.num_reactors    = 2;
@@ -214,26 +214,26 @@ int main(int argc, char** argv) {
     cfg.tick_ms         = 100;
     cfg.idle_timeout_ms = 60000;
 
-    multi_reactor_server server(cfg);
-    server.set_message_handler([](uint64_t, const uint8_t*, size_t) {});
-    server.set_conn_state_handler([&server](uint64_t cid, const std::string&,
+    server srv(cfg);
+    srv.set_message_handler([](uint64_t, const uint8_t*, size_t) {});
+    srv.set_conn_state_handler([&srv](uint64_t cid, const std::string&,
                                             bool open) {
-        if (open) server.send_to(cid, "x", 1);
+        if (open) srv.send_to(cid, "x", 1);
     });
-    if (!server.start()) { std::printf("start failed\n"); return 1; }
+    if (!srv.start()) { std::printf("start failed\n"); return 1; }
 
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
 
     const double cpu0 = cpu_ms();
-    const unsigned long long err0 = server.stats().accept_errors.load();
+    const unsigned long long err0 = srv.stats().accept_errors.load();
     std::this_thread::sleep_for(std::chrono::milliseconds(1000));
     const double cpu1 = cpu_ms();
-    const unsigned long long err1 = server.stats().accept_errors.load();
+    const unsigned long long err1 = srv.stats().accept_errors.load();
 
-    const auto& st = server.stats();
-    std::printf("server : rlimit=%d fds=%d cpu_ms_per_s=%.1f accept_errors_per_s=%llu\n",
+    const auto& st = srv.stats();
+    std::printf("srv : rlimit=%d fds=%d cpu_ms_per_s=%.1f accept_errors_per_s=%llu\n",
                 kRlimit, fd_count(), cpu1 - cpu0, err1 - err0);
-    std::printf("server : accepted=%llu rejected=%llu closed=%llu "
+    std::printf("srv : accepted=%llu rejected=%llu closed=%llu "
                 "accept_errors=%llu fd_drops=%llu fd_system=%llu open=%zu\n",
                 (unsigned long long)st.accepted.load(),
                 (unsigned long long)st.rejected.load(),
@@ -241,7 +241,7 @@ int main(int argc, char** argv) {
                 (unsigned long long)st.accept_errors.load(),
                 (unsigned long long)st.fd_exhausted_drops.load(),
                 (unsigned long long)st.fd_exhausted_system.load(),
-                server.connection_count());
+                srv.conn_count());
 
     int status = 0;
     ::waitpid(child, &status, 0);
@@ -292,7 +292,7 @@ int main(int argc, char** argv) {
               "the listener accepted again after descriptors were freed");
     }
 
-    server.stop();
+    srv.stop();
     if (drops > 0)
         std::printf("   emfile probe: %d failure(s)\n", failures);
     return failures ? 1 : 0;

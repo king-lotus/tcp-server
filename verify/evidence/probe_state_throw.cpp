@@ -43,9 +43,9 @@
 #include <string>
 #include <thread>
 
-#include "tcp-server-mt.h"
+#include "tcp-server.h"
 
-using industrial::MultiReactorServer;
+using tcp_server::MultiReactorServer;
 
 namespace {
 

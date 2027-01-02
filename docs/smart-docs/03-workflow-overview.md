@@ -39,19 +39,20 @@ sequenceDiagram
     K-->>A: new fd
     A->>A: count, byte budget, per-IP cap?
     Note over A: if over any ceiling, close fd and count rejected
-    A->>K: TCP_NODELAY, SO_KEEPALIVE, keepalive timers
-    A->>A: getnameinfo into peer string and per-IP key
+    Note over A: listener options inherited (probed once); IPv4 peer string formatted directly
     A->>A: pick_reactor, round-robin
-    A->>R: new_conn_task with ownership of the fd
-    R->>R: build connection, both ring buffers
-    R->>R: insert into the id-keyed conn map
+    A->>R: new_conn_task batch with fd ownership (accepted_ms stamped)
+    R->>R: build connection, both ring buffers; last_recv_ms = accepted_ms
+    R->>R: env_.host.connection_opened → insert into shard map
     R->>App: conn_state_handler(id, peer, true)
 ```
 
 The accepting thread hands the descriptor over in a task and keeps no reference
 to it. If the target reactor's queue is full, the task is rejected and the
 descriptor closed there — the application never learns about a connection it
-cannot write to.
+cannot write to. `connection_opened` is a `reactor_host` call: under `server` it
+inserts into the sharded map and returns true; a custom host that returns false
+has the connection rolled back (with a close notification to the host).
 
 ## Workflow 2 — Reading a frame
 
@@ -165,6 +166,7 @@ sequenceDiagram
     participant C as Control thread
     participant A as Accept thread
     participant R as Reactors
+    participant P as handler_pool
     participant K as Kernel
 
     C->>A: accepting = false, wake, join
@@ -173,7 +175,9 @@ sequenceDiagram
     C->>R: request stop, wake, join
     R->>R: close every remaining connection, aborted
     R->>R: publish final counters, cleanup
-    C->>C: clear conn shards, mark lifecycle stopped
+    C->>C: clear conn shards
+    C->>P: handlers_.stop(): flag, join workers, drop queued tasks
+    C->>C: destroy reactor objects, mark lifecycle stopped
 ```
 
 `stop_gracefully(ms)` is the same sequence preceded by a drain window: stop
@@ -190,7 +194,7 @@ flowchart LR
     Parse -->|PONG| Drop["consumed"]
     Parse -->|"DATA / unknown"| Handler["message handler"]
     Handler -->|"send_to on owner"| WB["wbuf"]
-    Handler -->|"offload"| Pool["handler pool"]
+    Handler -->|"offload"| Pool["handler_pool<br/>FIFO per conn_id + ready list"]
     Pool -->|"send_to cross-thread"| Queue["reactor queue"]
     Queue --> WB
     Pong --> WB
@@ -201,7 +205,7 @@ flowchart LR
 
 | Knob | Measures | Effect when exceeded |
 |---|---|---|
-| `idle_timeout_ms` | Time since the last byte received | Connection aborted, `idle_timeouts` |
+| `idle_timeout_ms` | Time since `max(last_recv_ms, last_drain_progress_ms)` (initialised to `accepted_ms` at registration) | Connection closed gracefully on expiry, `idle_timeouts` |
 | `frame_assembly_timeout_ms` | Time since the first byte of the current frame | Connection aborted, `frame_assembly_timeouts` |
 | `close_linger_ms` | Time since the close was parked (drain + FIN + peer's FIN) | Connection aborted, `aborted` |
 | `tick_ms` | Granularity of all three deadlines | A deadline can fire up to one tick late; `start()` warns |

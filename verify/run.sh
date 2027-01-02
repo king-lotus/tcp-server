@@ -14,6 +14,16 @@
 #                   proven fixed rather than merely not observed.
 #   ENABLE_TSAN=1   rebuild under ThreadSanitizer, which is what every published
 #                   race in this file ultimately needed.
+#   SKIP_PLAIN=1    skip the plain build and run, for parallel CI jobs where
+#                   each matrix leg runs exactly one configuration on its own
+#                   runner. Requires ENABLE_ASAN=1 and/or ENABLE_TSAN=1.
+#                   Default 0.
+#                   Pre-checks (cpplint, FSM generator, hook privacy) still run.
+#   SKIP_PRECHECK=1 skip cpplint, the FSM generator check and the hook privacy
+#                   probe; used by the build/test matrix legs because a
+#                   separate precheck leg runs them once. Default 0.
+#   PRECHECK_ONLY=1 run only those pre-checks and exit; no build or tests.
+#                   Default 0. Cannot be combined with SKIP_PRECHECK=1.
 #   ENABLE_SLOW=1   also run the EMFILE probe, a separate kernel-behaviour
 #                   assertion with its own timeout. CI calls its script
 #                   directly instead of rerunning the matrix here.
@@ -23,6 +33,10 @@
 # that folding it into the default pass would stop people running it.
 #
 # Idempotent: safe to rerun; the toolchain install is skipped once g++ exists.
+# Parallel invocations on the SAME machine must each set their own
+# VERIFY_OUT_DIR: binaries and gen_conn_fsm share fixed names inside $out, and
+# concurrent suites that pick ports via harness::free_port() can race between
+# its close and re-bind.
 set -euo pipefail
 
 # Directory of this script -> project root (one level up from verify/).
@@ -57,7 +71,7 @@ base_flags=(-std=c++17 -Wall -Wextra -Wpedantic -Wshadow -pthread -Iinclude
 # checked-in oracle at the branch point (8d55d8f). #pragma once is path-based,
 # so the two files can coexist inside separate namespaces.
 fsm_flags=("${base_flags[@]}"
-           -DNEWH='"tcp-server-mt.h"' -DOLDH='"tcp-server-mt.prev.h"')
+           -DNEWH='"tcp-server.h"' -DOLDH='"tcp-server-mt.prev.h"')
 
 # The test uses the same switches to build, so both must agree on the macro or
 # the harness silently compiles itself away. It cannot: fault_injection.cpp
@@ -70,6 +84,8 @@ build() {
     g++ "${base_flags[@]}" "$@" verify/suites/ping_pong.cpp -o "$out/ping_pong"
     g++ "${base_flags[@]}" "$@" verify/suites/send_results.cpp -o "$out/send_results"
     g++ "${base_flags[@]}" "$@" verify/suites/backpressure.cpp -o "$out/backpressure"
+    g++ "${base_flags[@]}" "$@" verify/suites/task_budget.cpp -o "$out/task_budget"
+    g++ "${base_flags[@]}" "$@" verify/suites/lazy_buffers.cpp -o "$out/lazy_buffers"
     g++ "${base_flags[@]}" "$@" verify/suites/fault_injection.cpp \
         -o "$out/fault_injection"
     g++ "${base_flags[@]}" "$@" verify/suites/reactor_spread.cpp -o "$out/reactor_spread"
@@ -82,10 +98,28 @@ build() {
         -o "$out/tcp_server_fsm_test"
     g++ "${base_flags[@]}" "$@" verify/suites/latency_histograms.cpp \
         -o "$out/latency_histograms"
+    g++ "${base_flags[@]}" "$@" verify/suites/sweep_slices.cpp \
+        -o "$out/sweep_slices"
+    g++ "${base_flags[@]}" "$@" verify/suites/sweep_cursor.cpp \
+        -o "$out/sweep_cursor"
+    g++ "${base_flags[@]}" "$@" verify/suites/write_through.cpp \
+        -o "$out/write_through"
+    g++ "${base_flags[@]}" "$@" verify/suites/review_stress.cpp \
+        -o "$out/review_stress"
+    g++ "${base_flags[@]}" "$@" verify/suites/io_backend.cpp \
+        -o "$out/io_backend"
+    g++ "${base_flags[@]}" "$@" verify/suites/io_backend_policy.cpp \
+        -o "$out/io_backend_policy"
+    g++ "${base_flags[@]}" "$@" verify/suites/reactor_isolated.cpp \
+        -o "$out/reactor_isolated"
+    g++ "${base_flags[@]}" "$@" verify/suites/handler_pool.cpp \
+        -o "$out/handler_pool"
+    g++ "${base_flags[@]}" "$@" verify/suites/settings_snapshot.cpp \
+        -o "$out/settings_snapshot"
     # The seam suite selects its policy in this TU only; a second
     # policy in the same binary would be an ODR violation.
     g++ "${base_flags[@]}" "$@" \
-        -DTCP_SERVER_SYSCALL_POLICY=industrial::seam_policy \
+        -DTCP_SERVER_SYSCALL_POLICY=tcp_server::seam_policy \
         verify/suites/syscall_seam.cpp -o "$out/syscall_seam"
 }
 
@@ -116,6 +150,8 @@ run_all() {
                    "ping_pong:$out/ping_pong" \
                    "send_results:$out/send_results" \
                    "backpressure:$out/backpressure" \
+                   "task_budget:$out/task_budget" \
+                   "lazy_buffers:$out/lazy_buffers" \
                    "fault_injection:$out/fault_injection" \
                    "reactor_spread, default reactors:$out/reactor_spread" \
                    "reactor_spread, RS_REACTORS=2:env RS_REACTORS=2 $out/reactor_spread" \
@@ -126,6 +162,15 @@ run_all() {
                    "frame_codec:$out/frame_codec" \
                    "tcp_server_fsm_test:$out/tcp_server_fsm_test" \
                    "latency_histograms:$out/latency_histograms" \
+                   "sweep_slices:$out/sweep_slices" \
+                   "sweep_cursor:$out/sweep_cursor" \
+                   "write_through:$out/write_through" \
+                   "review_stress:$out/review_stress" \
+                   "io_backend:$out/io_backend" \
+                   "io_backend_policy:$out/io_backend_policy" \
+                   "reactor_isolated:$out/reactor_isolated" \
+                   "handler_pool:$out/handler_pool" \
+                   "settings_snapshot:$out/settings_snapshot" \
                    "syscall_seam:$out/syscall_seam"; do
         local name="${attempt%%:*}"
         local cmd="${attempt#*:}"
@@ -139,6 +184,13 @@ run_all() {
 }
 
 overall=0
+
+if [ "${PRECHECK_ONLY:-0}" = "1" ] && [ "${SKIP_PRECHECK:-0}" = "1" ]; then
+    echo "PRECHECK_ONLY=1 and SKIP_PRECHECK=1 are mutually exclusive" >&2
+    exit 1
+fi
+
+if [ "${SKIP_PRECHECK:-0}" != "1" ]; then
 
 # ---- cpplint -------------------------------------------------------------
 # Two things here are traps and both cost real time when missed.
@@ -176,14 +228,14 @@ run_cpplint() {
     fi
     echo "  control: $control findings, as expected"
 
-    if [ ! -r include/tcp-server-mt.h ]; then
-        echo "  [FAIL] include/tcp-server-mt.h is not readable"
+    if [ ! -r include/tcp-server.h ]; then
+        echo "  [FAIL] include/tcp-server.h is not readable"
         return 1
     fi
     # Not --quiet: cpplint 2.x suppresses its "Done processing" line under
     # --quiet, and that line is what distinguishes a clean file from one the
     # tool never opened.
-    out=$(python3 -m cpplint include/tcp-server-mt.h 2>&1)
+    out=$(python3 -m cpplint include/tcp-server.h 2>&1)
     case "$out" in
         *Traceback*|*"No such file"*|*"command not found"*)
             echo "  [FAIL] cpplint did not run:"
@@ -194,15 +246,15 @@ run_cpplint() {
     # cpplint prints this line whenever it actually processed the file, so its
     # absence is the only thing that tells the two apart.
     case "$out" in
-        *"Done processing include/tcp-server-mt.h"*) ;;
+        *"Done processing include/tcp-server.h"*) ;;
         *)
-            echo "  [FAIL] cpplint did not process include/tcp-server-mt.h:"
+            echo "  [FAIL] cpplint did not process include/tcp-server.h:"
             printf '%s\n' "$out" | tail -5
             return 1 ;;
     esac
     total=$(printf '%s\n' "$out" | sed -n 's/^Total errors found: //p')
     [ -z "$total" ] && total=0     # printed only when the count is non-zero
-    printf '  tcp-server-mt.h: %s findings\n' "$total"
+    printf '  tcp-server.h: %s findings\n' "$total"
     [ "$total" -eq 0 ]
 }
 
@@ -218,7 +270,7 @@ run_generator_check() {
     g++ -std=c++17 -O1 -Iinclude -Iverify/support \
         tools/gen_conn_fsm.cpp -o "$out/gen_conn_fsm" || return 1
     "$out/gen_conn_fsm" --check \
-        --header include/tcp-server-mt.h \
+        --header include/tcp-server.h \
         --cases verify/suites/conn_fsm_cases.inc \
         --doc docs/conn-fsm.md
 }
@@ -234,8 +286,23 @@ if ! bash verify/evidence/probe_test_hooks_private.sh; then
 fi
 echo
 
-build "plain"
-run_all "plain" || overall=1
+fi  # SKIP_PRECHECK
+
+if [ "${PRECHECK_ONLY:-0}" = "1" ]; then
+    echo "precheck-only: pre-checks $([ "$overall" -eq 0 ] && echo passed || echo FAILED)"
+    exit "$overall"
+fi
+
+if [ "${SKIP_PLAIN:-0}" = "1" ] && [ "${ENABLE_ASAN:-0}" != "1" ] &&
+   [ "${ENABLE_TSAN:-0}" != "1" ]; then
+    echo "SKIP_PLAIN=1 requires ENABLE_ASAN=1 and/or ENABLE_TSAN=1: refusing to run zero test configurations" >&2
+    exit 1
+fi
+
+if [ "${SKIP_PLAIN:-0}" != "1" ]; then
+    build "plain"
+    run_all "plain" || overall=1
+fi
 
 if [ "${ENABLE_ASAN:-0}" = "1" ]; then
     # -fno-sanitize=vptr: the vptr check false-positives on make_shared's

@@ -1,7 +1,7 @@
 // verify/support/syscall_seam_policy.h -- the test half of the syscall seam.
 //
-// Include this BEFORE tcp-server-mt.h (or harness.h, which includes it), and
-// define TCP_SERVER_SYSCALL_POLICY to industrial::seam_policy first. The header
+// Include this BEFORE tcp-server.h (or harness.h, which includes it), and
+// define TCP_SERVER_SYSCALL_POLICY to tcp_server::seam_policy first. The header
 // then aliases syscall_policy to this type in every translation unit that
 // makes up the test binary -- one policy per binary, never per TU.
 //
@@ -26,7 +26,7 @@
 #include <atomic>
 #include <cerrno>
 
-namespace industrial {
+namespace tcp_server {
 
 struct seam_policy {
     static std::atomic<int> recv_errno;
@@ -167,4 +167,4 @@ inline std::atomic<uint64_t> seam_policy::epoll_ctl_calls{0};
 inline std::atomic<uint64_t> seam_policy::accept4_calls{0};
 inline std::atomic<uint64_t> seam_policy::wake_writes{0};
 
-}  // namespace industrial
+}  // namespace tcp_server

@@ -36,21 +36,21 @@ mkdir -p /tmp/dti_before/verify/evidence /tmp/dti_after/verify/evidence
 # fails -- so ask which one exists instead of assuming. A probe that only works
 # on half the history is a probe that quietly stops being evidence.
 hdr_in() {
-  for p in include/tcp-server-mt.h tcp-server-mt.h; do
+  for p in include/tcp-server.h include/tcp-server-mt.h tcp-server.h tcp-server-mt.h; do
     if git cat-file -e "$1:$p" 2>/dev/null; then printf '%s' "$p"; return 0; fi
   done
-  echo "check_doTick_invariant: no tcp-server-mt.h in $1" >&2
+  echo "check_doTick_invariant: no tcp-server.h in $1" >&2
   return 1
 }
 HDR_BEFORE=$(hdr_in "$BEFORE_REF") || exit 9
-HDR_AFTER=include/tcp-server-mt.h
-[ -f "$HDR_AFTER" ] || HDR_AFTER=tcp-server-mt.h
+HDR_AFTER=include/tcp-server.h
+[ -f "$HDR_AFTER" ] || HDR_AFTER=tcp-server.h
 
-git show "$BEFORE_REF:$HDR_BEFORE" > /tmp/dti_before/tcp-server-mt.h || exit 9
-cp "$PROJ/$HDR_AFTER"              /tmp/dti_after/tcp-server-mt.h
+git show "$BEFORE_REF:$HDR_BEFORE" > /tmp/dti_before/tcp-server.h || exit 9
+cp "$PROJ/$HDR_AFTER"              /tmp/dti_after/tcp-server.h
 
 for label in before after; do
-  python3 "$INJ" /tmp/dti_$label/tcp-server-mt.h /tmp/dti_$label/tcp-server-mt.h || exit 9
+  python3 "$INJ" /tmp/dti_$label/tcp-server.h /tmp/dti_$label/tcp-server.h || exit 9
   mkdir -p /tmp/dti_$label/verify/evidence
   cp "$SRC" /tmp/dti_$label/verify/evidence/ || exit 9
   # -I. matters now: the sources include the header by bare name, and the copy

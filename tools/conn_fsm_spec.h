@@ -1,6 +1,6 @@
 // tools/conn_fsm_spec.h -- the specification of the connection state machine.
 //
-// This is the five-axis machine exactly as it stood in tcp-server-mt.h before
+// This is the five-axis machine exactly as it stood in tcp-server.h before
 // the states were made a closed enum (conn_state_id): the same state struct, the
 // same transition functions, relocated verbatim and renamed (conn_state ->
 // state, conn_sm -> sm). It is not shipped: it is the oracle the generator
@@ -18,21 +18,21 @@
 // generated region of the header exists. A different header can be named with
 // -DCONN_FSM_HEADER.
 #ifndef CONN_FSM_HEADER
-#define INDUSTRIAL_CONN_FSM_VOCABULARY_ONLY
-#define CONN_FSM_HEADER "../include/tcp-server-mt.h"
+#define TCP_SERVER_CONN_FSM_VOCABULARY_ONLY
+#define CONN_FSM_HEADER "../include/tcp-server.h"
 #endif
 #include CONN_FSM_HEADER
 
 namespace conn_fsm_spec {
 
-using industrial::close_action;
-using industrial::close_round;
-using industrial::close_step;
-using industrial::conn_facts;
-using industrial::conn_phase;
-using industrial::drain_outcome;
-using industrial::read_mode;
-using industrial::read_resume;
+using tcp_server::close_action;
+using tcp_server::close_round;
+using tcp_server::close_step;
+using tcp_server::conn_facts;
+using tcp_server::conn_phase;
+using tcp_server::drain_outcome;
+using tcp_server::read_mode;
+using tcp_server::read_resume;
 
 struct state {
     conn_phase  phase = conn_phase::open;

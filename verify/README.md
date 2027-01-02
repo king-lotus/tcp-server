@@ -1,6 +1,6 @@
 # verify/ — Linux 验证套件
 
-这个目录只做一件事：**在真 Linux 上把 `tcp-server-mt.h` 编译出来并跑起来**。没有第二套
+这个目录只做一件事：**在真 Linux 上把 `tcp-server.h` 编译出来并跑起来**。没有第二套
 「宿主侧编译检查」：头文件依赖 `epoll` + `eventfd`，能编译它的机器就是能运行它的机器。
 
 ```bash
@@ -12,7 +12,29 @@ bash verify/run.sh        # 默认配置；ENABLE_ASAN=1 / ENABLE_TSAN=1 追加�
 - **运行时行为**：关闭语义、背压、空闲判定、故障注入、`send_to` 的每一种回答
 - race 与内存错误：ASan + UBSan、TSan 各跑一整套
 - 头文件被多个翻译单元包含时的 ODR/重复定义问题
-- syscall seam 的六条失败路径：用编译期 policy 一次性注入 `recv` / `sendmsg` / `shutdown` / `epoll_ctl` / `accept4` 的 errno，断言原有计数与 FIN/RST 行为，不再依赖 fork 或降 rlimit
+- syscall seam 的失败注入与唤醒计数：用编译期 policy 一次性注入 `recv` / `sendmsg` / `shutdown` / `epoll_ctl` / `accept4` 的 errno，并统计 eventfd `wake_write` 的调用次数，断言原有计数与 FIN/RST 行为，不再依赖 fork 或降 rlimit
+
+## 延迟与 sweep 套件
+
+- `sweep_slices.cpp`：T1 在 3000 / 600 条空闲连接上断言期限不早于超时、不晚于
+  一个 tick（sanitizer 下放宽），并检查单切片访问数不再接近全表；T2 在 10 ms
+  tick 下做连接 churn，断言无泄漏；T3 用 5500 条连接验证超出预分配表后仍被完整清扫。
+- `sweep_cursor.cpp`：直接驱动 `sweep_cursor`（真实 `conn_table`，不开 socket）：
+  一个 cycle 每条连接恰好访问一次、切片数按计划、到期时间按周期分散；切片超调不
+  超过一条桶链；插入触发 rehash 后 cycle 重启且不丢连接；空表完成一个 cycle；
+  cap 受限（31250 条连接 / tick 8 ms）时规划全部 31 个切片并把它们分散到每个
+  毫秒槽，而不是堆在 tick 边界。
+- `write_through.cpp`：FIN 紧跟请求、4 KiB 窗口下写不完的回复、分段到达的帧、
+  同时突发；断言每个请求都被回答、没有回复滞留。
+- `review_stress.cpp`：零拷贝 payload 跨 ring 回绕的逐字节校验；空闲 reactor 上
+  的 eventfd 合并唤醒不丢通知。
+- `io_backend.cpp`：直接验证默认 `epoll_io_backend` 的中性读写/挂断事件、tag 保留、
+  wake/drain 与 close 语义。
+- `io_backend_policy.cpp`：在包含头文件前定义 `TCP_SERVER_IO_BACKEND`，用 recording
+  backend 跑真实服务器，断言 open/add/mod/del/wait/wake/drain/close 都经过替换类型。
+
+1/8/16/32/64 ms 追赶预算的实测、16 ms 波动的原因和切片大小实验见
+[docs/deadline-sweep.md](../docs/deadline-sweep.md)。
 
 The FSM suite is the one that opens no sockets. It compiles
 the working-tree `conn_machine` and the checked-in `tcp-server-mt.prev.h`
@@ -80,7 +102,7 @@ g++ -std=c++17 -Wall -Wextra -pthread \
 
 这些开关现在是服务器的**私有成员**：类定义不再随宏变化（两个编译单元对同一个
 类有不同定义是 ODR 违规），而"总是存在"不等于"谁都能碰"——只有 `harness.h` 里
-的 `industrial::test_access`（服务器声明的友元）能扳动它们。原来那个
+的 `tcp_server::test_access`（服务器声明的友元）能扳动它们。原来那个
 `INDUSTRIAL_TCP_TESTING` 宏因此失去意义，已删除；私有性本身由
 `verify/evidence/probe_test_hooks_private.sh` 守住（直接访问必须编译失败），
 `verify/run.sh` 每次都会执行它。
@@ -165,7 +187,7 @@ tick sweep。
 3. **流水线本身没在编译** → 宿主 shell 的 PATH 被上层包装脚本弄坏（`ls` / `tr` / `head` 全部
    command not found）时输出为空，而"输出为空"和"零诊断"长得一样。做法：只要调用方式变了、
    或距上次成功过了很久，先编译一个故意写错的**对照文件**，确认它报出精确行号且 exit 1。
-4. **测试抓错了连接。** B 用例用 `connection_ids().front()` 取 id，而当时 `conns_` 里有一条本该
+4. **测试抓错了连接。** B 用例用 `conn_ids().front()` 取 id，而当时 `conns_` 里有一条本该
    消失的连接 —— 于是它关了**错误**的套接字，下面每条断言都在对一个没人测试的连接通过。
    本该抓到丢失应答的用例，正在丢应答的同时报告成功（P0-6 之所以藏了那么久）。现在：
    记录连接前的 id 集合，只认可连接之后新出现的那个。

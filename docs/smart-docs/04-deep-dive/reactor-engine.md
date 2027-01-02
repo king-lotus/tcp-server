@@ -2,12 +2,30 @@
 
 ## Overview
 
-`sub_reactor` is where the library actually runs. One instance per reactor
-thread, each owning an `epoll` set, an `eventfd` for cross-thread wakeups, a map
-from `conn_id` to `shared_ptr<connection>`, a 64 KiB scratch buffer, and a task
-queue guarded by one mutex. Events carry the connection id in
-`epoll_event.data.u64` (0 is the wake fd), so a stale event for a retired
-connection fails the map lookup instead of acting on a recycled descriptor.
+`reactor` is where the library actually runs. One instance per reactor
+thread, each owning an `epoll` set (via `io_backend`), an `eventfd` for
+cross-thread wakeups, a map from `conn_id` to `shared_ptr<connection>`, a
+scratch buffer, buffer pools for its ring buffers, and a task queue guarded by
+one mutex. Events carry a tag in `epoll_event.data.u64` (0 is the wake fd), so a
+stale event for a retired connection fails the map lookup instead of acting on
+a recycled descriptor.
+
+A reactor holds a `reactor_env env_` member instead of a `server*` pointer:
+
+- `reactor_settings settings` — a resolved value snapshot taken when
+  `server::make_reactor_env()` constructs the reactor. `reactor::start()` sizes
+  its buffer pools and queue cap from this snapshot, and reads limits such as
+  `allow_unknown_frame_types` and `max_pending_bytes` from `env_.settings`.
+- `reactor_host& host` — cold-path callbacks into the owner:
+  `connection_opened`, `connection_closed`, `reactor_failed`, `stop_requested`.
+  `server` implements it privately; tests supply a fake host.
+- `server_stats& stats`, the three handler references, `run_view run` (atomic
+  references behind `is_running()`), `reactor_faults faults` and
+  `const std::atomic<reactor_slot*>& slots` — references into owner storage
+  that must outlive the `reactor` object itself, not merely its `loop()`.
+- `const void* owner` — the non-null identity passed to `callback_scope`, so
+  `in_callback_of(env_.owner)` and `stop()` from a callback work without
+  knowing the owner's type.
 
 Everything else in the header exists to feed it, configure it, or report on it.
 
@@ -44,12 +62,22 @@ flowchart TB
 
 ## Key files
 
-- **`include/tcp-server-mt.h`** — everything: `sub_reactor::loop` (event loop),
-  `handle_read` / `parse_frames` (ingest), `handle_write` /
-  `drain_wbuf_to_socket` (egress), `do_tick` (timers), `close_conn` /
-  `park_close` / `teardown_closed` (lifetime), `process_pending` (task queue).
+- **`include/tcp-server.h`** — everything: `reactor_env` / `reactor_host`,
+  `reactor::loop` (event loop), `handle_read` / `parse_frames` (ingest),
+  `handle_write` / `drain_wbuf` (egress), `do_tick` (timers), `close_conn` /
+  `park_close` / `teardown_closed` (lifetime), `process_pending` (task queue),
+  `handler_pool` (offload pool), and `server::make_reactor_env` (how `server`
+  wires a reactor).
 - **`verify/suites/close_semantics.cpp`** — the suite that pins the close machinery.
 - **`verify/suites/backpressure.cpp`** — queue fan-out and the refusal paths.
+- **`verify/suites/reactor_isolated.cpp`** — drives a real `reactor` with a fake
+  `reactor_host` and no `server` (I1–I13), covering echo, cross-thread send,
+  close and RST, failure and stop requests via the host, run-flag shutdown,
+  `reactor_settings` snapshot values, admission rollback, null-owner safety and
+  handoff-time idle clock.
+- **`verify/suites/handler_pool.cpp`** and **`verify/suites/settings_snapshot.cpp`**
+  — pool behaviour standalone and through `server` (P1–P10, S1–S2), and proof
+  that `server`'s resolved settings reach the reactor through `reactor_env`.
 
 ## Implementation details
 
@@ -92,18 +120,30 @@ Two paths reach the drain. On the owning reactor, `send_to` writes directly into
 and the owner drains it after `process_pending`. Both paths count at the same
 point, which is why the two cannot disagree.
 
-### Task queue
+### Task and connection queues
 
-Cross-thread work is a `std::variant` over six task types — new connection,
-send, close, finish-peer-closed, drain-input, park-close — dispatched through a
-table built from the variant's own alternative list. A task type without a
-handler fails to compile, and a reordered table is not representable.
+Cross-thread work is split into two queues behind the same `pending_mutex_`:
 
-The queue is per reactor, and its capacity scales with the connections that
-reactor can be asked to serve, because a broadcast to every connection lands
-entirely on one queue at a time. Data frames stop 64 slots short of the cap;
-that reserve is what lets close/drain/park/new-connection tasks still be
-admitted while a reply flood has filled the rest.
+- `pending_tasks_` holds `timed_task{queue_task, enqueued_at}`, where
+  `queue_task` is a `std::variant` over five task types — send, close,
+  finish-peer-closed, drain-input, park-close — dispatched through a table built
+  from the variant's own alternative list. A task type without a handler fails
+  to compile, and a reordered table is not representable.
+- `pending_conns_` holds `new_conn_task` (`fd_guard`, peer, id, `admission_ticket`,
+  `accepted_ms`). `server`'s accept path hands batches to
+  `submit_new_connections`; a standalone host (or test) can hand one socket to
+  `submit_new_connection`, which stamps `accepted_ms = now_ms()` at submission
+  so handoff latency is never charged to the peer's idle deadline. Registration
+  later initialises `last_recv_ms` from `accepted_ms`.
+
+Both share one capacity per reactor, which scales with the connections that
+reactor can be asked to serve (`max_connections / reactor_run_count` with a
+floor, using the construction-time snapshot's `reactor_run_count`), because a
+broadcast to every connection lands entirely on one queue at a time. Data
+frames stop 64 slots short of the cap; that reserve is what lets
+close/drain/park/new-connection tasks still be admitted while a reply flood has
+filled the rest. New connections also check `env_.run.running()` and
+`running_` before enqueueing.
 
 ### Read backpressure
 
@@ -143,55 +183,84 @@ running underneath it.
 ### Failure handling inside the loop
 
 A throw from anywhere in the iteration is caught at loop scope, and a
-non-`EINTR` `epoll_wait` failure takes the same path: the reactor marks itself
-dead, counts `reactor_failures`, stops accepting submissions, and exits after
-`cleanup("reactor failure")` resets every connection it still owned. That
-cleanup is the quarantine: the reactor is no longer picked for new connections,
-and the accept thread joins it (closing its epoll fd and eventfd) on its next
-pass.
+non-`EINTR` backend `wait` failure calls `env_.host.reactor_failed(this)` and
+breaks immediately (a throw reaches `reactor_failed` in the `catch` block).
+Either way the loop then publishes final stats, sets `running_ = false` under
+`pending_mutex_` so submissions are refused, and runs `cleanup(...)` which
+aborts (RST) every connection it still owns. The close-reason string is
+`"reactor failure"` if `dead_` is set — which `server::on_reactor_failed` sets —
+and `"server shutdown"` otherwise; both paths reset the sockets. The reactor
+itself never sets `dead_` and never increments `reactor_failures`: failure
+policy (count it, quarantine, decide whether it was the last live one) belongs
+to the host. What `reactor_failed` means is therefore the host's decision:
 
-The failure is not fatal by itself. `live_reactors_` is an atomic count set to
-the full reactor-set size before any reactor thread starts (a refused `start()`
-is subtracted back); `on_reactor_failed()` decrements it and only the decrement
-that returns 1 raises the server's failed flag. Until then
-`is_running()` stays true and the surviving reactors keep serving. The accept
-thread's own failure is still fatal, as is the last live reactor's. The
-lifecycle state is deliberately left alone, so a concurrent `start()` verdict is
-never rewritten by a worker crash. Close-side callbacks are narrower: each
-invocation is caught separately, counted in `callback_exceptions`, and does not
-suppress the other notification.
+- Under `server`, `on_reactor_failed` publishes `dead_` (on the reactor and its
+  `reactor_slot`, clearing `stalled`), increments `reactor_failures`,
+  decrements `live_reactors_`, and calls `fail()` only if that decrement returns
+  1. `live_reactors_` was set to the reactor-set size before any reactor thread
+  started (a refused `start()` is subtracted back). Until the last reactor
+  fails, `env_.run.running()` stays true and the surviving reactors keep
+  serving. The host wakes the accept thread, which owns reaping: it skips the
+  dead reactor in `pick_reactor()`, joins it via `stop()` (closing its poller
+  and wake fd), and removes it from rotation. The server's lifecycle state is
+  deliberately left alone, so a concurrent `start()` verdict is never rewritten
+  by a reactor crash.
+- Under a test or custom host, `reactor_failed` records the notification and
+  applies whatever policy the host wants (I6 uses a counting fake host and
+  observes `reactor_failures == 0` and `dead_ == false`, with the connection
+  still reset). The reactor's loop also ends whenever `env_.run.running()`
+  turns false or its `stop()` is called, without reporting a failure (I8).
+
+Close-side callbacks are narrower: each invocation is caught separately,
+counted in `callback_exceptions`, and does not suppress the other notification.
+Stop requests go through the same seam: `reactor::stop()` from a callback of
+`env_.owner` (`in_callback_of(env_.owner)`) only calls
+`env_.host.stop_requested()` and returns; on an external thread it stops and
+joins the reactor thread.
 
 ## Dependencies
 
-- **Internal**: `connection`, `ring_buffer`, `server_stats`, `multi_reactor_server`.
-- **External**: `epoll`, `eventfd`, `accept4`, `recv`, `sendmsg`, `shutdown`,
-  `setsockopt`, `clock_gettime` via `steady_clock`.
+- **Internal**: `connection`, `ring_buffer`, `server_stats` (by reference),
+  `reactor_env` / `reactor_host` / `reactor_settings` / `run_view` /
+  `reactor_faults`, `callback_scope`, `buffer_pool`, `sweep_cursor`.
+  It does **not** depend on `server` (only `friend class server` for
+  `server`'s internal setup and fast-path checks).
+- **External**: `epoll`/`eventfd` through `io_backend` by default, `recv`,
+  `sendmsg`, `shutdown`, `setsockopt`, `clock_gettime` via `steady_clock`.
+  `accept4` belongs to `server`'s accept thread, not to `reactor`.
 
 ## Testing
 
-`verify/suites/close_semantics.cpp` is the suite for this component: it drives FIN and
-RST sequences, close under write backpressure, half-close, counter accuracy and
-`stop_gracefully`. `verify/suites/backpressure.cpp` forces queue-full and credit-limit
-refusals. `verify/suites/reactor_spread.cpp` asserts that connections land on distinct
-reactors. See [`verification.md`](verification.md).
+`verify/suites/close_semantics.cpp` is the suite for close machinery: it drives
+FIN and RST sequences, close under write backpressure, half-close, counter
+accuracy and `stop_gracefully`. `verify/suites/backpressure.cpp` forces
+queue-full and credit-limit refusals. `verify/suites/reactor_spread.cpp` asserts
+that connections land on distinct reactors. `verify/suites/reactor_isolated.cpp`
+drives a reactor without `server`, `verify/suites/handler_pool.cpp` pins the
+pool, and `verify/suites/settings_snapshot.cpp` pins the settings snapshot. See
+[`verification.md`](verification.md).
 
 ## Known gaps
 
-These were found in review and are not fixed at the time of writing. They are
-recorded here because a reader of this document is likely to be the person who
-fixes them.
+These were found in review and are not fixed at the time of writing (except
+those explicitly marked closed). They are recorded here because a reader of
+this document is likely to be the person who fixes them.
 
 1. **Allocation inside `noexcept` functions terminates the process.**
-   `do_tick` builds three vectors of `shared_ptr` per tick, `handler_worker`
-   inserts into a set and a deque, and `stop_gracefully` snapshots connection
-   ids. All three are `noexcept` and none of them guards the allocation, so a
-   `bad_alloc` there ends the whole process instead of one connection or one
-   task.
-2. **`offload` can return `false` after the task was queued.** The push into the
-   per-connection queue, the queue counter increment and the ready-list append
-   are not rolled back if the last one throws. The task stays queued with no
-   worker scheduled for it, and later tasks for the same connection queue behind
-   it.
+   `do_tick` builds three vectors of `shared_ptr` per tick and `stop_gracefully`
+   snapshots connection ids; both are `noexcept` and neither guards the
+   allocation, so a `bad_alloc` there ends the process.
+   ~~`handler_worker` inserting into a set and a deque was a third instance~~ —
+   closed by the extraction into `handler_pool`: `handler_pool::offload` wraps
+   its map/deque allocation in `try`/`catch` and returns `false` on failure, and
+   the worker loop itself performs no throwing allocation per task.
+2. ~~**`offload` can return `false` after the task was queued.**~~ **Closed by
+   the `handler_pool` extraction:** `offload` now increments `queued_` only
+   after `hc.queue.push_back` succeeds, and its `catch` block erases a newly
+   inserted `handler_conn` entry whose queue is still empty. The ready-list
+   links and `in_ready`/`active` flags are plain pointer/bool updates that do
+   not allocate or throw, so a task is never left queued without being
+   reachable on the ready list.
 3. **`stop_gracefully` can report success after an abort.** Its `drained` flag
    only checks that the connection table and the admission count are empty,
    which a linger-expired abort satisfies as well. `stats().aborted` is the only

@@ -44,10 +44,10 @@
 #include <thread>
 #include <vector>
 
-#include "tcp-server-mt.h"
+#include "tcp-server.h"
 
-using industrial::FrameType;
-using industrial::MultiReactorServer;
+using tcp_server::FrameType;
+using tcp_server::MultiReactorServer;
 
 namespace {
 
@@ -83,8 +83,8 @@ int connectTo(uint16_t port) {
 }
 
 std::vector<uint8_t> encode(FrameType type, const void* p, size_t n) {
-    std::vector<uint8_t> f(industrial::FRAME_HEADER_SIZE + n);
-    industrial::encodeFrameInto(f.data(), type, p, n);
+    std::vector<uint8_t> f(tcp_server::FRAME_HEADER_SIZE + n);
+    tcp_server::encodeFrameInto(f.data(), type, p, n);
     return f;
 }
 
@@ -165,7 +165,7 @@ void probeFramesSent() {
     server.setMessageHandler([&](uint64_t id, const uint8_t*, size_t) {
         const std::string blob(32 * 1024, 'y');
         for (int i = 0; i < 512; ++i) {
-            if (server.sendTo(id, blob.data(), blob.size()) != industrial::SendResult::Ok) break;
+            if (server.sendTo(id, blob.data(), blob.size()) != tcp_server::SendResult::Ok) break;
             replies.fetch_add(1);
         }
     });

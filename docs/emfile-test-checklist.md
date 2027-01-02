@@ -2,8 +2,8 @@
 
 Status: **implemented, with the baseline rows kept for comparison** · 2026-11-22.
 Target: the `EMFILE` branch reached from `accept_loop()` (now
-`salvage_descriptor_exhaustion()`). The change is in
-`include/tcp-server-mt.h` (landed in `33f0479`), and the probe is
+`salvage_fd_exhaustion()`). The change is in
+`include/tcp-server.h` (landed in `33f0479`), and the probe is
 `verify/evidence/probe_emfile.cpp`. It is driven by
 `verify/evidence/run_emfile.sh`, which CI runs in a separate step and which a
 local run can add with `ENABLE_SLOW=1 bash verify/run.sh`. The pre-change rows
@@ -21,7 +21,7 @@ by the library and the exhaustion never happens.
 
 ```c
 struct rlimit rl{64, 64};
-setrlimit(RLIMIT_NOFILE, &rl);   // both halves; before multi_reactor_server
+setrlimit(RLIMIT_NOFILE, &rl);   // both halves; before server
 ```
 
 ## A. Preconditions
@@ -34,7 +34,7 @@ setrlimit(RLIMIT_NOFILE, &rl);   // both halves; before multi_reactor_server
   (64 is enough: a server needs ~13 descriptors before connections).
 - [ ] **A3** The probe reports, per phase, `stats().accept_errors`,
   `rejected`, `fd_exhausted_drops`, `fd_exhausted_system`, and
-  `connection_count()`.
+  `conn_count()`.
 - [ ] **A4** Build with `-Wall -Wextra -Wshadow`; no new warning.
 
 ## B. Baseline — the defect must be visible before the fix
@@ -63,7 +63,7 @@ checklist proves nothing about the change.
   connect again: the new connection is accepted and an echo round-trip
   succeeds. This proves the spare was re-armed.
 - [ ] **C4 (repeatable)** Loop C1 ten times: ten drops, ten `rejected`, no
-  crash, `connection_count()` returns to the pre-test value.
+  crash, `conn_count()` returns to the pre-test value.
 - [ ] **C5 (no sleep-spin)** During sustained exhaustion the context-switch rate
   is materially lower than the B3 baseline (the spare path makes progress
   instead of sleeping). Record both numbers; a ratio is the evidence.

@@ -3,8 +3,8 @@
 ## What is tcp-server?
 
 `tcp-server` is a TCP server library for Linux shipped as a **single C++17
-header**. An application includes `include/tcp-server-mt.h`, constructs one
-`multi_reactor_server`, installs a message handler, and calls `start()`. There
+header**. An application includes `include/tcp-server.h`, constructs one
+`server`, installs a message handler, and calls `start()`. There
 is no `.cpp` to compile, nothing to link, and no third-party dependency — the
 header is the deliverable, and copying it into a project is the installation
 step.
@@ -25,7 +25,12 @@ predictable behaviour when a peer misbehaves:
   what it owes the peer, sends FIN, and waits a bounded time for the peer's FIN
   before it is torn down.
 - **Keep the reactor free of slow work** without reordering a connection's
-  messages: an optional worker pool runs tasks serially per connection.
+  messages: an optional `handler_pool` runs tasks serially per connection and
+  in parallel across connections.
+- **Keep the reactor decoupled from `server`**: a reactor is built from a
+  `reactor_env` (settings snapshot, callback references, `run_view`, and a
+  `reactor_host&` for cold events), so `server` is one host of a reactor rather
+  than a type a reactor depends on.
 - **Make every loss countable.** Nothing is dropped silently; each counter in
   `server_stats` names the branch that moves it.
 
@@ -35,8 +40,8 @@ predictable behaviour when a peer misbehaves:
 |---|---|
 | Language | C++17, standard library only |
 | I/O model | Level-triggered `epoll`, one `eventfd` per reactor for cross-thread wakeups |
-| Threads | `std::thread`; one accept thread, N reactors (≤ 64), optional handler pool (≤ 64) |
-| Synchronisation | `std::atomic`, `std::shared_mutex` sharded over 16 connection shards, one mutex per reactor queue |
+| Threads | `std::thread`; one accept thread, N reactors (≤ 64), optional `handler_pool` (≤ 64 worker threads) |
+| Synchronisation | `std::atomic`, `std::shared_mutex` over 16 connection shards, one mutex per reactor queue, one mutex + condition variable for `handler_pool` |
 | Syscalls relied on | `epoll_create1`, `epoll_ctl`, `epoll_wait`, `eventfd`, `accept4`, `recv`, `sendmsg` with `MSG_NOSIGNAL`, `shutdown`, `setsockopt`, `getrlimit`/`setrlimit` |
 | Build | `CMakeLists.txt` (INTERFACE target + tests), plus `verify/run.sh` as the authoritative gate |
 | Test toolchains | Plain build, ASan + UBSan, TSan; `cpplint` at 80 columns |
@@ -70,12 +75,12 @@ predictable behaviour when a peer misbehaves:
 ```
 tcp-server/
 ├── include/
-│   └── tcp-server-mt.h          the single deliverable (7,455 lines)
+│   └── tcp-server.h          the single deliverable
 ├── verify/
 │   ├── run.sh                   authoritative Linux gate
-│   ├── suites/                  15 standing suites
+│   ├── suites/                  standing suites (including reactor_isolated, handler_pool, settings_snapshot)
 │   ├── support/                 shared harness and the branch-point oracle
-│   ├── bench/                   4 benchmarks and their scripts
+│   ├── bench/                   benchmarks and their scripts
 │   └── evidence/                one-off probes and scripts, not part of CI
 ├── docs/
 │   ├── architecture-zh.md       design rationale, in Chinese
@@ -91,7 +96,7 @@ tcp-server/
 ## Getting started
 
 ```cpp
-#include "tcp-server-mt.h"      // -I<repo>/include  -std=c++17  -pthread
+#include "tcp-server.h"      // -I<repo>/include  -std=c++17  -pthread
 ```
 
 A complete program — configure, install an echo handler, start, stop — is in
@@ -119,11 +124,18 @@ touches a connection after that. Each **reactor** runs one `epoll` loop over its
 own connections, parses frames, invokes the application's handler on its own
 thread, and owns both ring buffers of every connection it serves.
 
-Cross-thread work — a reply produced by a worker, a close request from the
+Cross-thread work — a reply produced by a pool worker, a close request from the
 application, an offloaded task's result — travels as a task through the target
 reactor's queue, with a single `eventfd` write to wake it. The design keeps all
 per-connection state single-threaded and pushes the cost of sharing to a fixed
 number of sharded containers.
+
+`server` sits on top of those parts rather than inside them: it privately
+implements `reactor_host`, builds each `reactor` with a `reactor_env` snapshot of
+its resolved settings and references, and holds one `handler_pool` for
+`offload()`. Offload tasks run inside a `callback_scope` keyed by an owner
+pointer, so calling `stop()` from a reactor callback, a deferred close callback
+or an offload task all reduce to the same "request stop, never self-join" rule.
 
 [`02-architecture-overview.md`](02-architecture-overview.md) describes the
 layers, the patterns and the decisions behind them;

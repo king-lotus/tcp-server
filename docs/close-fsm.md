@@ -7,10 +7,10 @@ record of why the close protocol was extracted in the first place.
 
 ## Context
 
-The close protocol is the single most fragile part of `include/tcp-server-mt.h`. Nine
+The close protocol is the single most fragile part of `include/tcp-server.h`. Nine
 rounds of review, a reproduced use-after-free, and a bad_alloc-on-close all trace to
 this path. Its state is ten fields of `connection` (377–536) and its transitions are
-nine methods of `sub_reactor` (close_conn 2282, park_close 2310, drain_input_then_close
+nine methods of `reactor` (close_conn 2282, park_close 2310, drain_input_then_close
 2373, finish_peer_closed 1968, try_begin_write_shutdown 1926, teardown_closed 2470,
 discard_pending_output 2249, finish_close 2536, flush_close_callbacks 2543). There is
 no single interface: to reason about one close you must hold the whole struct and the
@@ -183,10 +183,11 @@ Each action maps to one reactor effect. The FSM decides **which**; the reactor d
 | `close_abort` | `teardown_closed(..., graceful=false)` (RST via `SO_LINGER{1,0}`) |
 
 **Request delivery.** `close_connection` counts the request first, then tries
-the reactor queue. If the queue refuses it, `close_wanted` records the request
-on the FSM and `do_tick` performs the same drain-then-close one tick later; the
-close is delayed, not lost. A connection that is already `closing` needs no
-retry. Read-side backpressure is overridden by a close: `drain_input_then_close`
+the reactor queue. If a full queue refuses it, `close_wanted` records the
+request on the FSM and `do_tick` performs the same drain-then-close one tick
+later; the close is delayed, not lost. If the reactor or server has stopped
+accepting instead, the call returns `false` and shutdown cleanup owns the
+teardown. A connection that is already `closing` needs no retry. Read-side backpressure is overridden by a close: `drain_input_then_close`
 and `park_close` resume reading, the drain round sets `draining_input` so the
 high-water pause cannot reapply before the first buffered frame is served. The
 existing `close_input_bytes` budget bounds the drain rounds; after the park,

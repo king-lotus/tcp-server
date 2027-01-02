@@ -29,11 +29,11 @@ flowchart LR
         A["ASan + UBSan"]
         T["TSan under setarch -R"]
     end
-    P --> R["run.sh<br/>17 runs each"]
+    P --> R["run.sh<br/>one run matrix per config"]
     A --> R
     T --> R
     R --> H["harness.h<br/>peer-side client"]
-    H --> S["15 suites<br/>each with main"]
+    H --> S["suite binaries<br/>each with main"]
     R --> L["cpplint<br/>control run, then header"]
 ```
 
@@ -43,10 +43,10 @@ flowchart LR
 |---|---|
 | `verify/run.sh` | The gate: builds each configuration, runs every case with a 180 s (plain) / 300 s (sanitizer) timeout, runs cpplint and the FSM generator check |
 | `verify/support/harness.h` | Peer side shared by all suites: connect, send, split writes, expect a frame, FIN/RST, raw sockets |
-| `verify/suites/*.cpp` | Fifteen suites |
-| `verify/bench/*.cpp` | Four benchmarks |
-| `verify/evidence/` | Twenty one-off probes, written to settle a single claim; not part of CI |
-| `CMakeLists.txt` | INTERFACE target plus 17 `ctest` entries mirroring the suite |
+| `verify/suites/*.cpp` | The standing suites (exact list lives in `run.sh` and `CMakeLists.txt`) |
+| `verify/bench/*.cpp` | Benchmarks; `CMakeLists.txt` builds the `rss`, `rx`, `send`, `floor`, `latency`, `busy_sweep` and `cache_walk` targets under `-DTCP_BUILD_BENCH=ON` |
+| `verify/evidence/` | One-off probes written to settle a single claim, plus long-run evidence scripts; not part of CI |
+| `CMakeLists.txt` | INTERFACE target plus `ctest` entries mirroring `run.sh`'s run matrix |
 | `.github/workflows/c-cpp.yml` | Runs the same three configurations on every push and PR |
 
 ## The standing suites
@@ -60,7 +60,7 @@ flowchart LR
 | `backpressure` | Reactor queue fan-out, reserved control slots, close queued under a reply flood |
 | `fault_injection` | Worker/accept exceptions, deterministic reactor quarantine and the `reactor failure` close reason, restart after failure, rejected configuration, handler throws, queue-refused close, failed-start rollback, partial reactor set, per-reactor stats (including retired slots after a shrinking reactor count and a failed start), the stall watchdog, and the watchdog/quarantine publish interleaving |
 | `reactor_spread` | Round-robin placement, and that it follows the configured reactor count |
-| `config_budget` | Default buffer budget, new admission/watermark validation, ring buffer commit behaviour |
+| `config_budget` | Default buffer budget, buffer-pool slab slot reuse, new admission/watermark validation, ring buffer commit behaviour |
 | `watermark` | Pausing at the high mark, resuming at the low mark, close overrides the pause, assembly-deadline and idle exemptions |
 | `hardening` | Unique ids under churn, close-callback containment, global byte budget, per-IP cap, opt-in `SO_REUSEPORT` |
 | `harness_selftest` | The harness itself: send, split, FIN, RST, timeout, raw sockets |
@@ -68,6 +68,15 @@ flowchart LR
 | `tcp_server_fsm_test` | The closed-enum machine against the branch-point `close_fsm` oracle and the 77-state spec |
 | `syscall_seam` | The compile-time syscall policy seam |
 | `latency_histograms` | Latency sampling under the reactor path |
+| `sweep_slices` | Sliced deadline sweep on 3000 idle connections closes each within one tick of its deadline and none missed, churn without leaks, connect bursts still swept |
+| `sweep_cursor` | Slice planning directly: one visit per connection per cycle, bucket-boundary stop bounds, rehash restarts the cycle, empty table, cap-bound cycles spread slices |
+| `write_through` | FIN right behind a request (reply then orderly close), EPOLLOUT reaching the kernel, frames split across segments under load, simultaneous bursts |
+| `review_stress` | Zero-copy handler payload integrity across ring wrap; coalesced eventfd wakeups never lose a wakeup against an idle reactor |
+| `io_backend` | Default `epoll_io_backend` contract |
+| `io_backend_policy` | `TCP_SERVER_IO_BACKEND` replacement running a `server` on a recording backend |
+| `reactor_isolated` | A real `reactor` driven by a fake `reactor_host` with no `server` (I1–I13): echo/stats, `submit_send`, PING, orderly close vs RST on failure, host `stop_requested` on `stop()` in callbacks (including shutdown teardown), `run_view` shutdown without failure, `reactor_settings` (`allow_unknown_frame_types`), host-declined open rollback, single-socket `submit_new_connection` idle clock at handoff, null `owner` never matching `callback_scope`, `idle_timeouts` unaffected in normal runs |
+| `handler_pool` | `handler_pool` alone and through `server` (P1–P10, S1–S2): per-conn order/exclusion and cross-conn parallelism, queue cap, idempotent `stop()` dropping unstarted work, unstarted pool refusal, `callback_scope` owner identity, task exceptions contained and scope restored, restart after `stop()`, duplicate `start()` refused, worker self-`stop()` joined externally, concurrent `offload` racing `stop()`, `server::offload` forwarding and disabled-pool refusal |
+| `settings_snapshot` | Resolved `reactor_settings` reaching the reactor from `server` (T1–T5): `frame_assembly_timeout_ms = 0` → 5× idle, explicit assembly deadline, `idle_timeout_ms`/`tick_ms` in the sweep, `allow_unknown_frame_types` and `max_pending_bytes` honoured |
 
 Two suites run twice — `close_semantics` at one reactor and at the default, and
 `reactor_spread` at four and at two. A single-reactor run averages away a fault

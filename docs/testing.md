@@ -1,7 +1,8 @@
 # Testing
 
-Fifteen suites, seventeen runs, three configurations. `verify/run.sh` is the
-authority; `CMakeLists.txt` mirrors it for `ctest`. What follows is how a suite
+Three configurations, with every suite run in each and two run twice.
+`verify/run.sh` is the authority (counts live there, not here);
+`CMakeLists.txt` mirrors it for `ctest`. What follows is how a suite
 is written, and why the client half of every one of them now lives in a single
 file.
 
@@ -9,7 +10,7 @@ file.
 
 ```
 bash verify/run.sh                               # plain only
-ENABLE_ASAN=1 ENABLE_TSAN=1 bash verify/run.sh   # 51 configurations
+ENABLE_ASAN=1 ENABLE_TSAN=1 bash verify/run.sh   # all three configurations
 ```
 
 Each run is a separate build: ASan and TSan cannot be linked into one binary, and
@@ -30,7 +31,7 @@ reach the ceiling.
 
 `verify/suites/tcp_server_fsm_test.cpp` is the exception to the socket-based pattern.
 It includes two headers under different paths and namespaces: the working-tree
-`tcp-server-mt.h` (the closed-enum `conn_machine`) and the checked-in
+`tcp-server.h` (the closed-enum `conn_machine`) and the checked-in
 `verify/support/tcp-server-mt.prev.h`, a copy at the branch point where `close_fsm`
 still existed. It re-derives the 77 states from the five rules, checks every
 generated cell against the shipped `transition()`, applies each cell through
@@ -47,6 +48,25 @@ the byte order the reactor used before it, and drives 200000 deterministic
 inputs through the fuzz entry point. `verify/fuzz/decode_header.dict` is the
 word list for running that same entry point under clang's libFuzzer.
 
+### Latency and sweep suites
+
+Four suites cover the tail-latency changes directly. `sweep_slices.cpp`
+asserts that 3000 idle connections (and a 600-connection two-reactor case) are
+closed no earlier than their timeout and no later than one tick plus slack,
+that one slice never visits the whole table, and that churn and a connect burst
+past the pre-sized map leave no unclosed connection. `sweep_cursor.cpp` drives
+the cursor directly over a real `conn_table`: one cycle visits every connection
+exactly once in the planned slices, due times are spaced across the tick, a
+slice's overshoot is bounded by one bucket chain, and a rehash restarts the
+cycle without losing a connection. `write_through.cpp` covers
+a FIN behind a request, replies that cannot be written at once, frames split
+across segments, and simultaneous bursts. `review_stress.cpp` checks zero-copy
+payload integrity across the ring wrap and coalesced eventfd wakeups against an
+idle reactor. The measurements behind the sweep constants — including why
+`k_sweep_catchup_ms` is 8 ms and what changes at 16/32/64 — are in
+[deadline-sweep.md](deadline-sweep.md); `verify/bench/latency.cpp` and
+`verify/bench/busy_sweep.cpp` reproduce them.
+
 The machine is generated. `tools/conn_fsm_spec.h` holds the rules;
 `tools/gen_conn_fsm.cpp` derives the table and rewrites the header's generated
 region, `verify/suites/conn_fsm_cases.inc` and [`docs/conn-fsm.md`](conn-fsm.md) from
@@ -54,7 +74,7 @@ the same run. `--check` exits non-zero when any of the three is stale:
 
 ```bash
 g++ -std=c++17 -O1 tools/gen_conn_fsm.cpp -o gen
-./gen --header include/tcp-server-mt.h \
+./gen --header include/tcp-server.h \
       --cases verify/suites/conn_fsm_cases.inc --doc docs/conn-fsm.md
 ```
 ### The syscall seam
@@ -68,7 +88,7 @@ direct call at `-O0` and less at `-O2`: no virtual, no pointer, no branch, no
 per-server state.
 
 A test binary may replace the whole policy by defining
-`TCP_SERVER_SYSCALL_POLICY` before any include of `tcp-server-mt.h`.
+`TCP_SERVER_SYSCALL_POLICY` before any include of `tcp-server.h`.
 `verify/suites/syscall_seam.cpp` does that with `verify/support/syscall_seam_policy.h`, whose
 knobs are one-shot errnos consumed with `exchange(0)` on the reactor thread.
 That turns five failure paths into ordinary assertions, with no fork, no
@@ -97,6 +117,19 @@ CMake compile this suite as its own target for that reason. Each case asserts
 both that its policy knob was consumed and that the observable result changed,
 so the suite tests the injection path rather than the loopback socket.
 
+### The I/O backend seam
+
+Readiness and wakeups go through `io_backend`, selected at compile time before
+the header is included. The default `epoll_io_backend` forwards `epoll_ctl` and
+the wake write through `syscall_policy`, while `epoll_create1`, `eventfd`,
+`epoll_wait` and the wake read stay inside the backend. `io_event` carries
+backend-neutral `io_read` / `io_write` / `io_error` / `io_hangup` bits and a
+64-bit tag. `verify/suites/io_backend.cpp` tests the default backend directly
+(neutral read/write flags, hangup, tag preservation, wake and close);
+`verify/suites/io_backend_policy.cpp` defines `TCP_SERVER_IO_BACKEND` before the
+header and runs a server on a recording backend, asserting that every open,
+registration, wait, wake, removal and close passed through the replacement.
+
 ### Latency histograms
 
 `config::latency_histograms` is opt-in: three histograms — `loop_lag_us`,
@@ -106,6 +139,29 @@ powers of two in microseconds, with a final `>=1024us` bucket for the long
 tail. `verify/suites/latency_histograms.cpp` asserts the flag-off case (all three
 empty), a sleeping handler's recorded duration, and queue-wait growth while
 the reactor is blocked.
+
+### Reactor isolation and handler pool
+
+A reactor takes everything it needs from a `reactor_env`: a resolved
+`reactor_settings` snapshot, references to `server_stats` and the three
+callbacks, a `run_view`, `reactor_faults`, and a `reactor_host` interface for
+the few cold events (connection opened/closed, reactor failed, stop requested).
+`server` implements `reactor_host` privately; a reactor never names `server`.
+`callback_scope` tracks the owner identity through a thread-local slot, so a
+reactor or a pool worker can ask its owner to stop without knowing its type.
+`reactor_env::owner` must be non-null (null never matches a callback scope),
+and every object referenced by `reactor_env` must outlive the `reactor` itself.
+
+`handler_pool` is the offload pool extracted from `server`: bounded queue,
+per-connection submission order and exclusion, parallel across connections,
+and workers running inside `callback_scope`. `server::offload()` forwards to it.
+Duplicate `start()` while running is refused. `pool.stop()` from one of its own
+workers only requests stop; an external thread's `stop()` must do the join.
+
+`verify/suites/reactor_isolated.cpp` drives a real `reactor` with a fake host
+and no server (I1-I13); `verify/suites/handler_pool.cpp` tests the pool alone
+and through a server (P1-P10, S1-S2); `verify/suites/settings_snapshot.cpp`
+checks that resolved settings reach the reactor.
 
 ## Writing a suite
 
@@ -131,12 +187,12 @@ int main() {
     harness::peer peer;
     harness::expect(static_cast<bool>(peer.connect(server.port())),
                     "client connected");
-    peer.send(industrial::frame_type::PING, nullptr, 0);
+    peer.send(tcp_server::frame_type::PING, nullptr, 0);
 
     harness::frame f;
     const harness::status st = peer.expect_frame(&f, 500);
     harness::expect(static_cast<bool>(st), "a frame came back", st.why);
-    harness::expect(f.type == industrial::frame_type::PONG, "and it is a PONG");
+    harness::expect(f.type == tcp_server::frame_type::PONG, "and it is a PONG");
 
     return harness::finish();
 }
@@ -194,7 +250,7 @@ after a reset has been reported once, `recv()` returns 0, which is
 indistinguishable from an orderly FIN, so a second `expect_close(fin)` relabelled a
 reset connection as a clean one. `peer` now remembers what it observed.
 
-running the full 51 configurations -- not only the suites that were touched --
+running the full 69 configurations -- not only the suites that were touched --
 caught the other: `port_is_listening` closed its probe descriptor twice when the
 connect succeeded, and the second close could land on a descriptor number the
 accept loop had just handed out. TSan reported it once, in a suite the change had

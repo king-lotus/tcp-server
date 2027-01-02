@@ -31,10 +31,10 @@ flags=(-std=c++17 -Wall -Wextra -Wpedantic -Wshadow -pthread -O1
 # two macros, and the seam suite picks its policy in this translation unit.
 case "$src" in
     *tcp_server_fsm_test.cpp)
-        flags+=(-DNEWH='"tcp-server-mt.h"' -DOLDH='"tcp-server-mt.prev.h"')
+        flags+=(-DNEWH='"tcp-server.h"' -DOLDH='"tcp-server-mt.prev.h"')
         ;;
     *syscall_seam.cpp)
-        flags+=(-DTCP_SERVER_SYSCALL_POLICY=industrial::seam_policy)
+        flags+=(-DTCP_SERVER_SYSCALL_POLICY=tcp_server::seam_policy)
         ;;
 esac
 

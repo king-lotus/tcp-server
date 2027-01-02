@@ -42,8 +42,8 @@
 
 #include "harness.h"
 
-using industrial::frame_type;
-using industrial::server_stats;
+using tcp_server::frame_type;
+using tcp_server::server_stats;
 
 namespace {
 
@@ -69,7 +69,7 @@ int main() {
 
     std::printf("== %d connections over %d reactor(s) ==\n", k_connections, reactors);
 
-    industrial::multi_reactor_server::config cfg;
+    tcp_server::server::config cfg;
     cfg.bind_addr      = "127.0.0.1";
     cfg.port          = 0;        // let the kernel choose; port() reports it
     cfg.num_reactors   = reactors;
@@ -147,7 +147,7 @@ int main() {
     // Each of these is therefore a cross-reactor submission, one per
     // connection, and a queue that silently drops them shows up as a
     // connection that never closes rather than as a crash.
-    const std::vector<uint64_t> ids = server.server().connection_ids();
+    const std::vector<uint64_t> ids = server.server().conn_ids();
     harness::expect(static_cast<int>(ids.size()) == k_connections,
                     "the registry holds every connection");
     int accepted = 0;
@@ -159,7 +159,7 @@ int main() {
     // Our end has to go too, or each close waits out close_linger_ms.
     for (auto& p : peers) p.close();
 
-    harness::expect(wait_for(5000, [&] { return server.server().connection_count() == 0; }),
+    harness::expect(wait_for(5000, [&] { return server.server().conn_count() == 0; }),
                     "every connection closed");
     wait_for(2000, [&] { return close_callbacks.load() == k_connections; });
 
@@ -175,8 +175,78 @@ int main() {
 
     server.stop();
     harness::expect(server.port() == 0, "a stopped server reports no port");
-    harness::expect(server.server().connection_count() == 0,
+    harness::expect(server.server().conn_count() == 0,
                     "a stopped server reports no connections");
+
+    // A burst larger than the old 64-socket accept bound and larger than a
+    // reactor chunk: every connection must be accepted, no task dropped, and
+    // the burst must still use more than one reactor when one is available.
+    {
+        const int k_burst_connections = 96;
+        std::printf("== %d connections in one burst over %d reactor(s) ==\n",
+                    k_burst_connections, reactors);
+        std::mutex burst_mutex;
+        std::map<uint64_t, std::thread::id> burst_owners;
+        std::atomic<int> burst_handled{0};
+        harness::fixture burst(
+            cfg,
+            [&](uint64_t id, const uint8_t*, size_t) {
+                std::lock_guard<std::mutex> lock(burst_mutex);
+                burst_owners[id] = std::this_thread::get_id();
+                burst_handled.fetch_add(1);
+            });
+        if (!burst.started()) {
+            harness::expect(false, "burst server started");
+        } else {
+            std::vector<harness::peer> burst_peers(k_burst_connections);
+            int burst_connected = 0;
+            for (auto& p : burst_peers) {
+                if (!p.connect(burst.port())) break;
+                ++burst_connected;
+            }
+            harness::expect(burst_connected == k_burst_connections,
+                            "all burst clients connected");
+            if (burst_connected == k_burst_connections) {
+                int burst_sent = 0;
+                for (auto& p : burst_peers) {
+                    if (p.send(frame_type::DATA, "b", 1)) ++burst_sent;
+                }
+                harness::expect(burst_sent == k_burst_connections,
+                                "one frame sent on every burst connection");
+                wait_for(5000, [&] {
+                    return burst_handled.load() == k_burst_connections;
+                });
+                harness::expect(burst_handled.load() == k_burst_connections,
+                                "every burst frame reached a handler");
+                std::map<std::thread::id, int> burst_per_thread;
+                {
+                    std::lock_guard<std::mutex> lock(burst_mutex);
+                    for (const auto& kv : burst_owners)
+                        ++burst_per_thread[kv.second];
+                }
+                const size_t expected_floor = static_cast<size_t>(
+                    std::min(reactors, 6));
+                harness::expect(burst_per_thread.size() >= expected_floor,
+                                "burst connections still span reactors");
+                for (auto& p : burst_peers) p.close();
+                harness::expect(wait_for(5000, [&] {
+                                    return burst.server().conn_count() ==
+                                           0;
+                                }), "every burst connection closed");
+                const server_stats& bs = burst.stats();
+                harness::expect(
+                    bs.accepted.load() ==
+                        static_cast<uint64_t>(k_burst_connections),
+                    "burst accepted counts every connection");
+                harness::expect(bs.closed.load() == bs.accepted.load(),
+                                "burst accepted == closed");
+                harness::expect(bs.rejected.load() == 0,
+                                "burst rejected nothing");
+                harness::expect(bs.queue_drops.load() == 0,
+                                "burst queue dropped nothing");
+            }
+        }
+    }
 
     std::printf("\n");
     return harness::finish();

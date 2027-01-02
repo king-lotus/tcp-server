@@ -36,10 +36,10 @@
 #include <vector>
 
 #include "harness.h"
-#include "tcp-server-mt.h"
+#include "tcp-server.h"
 
-using industrial::frame_type;
-using industrial::multi_reactor_server;
+using tcp_server::frame_type;
+using tcp_server::server;
 
 namespace {
 
@@ -52,10 +52,10 @@ std::vector<uint8_t> reply_chunk() {
 
 harness::status send_requests(harness::peer& peer, size_t count) {
     std::vector<uint8_t> batch;
-    batch.reserve(count * (industrial::FRAME_HEADER_SIZE + 1));
+    batch.reserve(count * (tcp_server::FRAME_HEADER_SIZE + 1));
     for (size_t i = 0; i < count; ++i) {
-        uint8_t frame[industrial::FRAME_HEADER_SIZE + 1];
-        industrial::encode_frame_into(
+        uint8_t frame[tcp_server::FRAME_HEADER_SIZE + 1];
+        tcp_server::encode_frame_into(
             frame, frame_type::DATA, "R", 1);
         batch.insert(batch.end(), frame, frame + sizeof(frame));
     }
@@ -80,22 +80,22 @@ struct frame_stream {
         const auto deadline = std::chrono::steady_clock::now() +
                               std::chrono::milliseconds(timeout_ms);
         for (;;) {
-            if (pending.size() >= industrial::FRAME_HEADER_SIZE) {
+            if (pending.size() >= tcp_server::FRAME_HEADER_SIZE) {
                 const uint32_t len = (static_cast<uint32_t>(pending[4]) << 24)
                                    | (static_cast<uint32_t>(pending[5]) << 16)
                                    | (static_cast<uint32_t>(pending[6]) <<  8)
                                    |  static_cast<uint32_t>(pending[7]);
-                if (pending.size() >= industrial::FRAME_HEADER_SIZE + len) {
+                if (pending.size() >= tcp_server::FRAME_HEADER_SIZE + len) {
                     out.frame = true;
                     out.type = static_cast<frame_type>(
                         (static_cast<uint16_t>(pending[2]) << 8) |
                         pending[3]);
                     out.payload.assign(
-                        pending.begin() + industrial::FRAME_HEADER_SIZE,
-                        pending.begin() + industrial::FRAME_HEADER_SIZE + len);
+                        pending.begin() + tcp_server::FRAME_HEADER_SIZE,
+                        pending.begin() + tcp_server::FRAME_HEADER_SIZE + len);
                     pending.erase(
                         pending.begin(),
-                        pending.begin() + industrial::FRAME_HEADER_SIZE + len);
+                        pending.begin() + tcp_server::FRAME_HEADER_SIZE + len);
                     return out;
                 }
             }
@@ -134,15 +134,15 @@ void shrink_receive_buffer(harness::peer& peer) {
     setsockopt(peer.fd(), SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
 }
 
-multi_reactor_server::config watermark_config() {
-    multi_reactor_server::config cfg;
+server::config watermark_config() {
+    server::config cfg;
     cfg.bind_addr      = "127.0.0.1";
     cfg.port           = 0;
     cfg.num_reactors   = 1;
     cfg.tick_ms        = 20;
     cfg.idle_timeout_ms = 60000;
     cfg.close_linger_ms = 2000;
-    cfg.rbuf_capacity  = industrial::MAX_FRAME_SIZE;
+    cfg.rbuf_capacity  = tcp_server::MAX_FRAME_SIZE;
     cfg.wbuf_capacity  = 128 * 1024;
     cfg.max_pending_bytes = 128 * 1024;
     // A 64 KiB reply (65,544 bytes on the wire) crosses the high mark on its
@@ -160,19 +160,19 @@ multi_reactor_server::config watermark_config() {
 // fixture owns the server.
 struct test_server {
     std::atomic<uint64_t> id{0};
-    std::atomic<multi_reactor_server*> server{nullptr};
+    std::atomic<server*> srv{nullptr};
     std::vector<uint8_t> chunk = reply_chunk();
     harness::fixture fixture_;
 
-    explicit test_server(const multi_reactor_server::config& cfg)
+    explicit test_server(const server::config& cfg)
         : fixture_(cfg, [this](uint64_t cid, const uint8_t* p, size_t n) {
               id.store(cid);
               if (n == 1 && p[0] == 'R') {
-                  if (auto* s = server.load())
+                  if (auto* s = srv.load())
                       (void)s->send_to(cid, chunk.data(), chunk.size());
               }
           }) {
-        server.store(&fixture_.server());
+        srv.store(&fixture_.server());
     }
 };
 
@@ -199,7 +199,7 @@ int main() {
                             return ts.fixture_.stats().read_pauses.load() >= 1;
                         }), "read side paused at the high watermark");
         std::this_thread::sleep_for(std::chrono::milliseconds(300));
-        harness::expect(ts.fixture_.server().connection_count() == 1,
+        harness::expect(ts.fixture_.server().conn_count() == 1,
                         "the slow reader is still connected");
         harness::expect(ts.fixture_.stats().aborted.load() == 0,
                         "no RST was sent");
@@ -265,7 +265,7 @@ int main() {
                                 return ts.fixture_.stats().read_pauses.load() >= 1;
                             }), "read side paused");
             std::this_thread::sleep_for(std::chrono::milliseconds(200));
-            harness::expect(ts.fixture_.server().connection_count() == 1,
+            harness::expect(ts.fixture_.server().conn_count() == 1,
                             "the connection stayed open");
             harness::expect(ts.fixture_.stats().aborted.load() == 0,
                             "no reset");
@@ -293,9 +293,9 @@ int main() {
             harness::expect(wait_for(3000, [&] {
                                 return ts.fixture_.stats().read_pauses.load() >= 1;
                             }), "paused before the close");
-            const uint64_t id = ts.fixture_.server().connection_ids().empty()
+            const uint64_t id = ts.fixture_.server().conn_ids().empty()
                                     ? 0
-                                    : ts.fixture_.server().connection_ids()[0];
+                                    : ts.fixture_.server().conn_ids()[0];
             harness::expect(id != 0, "connection id observed");
             if (id != 0) (void)ts.fixture_.server().close_connection(id);
 
@@ -323,7 +323,7 @@ int main() {
     // output capacity.
     {
         std::printf("B2. close while paused answers the whole backlog\n");
-        multi_reactor_server::config cfg = watermark_config();
+        server::config cfg = watermark_config();
         cfg.wbuf_capacity     = 512 * 1024;
         cfg.max_pending_bytes = 512 * 1024;
         // Four 64 KiB replies at the throttled drain rate this case
@@ -344,7 +344,7 @@ int main() {
             const uint64_t sent_at = ts.fixture_.stats().bytes_recv.load();
             (void)send_requests(peer, kBacklog);
             const size_t want_bytes =
-                sent_at + kBacklog * (industrial::FRAME_HEADER_SIZE + 1);
+                sent_at + kBacklog * (tcp_server::FRAME_HEADER_SIZE + 1);
             harness::expect(wait_for(2000, [&] {
                                 return ts.fixture_.stats().bytes_recv.load() >=
                                        want_bytes;
@@ -360,7 +360,7 @@ int main() {
             harness::expect(served_before < kBacklog,
                             "the pause left a backlog for the close to serve");
 
-            const auto ids = ts.fixture_.server().connection_ids();
+            const auto ids = ts.fixture_.server().conn_ids();
             const uint64_t id = ids.empty() ? 0 : ids.front();
             harness::expect(id != 0, "connection id observed");
             if (id != 0) (void)ts.fixture_.server().close_connection(id);
@@ -395,7 +395,7 @@ int main() {
     // ---- C: a partial frame survives the pause -----------------------------
     {
         std::printf("C. frame assembly does not fire while reads are paused\n");
-        multi_reactor_server::config cfg = watermark_config();
+        server::config cfg = watermark_config();
         cfg.frame_assembly_timeout_ms = 100;
         // Two replies are queued before the pause, so the drain's local
         // buffering leaves more than the low mark in wbuf and the pause
@@ -427,7 +427,7 @@ int main() {
                             }), "paused with a partial frame buffered");
 
             std::this_thread::sleep_for(std::chrono::milliseconds(400));
-            harness::expect(ts.fixture_.server().connection_count() == 1,
+            harness::expect(ts.fixture_.server().conn_count() == 1,
                             "the paused partial frame was not aborted");
             harness::expect(
                 ts.fixture_.stats().frame_assembly_timeouts.load() == 0,
@@ -465,7 +465,7 @@ int main() {
     // intervals leaves only the remainder.
     {
         std::printf("C2. a pause adds to the assembly budget, not a fresh one\n");
-        multi_reactor_server::config cfg = watermark_config();
+        server::config cfg = watermark_config();
         constexpr int kAssemblyMs  = 2000;
         constexpr int kNonPausedMs = 1200;
         cfg.frame_assembly_timeout_ms = kAssemblyMs;
@@ -521,15 +521,15 @@ int main() {
             // Queue four replies, then complete the header (declares one
             // payload byte that is never sent). The read now finds output
             // above the high mark and parks the read side a second time.
-            const uint64_t id = ts.fixture_.server().connection_ids().empty()
+            const uint64_t id = ts.fixture_.server().conn_ids().empty()
                                     ? 0
-                                    : ts.fixture_.server().connection_ids()[0];
+                                    : ts.fixture_.server().conn_ids()[0];
             std::vector<uint8_t> chunk = reply_chunk();
             bool queued = id != 0;
             for (int i = 0; i < 4; ++i)
                 queued = queued && ts.fixture_.server().send_to(
                               id, chunk.data(), chunk.size()) ==
-                              industrial::send_result::ok;
+                              tcp_server::send_result::ok;
             harness::expect(queued, "four replies queued while idle");
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
 
@@ -544,7 +544,7 @@ int main() {
             harness::expect(
                 ts.fixture_.stats().frame_assembly_timeouts.load() == 0,
                 "no assembly timeout during the second pause");
-            harness::expect(ts.fixture_.server().connection_count() == 1,
+            harness::expect(ts.fixture_.server().conn_count() == 1,
                             "the connection survived both pauses");
 
             // Drain the four replies. The resume leaves only the remainder of
@@ -574,7 +574,7 @@ int main() {
             harness::expect(waited < kAssemblyMs * 3 / 4,
                             "the non-paused time was charged, not discarded");
             harness::expect(wait_for(2000, [&] {
-                                return ts.fixture_.server().connection_count() == 0;
+                                return ts.fixture_.server().conn_count() == 0;
                             }), "the timed-out connection was closed");
         }
     }
@@ -621,7 +621,7 @@ int main() {
     // ---- E: idle reclaim while paused --------------------------------------
     {
         std::printf("E. paused idle: still reclaimed, but not while draining\n");
-        multi_reactor_server::config cfg = watermark_config();
+        server::config cfg = watermark_config();
         cfg.idle_timeout_ms = 500;
         cfg.close_linger_ms = 300;
 
@@ -639,7 +639,7 @@ int main() {
                                     return ts.fixture_.stats().read_pauses.load() >= 1;
                                 }), "paused before the idle window");
                 harness::expect(wait_for(3000, [&] {
-                                    return ts.fixture_.server().connection_count() == 0;
+                                    return ts.fixture_.server().conn_count() == 0;
                                 }), "a paused peer that never drains is reclaimed");
                 harness::expect(ts.fixture_.stats().idle_timeouts.load() >= 1,
                                 "idle_timeouts counted it");
@@ -668,7 +668,7 @@ int main() {
                     std::this_thread::sleep_for(
                         std::chrono::milliseconds(50));
                 }
-                harness::expect(ts.fixture_.server().connection_count() == 1,
+                harness::expect(ts.fixture_.server().conn_count() == 1,
                                 "a paused peer that keeps draining is not idle-killed");
                 harness::expect(ts.fixture_.stats().aborted.load() == 0,
                                 "the slow drain stayed graceful");

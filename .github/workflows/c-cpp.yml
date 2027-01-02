@@ -2,9 +2,12 @@
 #
 # verify/run.sh is the real gate: the suite compiled and run under plain,
 # asan+ubsan and tsan, plus cpplint on the header. All of it is Linux work, so an
-# ubuntu-latest runner covers the whole project. The counts are left out on
-# purpose -- reactor_spread alone doubled one of them, and a number in a comment
-# is a number that goes stale without anything failing.
+# ubuntu-latest runner covers the whole project. The three configurations run
+# as three parallel matrix legs on three separate runners rather than inside
+# one process: separate VMs mean separate VERIFY_OUT_DIR binaries, no cross-
+# configuration port race and no TSan/ASan CPU contention on one VM. The counts
+# are left out on purpose -- reactor_spread alone doubled one of them, and a
+# number in a comment is a number that goes stale without anything failing.
 #
 # There is no second, host-side check to run beside it: the header needs epoll
 # and eventfd, so a host that cannot run it cannot check it either.
@@ -31,6 +34,43 @@ jobs:
     # verify/run.sh bounds each case at 180s (plain) or 300s (sanitizers), so a
     # hung case presents as a failure rather than as an idle job.
     timeout-minutes: 60
+    strategy:
+      # Keep sibling configurations running when one fails so all three logs
+      # and kernel verdicts are collected on the same push.
+      # Four legs: one precheck leg runs cpplint, the FSM generator check and
+      # the hook-privacy probe once; the three test legs skip those pre-checks
+      # and each runs one sanitizer configuration.
+      fail-fast: false
+      matrix:
+        include:
+          - slug: precheck
+            label: prechecks
+            skip_plain: "0"
+            enable_asan: "0"
+            enable_tsan: "0"
+            skip_precheck: "0"
+            precheck_only: "1"
+          - slug: plain
+            label: plain
+            skip_plain: "0"
+            enable_asan: "0"
+            enable_tsan: "0"
+            skip_precheck: "1"
+            precheck_only: "0"
+          - slug: asan-ubsan
+            label: asan+ubsan
+            skip_plain: "1"
+            enable_asan: "1"
+            enable_tsan: "0"
+            skip_precheck: "1"
+            precheck_only: "0"
+          - slug: tsan
+            label: tsan
+            skip_plain: "1"
+            enable_asan: "0"
+            enable_tsan: "1"
+            skip_precheck: "1"
+            precheck_only: "0"
 
     steps:
       # v5 rather than v4: v4 still runs on Node 20, which the runner now accepts
@@ -46,6 +86,9 @@ jobs:
           sudo apt-get install -y build-essential python3-pip
 
       - name: cpplint
+        # Only the precheck leg installs and runs cpplint; the test legs skip
+        # the pre-checks in run.sh (SKIP_PRECHECK=1).
+        if: matrix.slug == 'precheck'
         # Ubuntu marks its system python externally-managed, so the plain
         # install is refused. The fallback is for images that predate that.
         run: |
@@ -53,10 +96,13 @@ jobs:
             python3 -m pip install -q cpplint
           python3 -m cpplint --version
 
-      - name: the suite under plain, asan+ubsan and tsan
+      - name: the suite (${{ matrix.label }})
         env:
-          ENABLE_ASAN: "1"
-          ENABLE_TSAN: "1"
+          SKIP_PLAIN: ${{ matrix.skip_plain }}
+          ENABLE_ASAN: ${{ matrix.enable_asan }}
+          ENABLE_TSAN: ${{ matrix.enable_tsan }}
+          SKIP_PRECHECK: ${{ matrix.skip_precheck }}
+          PRECHECK_ONLY: ${{ matrix.precheck_only }}
         run: |
           # pipefail so the tee cannot launder a failing suite into a green job.
           set -o pipefail
@@ -71,6 +117,9 @@ jobs:
       # reaches EMFILE prints [SKIP]; on this runner that is a gate failure,
       # because a skipped assertion is not a pass.
       - name: EMFILE probe
+        # Kernel-behaviour probe, independent of sanitizers: run once on the
+        # plain leg while the three sanitizer/configuration legs run in parallel.
+        if: matrix.slug == 'plain'
         run: |
           set -o pipefail
           bash verify/evidence/run_emfile.sh 2>&1 | tee /tmp/emfile-probe.log
@@ -88,7 +137,8 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: verify-run-log
+          # upload-artifact@v4 rejects duplicate names across parallel legs.
+          name: verify-run-log-${{ matrix.slug }}
           path: |
             /tmp/verify-run.log
             /tmp/emfile-probe.log
@@ -103,11 +153,12 @@ jobs:
       #    stayed buried in a log nobody opens. The step now names every
       #    decline and fails the job; the annotation is readable off the
       #    checks API whether or not the reader is signed in.
-      # 2. A case is free to run under plain and decline under tsan. The first
-      #    version read only the first hup/err paragraph, so a skip in any later
-      #    configuration would have been reported as that first verdict -- the
-      #    same false comfort this step exists to remove, in a new place. It now
-      #    reports one verdict per configuration.
+      # 2. A case is free to run under plain and decline under tsan. Each
+      #    parallel matrix leg writes one ---- running [label] ---- block to
+      #    its own log and runs this check on it, so every leg asserts its own
+      #    configuration and the job is green only when all three did. Keeping
+      #    the parser per configuration inside one log also stays correct for
+      #    local runs of verify/run.sh that execute several configurations.
       # 3. Anything else that declined gets named together with the pass it fell
       #    in, because "1 case skipped" invites every reader to assume it was
       #    not theirs.
@@ -118,7 +169,7 @@ jobs:
       # from "passed" in the job's exit code. Local runs stay lenient because
       # WSL kernels legitimately turn a reset into an ordinary FIN.
       - name: what this kernel was willing to tell us
-        if: always()
+        if: always() && matrix.slug != 'precheck'
         run: |
           log=/tmp/verify-run.log
           if [ ! -f "$log" ]; then

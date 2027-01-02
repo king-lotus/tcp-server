@@ -9,9 +9,11 @@
 # shrinking it trades memory for the size of a reply burst.
 #
 # Row dimension 2: where the client lives (BENCH_CLIENT_FORK). In the same
-# process the generator steals the cores the server would use, so the number is
-# a floor for both halves. In a child process the server gets the machine, and
-# "why did 4 reactors not beat 1" finally has an answer either way.
+# process the generator competes with the server for CPU, so the number is a
+# floor for both halves. In a child process the server no longer shares a
+# process with the generator, but both still run on the same CPUs; pin them
+# with taskset if you need disjoint cores. Either way "why did 4 reactors not
+# beat 1" gets a clearer answer.
 #
 # Every cell is the median of REPS runs. Nothing here is a pass/fail -- these
 # are numbers to compare against numbers taken on the same machine.
